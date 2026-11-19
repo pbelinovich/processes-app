@@ -1,4 +1,5 @@
 import AppKit
+import IOKit.ps
 import ServiceManagement
 
 #if !PROCESS_UI_CHECKS
@@ -42,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let quickMenu = NSMenu()
     private let quickSleepItem = NSMenuItem(title: "Keep Mac awake", action: nil, keyEquivalent: "")
     private var quickMenuTask: Task<Void, Never>?
+    private var powerSourceNotification: CFRunLoopSource?
 
     /// Status bars ignore contentTintColor for template symbols once the button has a title,
     /// so the icon and count are pre-colored for the menu bar's current light or dark appearance.
@@ -113,6 +115,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.popover.performClose(nil)
             }
         }
+        if let source = IOPSCreateLimitedPowerNotification({ context in
+            guard let context else { return }
+            MainActor.assumeIsolated {
+                Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue()
+                    .controller.powerSourceDidChange()
+            }
+        }, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue() {
+            powerSourceNotification = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
         controller.startBackgroundUpdating()
     }
 
@@ -134,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let powerSourceNotification { CFRunLoopSourceInvalidate(powerSourceNotification) }
         if let localEventMonitor { NSEvent.removeMonitor(localEventMonitor) }
         if let globalEventMonitor { NSEvent.removeMonitor(globalEventMonitor) }
     }

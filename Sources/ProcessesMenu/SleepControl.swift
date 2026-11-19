@@ -1,4 +1,37 @@
 import Foundation
+import IOKit.pwr_mgt
+
+@MainActor
+final class IdleSleepAssertion {
+    private var id: IOPMAssertionID = 0
+
+    func setEnabled(_ enabled: Bool) throws {
+        guard enabled != (id != 0) else { return }
+        if enabled {
+            var assertionID: IOPMAssertionID = 0
+            let result = IOPMAssertionCreateWithName(
+                kIOPMAssertPreventUserIdleSystemSleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "Processes is keeping this Mac awake" as CFString,
+                &assertionID
+            )
+            guard result == kIOReturnSuccess else {
+                throw SleepControl.Failure.command("Could not prevent idle sleep (IOKit error \(result)).")
+            }
+            id = assertionID
+        } else {
+            let result = IOPMAssertionRelease(id)
+            guard result == kIOReturnSuccess else {
+                throw SleepControl.Failure.command("Could not release idle sleep protection (IOKit error \(result)).")
+            }
+            id = 0
+        }
+    }
+
+    deinit {
+        if id != 0 { IOPMAssertionRelease(id) }
+    }
+}
 
 /// SleepDisabled is a system-wide setting, independent of the current power source.
 struct SleepControl: Sendable {
@@ -48,11 +81,11 @@ struct SleepControl: Sendable {
         return Self.isDisabled(in: result.output)
     }
 
-    func setDisabled(_ disabled: Bool) async throws {
+    func setDisabled(_ disabled: Bool, allowAuthorization: Bool = true) async throws {
         let arguments = ["-k", "-n", "--", "/usr/bin/pmset", "-a", "disablesleep", disabled ? "1" : "0"]
         // Ignore cached sudo credentials: success must not depend on a temporary timestamp.
         var result = try await run("/usr/bin/sudo", arguments)
-        if result.status != 0 {
+        if result.status != 0 && allowAuthorization {
             let script = Self.installScript(uid: getuid())
             let appleScript = "do shell script \"" + script
                 .replacingOccurrences(of: "\\", with: "\\\\")

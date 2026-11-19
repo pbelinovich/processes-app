@@ -70,6 +70,14 @@ enum SleepControlChecks {
         precondition(ruleCheck.status == 0, "Sudoers rule must pass visudo: " + ruleCheck.output)
         await commands.configure(cancel: true)
         do {
+            try await control.setDisabled(true, allowAuthorization: false)
+            fatalError("Reapplying sleep protection without permission must fail")
+        } catch SleepControl.Failure.command(let message) {
+            precondition(message.contains("password is required"))
+        }
+        let backgroundPromptCount = await commands.authorizationCount
+        precondition(backgroundPromptCount == promptCount, "Power changes must never request authorization")
+        do {
             try await control.setDisabled(true)
             fatalError("Cancelled authorization must fail")
         } catch SleepControl.Failure.command(let message) {

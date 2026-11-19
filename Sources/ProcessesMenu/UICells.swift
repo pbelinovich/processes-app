@@ -3,6 +3,9 @@ import AppKit
 /// Center the title optically against the native checkbox glyph.
 @MainActor
 final class AlignedCheckboxCell: NSButtonCell {
+    // The controller owns state changes while it applies and verifies the sleep setting.
+    override var nextState: Int { state.rawValue }
+
     override func drawTitle(_ title: NSAttributedString, withFrame frame: NSRect, in controlView: NSView) -> NSRect {
         super.drawTitle(title, withFrame: frame.offsetBy(dx: 0, dy: controlView.isFlipped ? -1 : 1), in: controlView)
     }

@@ -22,6 +22,11 @@ enum PointerUIChecks {
             precondition(NSCursor.current == (enabled ? .pointingHand : .arrow),
                          "Checkbox cursor must reflect enabled state")
         }
+        for state: NSControl.StateValue in [.off, .on] {
+            checkbox.state = state
+            checkbox.cell?.setNextState()
+            precondition(checkbox.state == state, "AppKit must leave the sleep checkbox state to its action")
+        }
         for selected in [0, 1] {
             controller.tabs.selectedSegment = selected
             controller.tabs.updateTrackingAreas()

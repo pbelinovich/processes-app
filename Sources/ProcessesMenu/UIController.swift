@@ -36,7 +36,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var panelIsOpen = false
     let preventSleep = PointerButton(checkboxWithTitle: "Keep Mac awake with the lid closed", target: nil, action: nil)
     private let sleepControl = SleepControl()
+    private let idleSleepAssertion = IdleSleepAssertion()
     private var sleepTask: Task<Void, Never>?
+    private var confirmedSleepDisabled = false
+    private var powerSourceChangePending = false
     private var snapshot: AttributedSnapshot = .empty
     private var projectByPID: [pid_t: String] = [:]
     private(set) var rows: [ProcessRow] = []
@@ -151,67 +154,78 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     private func refreshSleepState() {
         guard sleepTask == nil else { return }
-        sleepTask = Task { [weak self, sleepControl] in
-            do {
-                let disabled = try await sleepControl.read()
-                guard let self else { return }
-                preventSleep.state = disabled ? .on : .off
-                preventSleep.isEnabled = true
-                onSleepState?(disabled)
-            } catch {
-                self?.onSleepState?(nil)
-                self?.preventSleep.isEnabled = false
-                self?.statusMessage = "Could not read the sleep setting. Reopen this window."
-                self?.rebuildRows()
-            }
-            self?.sleepTask = nil
-        }
+        let reapply = powerSourceChangePending && confirmedSleepDisabled
+        powerSourceChangePending = false
+        updateSleepState(setting: reapply ? true : nil, allowAuthorization: false)
     }
 
-    @objc private func togglePreventSleep() {
-        let disabled = preventSleep.state == .on
-        // Show confirmed state until authorization and read-back succeed.
-        preventSleep.state = disabled ? .off : .on
-        setPreventSleepDisabled(disabled)
-    }
-
-    func prepareSleepMenu() async {
-        _ = view
+    func powerSourceDidChange() {
+        // Apple Silicon can reevaluate lid sleep when external power changes.
+        powerSourceChangePending = true
         refreshSleepState()
-        await sleepTask?.value
     }
 
-    func setPreventSleepDisabled(_ disabled: Bool, onError: ((String) -> Void)? = nil) {
-        guard sleepTask == nil else { return }
-        preventSleep.isEnabled = false
+    private func updateSleepState(
+        setting: Bool?,
+        allowAuthorization: Bool,
+        onError: ((String) -> Void)? = nil
+    ) {
         sleepTask = Task { [weak self, sleepControl] in
             var message: String?
-            var failure: String?
-            do {
-                try await sleepControl.setDisabled(disabled)
-            } catch {
-                message = error.localizedDescription
-                failure = message
+            if let setting {
+                do {
+                    try await sleepControl.setDisabled(setting, allowAuthorization: allowAuthorization)
+                } catch {
+                    message = error.localizedDescription
+                }
             }
             guard let self else { return }
             do {
-                let confirmedDisabled = try await sleepControl.read()
-                preventSleep.state = confirmedDisabled ? .on : .off
-                preventSleep.isEnabled = true
-                onSleepState?(confirmedDisabled)
+                let disabled = try await sleepControl.read()
+                confirmedSleepDisabled = disabled
+                displaySleepSetting(disabled)
+                if !preventSleep.isEnabled { preventSleep.isEnabled = true }
+                do {
+                    try idleSleepAssertion.setEnabled(disabled)
+                } catch {
+                    message = error.localizedDescription
+                }
+                onSleepState?(disabled)
             } catch {
                 onSleepState?(nil)
-                preventSleep.isEnabled = false
-                message = "Could not verify the sleep setting: \(error.localizedDescription)"
-                failure = message
+                displaySleepSetting(confirmedSleepDisabled)
+                if preventSleep.isEnabled { preventSleep.isEnabled = false }
+                message = "Could not read the sleep setting: \(error.localizedDescription)"
             }
             if let message {
                 statusMessage = message
                 rebuildRows()
             }
             sleepTask = nil
-            if let failure { onError?(failure) }
+            if powerSourceChangePending { refreshSleepState() }
+            if let message { onError?(message) }
         }
+    }
+
+    @objc private func togglePreventSleep() {
+        setPreventSleepDisabled(preventSleep.state != .on)
+    }
+
+    private func displaySleepSetting(_ disabled: Bool) {
+        let state: NSControl.StateValue = disabled ? .on : .off
+        if preventSleep.state != state { preventSleep.state = state }
+    }
+
+    func prepareSleepMenu() async {
+        _ = view
+        refreshSleepState()
+        while let sleepTask { await sleepTask.value }
+    }
+
+    func setPreventSleepDisabled(_ disabled: Bool, onError: ((String) -> Void)? = nil) {
+        guard sleepTask == nil else { return }
+        displaySleepSetting(disabled)
+        updateSleepState(setting: disabled, allowAuthorization: true, onError: onError)
     }
 
     func startBackgroundUpdating() {
