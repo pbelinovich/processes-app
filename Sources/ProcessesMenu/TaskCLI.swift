@@ -238,7 +238,7 @@ enum TaskCLI {
         "name": "Daily report",
         "executable": "gh",                      // absolute path or a name found in PATH; no shell involved
         "arguments": ["workflow", "run", "report.yml"],   // one array element per argument
-        "workingDirectory": "~/projects/reports",
+        "workingDirectory": "~/projects/reports",   // absolute path; ~ expands to the home folder
         "schedule": {"daily": {"hour": 12, "minute": 0}},
         "needsNetwork": true,                    // optional, default false: waits up to 60 s for a network
         "timeoutMinutes": 15,                    // optional, default 15 (1–1440)

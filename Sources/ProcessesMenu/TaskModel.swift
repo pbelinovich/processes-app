@@ -169,8 +169,11 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
             errors.append("Tasks run without administrator rights; sudo is not allowed.")
         }
         var isDirectory: ObjCBool = false
-        if checkWorkingDirectory,
-           !FileManager.default.fileExists(atPath: expandedWorkingDirectory, isDirectory: &isDirectory) || !isDirectory.boolValue {
+        let workingFolder = expandedWorkingDirectory
+        if !workingFolder.hasPrefix("/") {
+            errors.append("Use an absolute path for the working folder.")
+        } else if checkWorkingDirectory,
+                  !FileManager.default.fileExists(atPath: workingFolder, isDirectory: &isDirectory) || !isDirectory.boolValue {
             errors.append("The working folder does not exist.")
         }
         if !schedule.isValid { errors.append("Check the schedule.") }

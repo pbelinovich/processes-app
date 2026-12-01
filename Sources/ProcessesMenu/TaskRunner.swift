@@ -257,6 +257,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         guard let executable = request.argv.first, executable.hasPrefix("/") else {
             throw fail("“\(request.argv.first ?? "")” was not found in PATH.")
         }
+        guard request.workingDirectory.hasPrefix("/") else { throw fail("Use an absolute path for the working folder.") }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: request.workingDirectory, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw fail("The working folder \(request.workingDirectory) does not exist.")

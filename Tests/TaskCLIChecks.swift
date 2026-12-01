@@ -95,6 +95,7 @@ enum TaskCLIChecks {
             (#"{"name":"x","executable":"/bin/echo","environment":{"GH_TOKEN":"1"},"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "secret"),
             (#"{"name":"x","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":25,"minute":0}}}"#, "schedule"),
             (#"{"name":"x","executable":"/bin/echo","workingDirectory":"/no/such/folder","schedule":{"daily":{"hour":1,"minute":0}}}"#, "folder"),
+            (#"{"name":"x","executable":"/bin/echo","workingDirectory":".","schedule":{"daily":{"hour":1,"minute":0}}}"#, "absolute path"),
             (#"{"name":"x","executable":"/bin/echo","arguments":["left\u0000right"],"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "NUL"),
             (#"{"name":"x","executable":"/bin/echo","environment":{"MODE":"left\u0000right"},"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "NUL"),
             (#"{"name":"x","workingDirectory":"/tmp"}"#, "schedule"),
