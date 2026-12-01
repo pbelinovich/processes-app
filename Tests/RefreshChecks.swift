@@ -30,6 +30,20 @@ enum RefreshChecks {
         }
     }
 
+    private actor HeldSystemSamples {
+        private(set) var count = 0
+        private var waiting: [CheckedContinuation<SystemInformation, Never>] = []
+
+        func read() async -> SystemInformation {
+            count += 1
+            return await withCheckedContinuation { waiting.append($0) }
+        }
+
+        func complete(cpu: Double) {
+            waiting.removeFirst().resume(returning: SystemInformation(cpuPercent: cpu, memoryBytes: nil, freeDiskBytes: nil, uptime: 0))
+        }
+    }
+
     private actor SleepReads {
         private(set) var count = 0
 
@@ -284,12 +298,46 @@ enum RefreshChecks {
     }
 
     @MainActor
+    private static func checkSystemSampleCoalescing() async throws {
+        let samples = HeldSystemSamples()
+        let sleep = SleepControl(run: { _, _ in .init(status: 0, output: "") })
+        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep, sampleSystem: { await samples.read() })
+        let label = controller.systemSummary.subviews.compactMap { $0 as? NSTextField }.first!
+        controller.startUpdating()
+        defer { controller.stopUpdating() }
+        try await waitUntil { await samples.count == 1 }
+        for _ in 0..<5 {
+            controller.stopUpdating()
+            controller.startUpdating()
+            controller.refreshNow()
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        let activeCount = await samples.count
+        precondition(activeCount == 1, "Reopening must not overlap a detached system sample")
+        await samples.complete(cpu: 11)
+        try await waitUntil { await samples.count == 2 }
+        precondition(label.stringValue.contains("11 %"))
+        controller.refreshNow()
+        controller.stopUpdating()
+        await samples.complete(cpu: 99)
+        try await Task.sleep(for: .milliseconds(30))
+        let countWhileClosed = await samples.count
+        precondition(countWhileClosed == 2 && label.stringValue.contains("11 %"), "Closing drops the queued sample and leaves the footer alone")
+        controller.startUpdating()
+        try await waitUntil { await samples.count == 3 }
+        await samples.complete(cpu: 44)
+        try await waitUntil { label.stringValue.contains("44 %") }
+        print("PASS: system samples coalesce across reopen and skip hidden footer updates")
+    }
+
+    @MainActor
     static func main() async throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         try await checkCoalescing()
         try await checkConfirmedStops()
         checkRowUpdates()
+        try await checkSystemSampleCoalescing()
         try await checkSleepCadence()
         try await checkSleepToggleDuringRead()
         try await checkExternalSleepChanges()

@@ -135,7 +135,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private let status = NSTextField(labelWithString: "Loading…")
     private let scroll = NSScrollView()
     let systemSummary = SystemSummaryView()
+    private let sampleSystem: @Sendable () async -> SystemInformation
     private var systemTask: Task<Void, Never>?
+    private var systemRefreshPending = false
     private var panelIsOpen = false
     let preventSleep = PointerButton(checkboxWithTitle: "Keep Mac awake with the lid closed", target: nil, action: nil)
     private let sleepControl: SleepControl
@@ -178,12 +180,14 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         await Task.detached(priority: .utility) { Attribution.snapshot() }.value
     }, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil,
        sleepVerificationInterval: TimeInterval = 60,
-       stopProcessTree: @escaping @Sendable ([ProcessEntry]) async -> StopResult = { await ProcessService.stop($0) }) {
+       stopProcessTree: @escaping @Sendable ([ProcessEntry]) async -> StopResult = { await ProcessService.stop($0) },
+       sampleSystem: @escaping @Sendable () async -> SystemInformation = { await SystemInformation.read() }) {
         self.captureSnapshot = captureSnapshot
         self.sleepControl = sleepControl
         self.setIdleSleepAssertion = setIdleSleepAssertion ?? IdleSleepAssertion().setEnabled
         self.sleepVerificationInterval = sleepVerificationInterval
         self.stopProcessTree = stopProcessTree
+        self.sampleSystem = sampleSystem
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -427,7 +431,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     func startUpdating() {
         showCachedRows()
         refreshSleepState()
-        scheduleRefresh(every: 3)
+        scheduleRefresh(every: 3, tolerance: 0.3)
         refreshNow()
         view.window?.makeFirstResponder(search)
     }
@@ -444,8 +448,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     func stopUpdating() {
         panelIsOpen = false
         projectByPID = nil
-        systemTask?.cancel()
-        systemTask = nil
+        // Let an outstanding sample finish so reopening cannot start another worker on top of it.
+        systemRefreshPending = false
         timer?.invalidate()
         timer = nil
         taskTicker?.invalidate()
@@ -454,10 +458,14 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         // A pending snapshot and stop continue when the popover closes.
     }
 
-    private func scheduleRefresh(every seconds: TimeInterval, tolerance: TimeInterval = 0) {
+    private func scheduleRefresh(every seconds: TimeInterval, tolerance: TimeInterval) {
         timer?.invalidate()
         let refreshTimer = Timer(timeInterval: seconds, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshIfNeeded() }
+            Task { @MainActor in
+                guard let self else { return }
+                self.refreshSystemInformation()
+                self.refreshIfNeeded()
+            }
         }
         refreshTimer.tolerance = tolerance
         RunLoop.main.add(refreshTimer, forMode: .common)
@@ -465,12 +473,12 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     @objc func refreshNow() {
+        refreshSystemInformation()
         if refreshTask != nil || bulkStopCheck != nil { refreshPending = true }
         refreshIfNeeded()
     }
 
     private func refreshIfNeeded() {
-        if panelIsOpen { refreshSystemInformation() }
         guard refreshTask == nil, bulkStopCheck == nil else { return }
         refreshPending = false
         refreshTask = Task { [weak self, captureSnapshot] in
@@ -483,12 +491,21 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private func refreshSystemInformation() {
-        guard systemTask == nil else { return }
-        systemTask = Task { [weak self] in
-            let information = await SystemInformation.read()
-            guard !Task.isCancelled, let self else { return }
-            systemSummary.update(information)
+        guard panelIsOpen else { return }
+        guard systemTask == nil else {
+            systemRefreshPending = true
+            return
+        }
+        systemTask = Task { [weak self, sampleSystem] in
+            let information = await sampleSystem()
+            guard let self else { return }
             systemTask = nil
+            guard panelIsOpen else { return }
+            systemSummary.update(information)
+            if systemRefreshPending {
+                systemRefreshPending = false
+                refreshSystemInformation()
+            }
         }
     }
 
@@ -949,6 +966,7 @@ extension ProcessListController {
             let ticker = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.tickTasks() }
             }
+            ticker.tolerance = 0.1
             RunLoop.main.add(ticker, forMode: .common)
             taskTicker = ticker
         } else if !needed {

@@ -33,12 +33,15 @@ final class SystemSummaryView: NSView {
 
     func update(_ information: SystemInformation) {
         let text = "CPU \(information.cpuText) · Memory \(information.compactMemoryText) · Free \(information.diskText) · Uptime \(information.uptimeText)"
-        label.stringValue = text
-        label.setAccessibilityValue(text)
+        if label.stringValue != text {
+            label.stringValue = text
+            label.setAccessibilityValue(text)
+        }
         let version = ProcessInfo.processInfo.operatingSystemVersion
-        label.toolTip = (["macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"]
+        let tooltip = (["macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"]
                          + information.menuRows.map(\.title)
                          + ["Memory: used / installed, excluding file cache. Updates every 3 seconds."])
             .joined(separator: "\n")
+        if label.toolTip != tooltip { label.toolTip = tooltip }
     }
 }
