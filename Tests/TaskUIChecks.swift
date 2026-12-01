@@ -96,6 +96,21 @@ enum TaskUIChecks {
         list.openAtLogin.performClick(nil)
         precondition(requested == true, "clicking the checkbox asks to open at login")
         guard let scheduler = list.scheduler else { fatalError() }
+        let scheduledTask = scheduler.tasks.first { $0.id == "report" }!
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let today = TaskRowModel.DateContext(now: date, calendar: calendar)
+        let tomorrow = TaskRowModel.DateContext(now: date.addingTimeInterval(86_400), calendar: calendar)
+        calendar.timeZone = TimeZone(secondsFromGMT: 3 * 3600)!
+        let newZone = TaskRowModel.DateContext(now: date, calendar: calendar)
+        func scheduledRow(_ context: TaskRowModel.DateContext) -> ProcessRow {
+            .task(TaskRowModel(scheduledTask, scheduler: scheduler, expanded: false, dateContext: context) { _ in [] }, false)
+        }
+        let initialRow = scheduledRow(today)
+        precondition(initialRow.hasSameContent(as: scheduledRow(today)))
+        precondition(!initialRow.hasSameContent(as: scheduledRow(tomorrow)) && !initialRow.hasSameContent(as: scheduledRow(newZone)),
+                     "The same scheduled instant can need a different label after a day or time-zone change")
         precondition(list.rows.contains { if case .notice(let text, _, _) = $0 { return text.contains("login") }; return false },
                      "a notice explains that missed tasks need the app to open at login")
         precondition(list.rows.filter { if case .task = $0 { return true }; return false }.count == 5, "all five fixture tasks shown")

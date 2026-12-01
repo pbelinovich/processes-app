@@ -2,6 +2,19 @@ import AppKit
 
 /// What one task row shows, captured from the scheduler at rebuild time.
 struct TaskRowModel: Equatable {
+    /// Relative dates and localized clock times can change while run dates stay the same.
+    struct DateContext: Equatable {
+        let day: Date
+        let calendar: Calendar
+        let locale: Locale
+
+        init(now: Date = Date(), calendar: Calendar = .current, locale: Locale = .current) {
+            day = calendar.startOfDay(for: now)
+            self.calendar = calendar
+            self.locale = locale
+        }
+    }
+
     let task: TaskDefinition
     let status: TaskDisplayStatus
     let nextRun: Date?
@@ -14,10 +27,12 @@ struct TaskRowModel: Equatable {
     /// Log for the output shown in the expanded details.
     let logPath: String?
     let logAvailable: Bool
+    let dateContext: DateContext
 
     @MainActor
-    init(_ task: TaskDefinition, scheduler: TaskScheduler, expanded: Bool, completedTail: (RunRecord) -> [String]) {
+    init(_ task: TaskDefinition, scheduler: TaskScheduler, expanded: Bool, dateContext: DateContext, completedTail: (RunRecord) -> [String]) {
         self.task = task
+        self.dateContext = dateContext
         status = scheduler.status(task.id)
         nextRun = scheduler.nextRun(task.id)
         let runtime = scheduler.runtime(task.id)

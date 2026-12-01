@@ -67,7 +67,8 @@ enum ProcessRow {
                 Self.sameEntries(lhs.tree, rhs.tree, descriptions: true)
         case (.task(let lhs, let lhsExpanded), .task(let rhs, let rhsExpanded)):
             lhsExpanded == rhsExpanded && lhs.task == rhs.task && lhs.status == rhs.status &&
-                lhs.nextRun == rhs.nextRun && lhs.lastAttempt?.summary == rhs.lastAttempt?.summary
+                lhs.nextRun == rhs.nextRun && lhs.lastAttempt?.summary == rhs.lastAttempt?.summary &&
+                lhs.dateContext == rhs.dateContext
         case (.taskDetails(let lhs, let lhsFull), .taskDetails(let rhs, let rhsFull)):
             lhsFull == rhsFull && lhs == rhs
         default: false
@@ -916,9 +917,10 @@ extension ProcessListController {
         } else if tasks.isEmpty && !query.isEmpty {
             rows.append(.message("No results found"))
         }
+        let dateContext = TaskRowModel.DateContext()
         for task in tasks {
             let expanded = expandedTask == task.id
-            let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded) { run in
+            let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded, dateContext: dateContext) { run in
                 completedTail(for: task.id, run: run)
             }
             rows.append(.task(model, expanded))
