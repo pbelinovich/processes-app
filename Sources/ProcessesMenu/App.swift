@@ -214,13 +214,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // Wall-clock timers already fire after sleep; these cover wake, clock and time zone changes explicitly.
         let workspace = NSWorkspace.shared.notificationCenter
         systemObservers.append(workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.scheduler.evaluate() }
+            MainActor.assumeIsolated { self?.scheduler.evaluate(retryState: true) }
         })
         for name in [Notification.Name.NSSystemClockDidChange, .NSSystemTimeZoneDidChange] {
             systemObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     NSTimeZone.resetSystemTimeZone()
-                    self?.scheduler.evaluate()
+                    self?.scheduler.evaluate(retryState: true)
                 }
             })
         }

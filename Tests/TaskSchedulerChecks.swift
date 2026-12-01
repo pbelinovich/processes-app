@@ -562,8 +562,11 @@ enum TaskSchedulerChecks {
             expect(chmod(store.stateURL.path, 0o600) == 0, "restore state readability")
             let preserved = try Data(contentsOf: store.stateURL)
             expect(preserved == original, "unreadable state was not replaced")
-            scheduler.reloadFromDisk()
-            expect(scheduler.warning == nil && scheduler.nextWake != nil, "scheduling recovers when state is readable again")
+            clock.now = clock.now.addingTimeInterval(300)
+            scheduler.evaluate(retryState: true)
+            await settle()
+            expect(scheduler.warning == nil && scheduler.nextWake != nil && launcher.requests.count == 1,
+                   "waking after the state is readable again activates scheduling and catches up")
         }
 
         do {

@@ -146,7 +146,11 @@ final class TaskScheduler {
     // MARK: Scheduling
 
     /// Starts due runs, records skipped slots and arms the timer for the next one. Cheap; call on any wake-up.
-    func evaluate() {
+    func evaluate(retryState: Bool = false) {
+        if retryState, stateReadFailed, configError == nil {
+            reloadFromDisk()
+            return
+        }
         guard started, configError == nil, !stateReadFailed else { nextWake = nil; armTimer?(nil); return }
         let date = now()
         let calendar = calendar()
