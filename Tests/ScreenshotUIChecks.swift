@@ -53,6 +53,7 @@ enum ScreenshotUIChecks {
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             controller.view.appearance = window.appearance
             controller.receive(snapshot)
+            controller.showCachedRows()
             controller.systemSummary.update(SystemInformation(cpuPercent: 23, memoryBytes: 10_737_418_240,
                                                               freeDiskBytes: 137_438_953_472, uptime: 98_040))
             controller.selectTab(all ? 1 : 0)
@@ -192,7 +193,12 @@ enum ScreenshotUIChecks {
 
         let controller = ProcessListController()
         _ = controller.view
+        var badgeCount: Int?
+        controller.onSnapshot = { badgeCount = $0.leftoverCount }
         controller.receive(fixture)
+        precondition(badgeCount == fixture.leftoverCount && controller.rows.isEmpty && controller.table.numberOfRows == 0,
+                     "A hidden loaded view publishes the badge without building table rows")
+        controller.showCachedRows()
         func sessionRow(_ id: String) -> Int {
             controller.rows.firstIndex { if case .session(let session, _, _) = $0 { return session.id == id }; return false }!
         }
@@ -204,6 +210,7 @@ enum ScreenshotUIChecks {
         let defaults = ProcessListController()
         _ = defaults.view
         defaults.receive(fixture)
+        defaults.showCachedRows()
         let original = fixture.liveSessions.first { $0.id == "live-vite" }!
         let nowEmpty = AgentSession(id: original.id, kind: original.kind, sessionID: original.sessionID, agentPID: original.agentPID, projectPath: original.projectPath, startedSeconds: original.startedSeconds, state: original.state, processes: [])
         defaults.receive(AttributedSnapshot(liveSessions: [nowEmpty], leftoverSessions: [], otherServers: [], all: []))
@@ -248,6 +255,7 @@ enum ScreenshotUIChecks {
         let longController = ProcessListController()
         _ = longController.view
         longController.receive(longSnapshot)
+        longController.showCachedRows()
         longController.toggleProcess(longEntry.pid)
         let detailRow = longController.rows.firstIndex { if case .details = $0 { return true }; return false }!
         let detail = longController.tableView(longController.table, viewFor: nil, row: detailRow) as! InlineDetailsCell
@@ -267,6 +275,12 @@ enum ScreenshotUIChecks {
         controller.setQuery("no-such-fixture")
         precondition(processIDs().isEmpty)
         precondition(controller.preferredContentSize.height == 368, "Empty lists shrink to minimum height")
+        controller.setQuery("")
+        controller.stopUpdating()
+        controller.receive(.empty)
+        precondition(badgeCount == 0 && !processIDs().isEmpty, "A closed popover keeps its rows until reopened")
+        controller.showCachedRows()
+        precondition(processIDs().isEmpty, "Reopening renders the latest cached snapshot synchronously")
         precondition(app.windows.allSatisfy { !$0.isVisible }, "No windows may be shown")
         print("PASS: persistent session disclosure, one inline process, search and content sizing")
     }

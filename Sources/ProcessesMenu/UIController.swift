@@ -63,7 +63,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var confirmedSleepDisabled = false
     private var powerSourceChangePending = false
     private var snapshot: AttributedSnapshot = .empty
-    private var projectByPID: [pid_t: String] = [:]
+    private var projectByPID: [pid_t: String]?
     private(set) var rows: [ProcessRow] = []
     private var otherExpanded = false
     private var timer: Timer?
@@ -179,8 +179,6 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             quit.widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
             quit.heightAnchor.constraint(equalToConstant: 24)
         ])
-        refreshLoginItemState()
-        rebuildRows()
     }
 
     private func refreshSleepState() {
@@ -276,17 +274,24 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func startUpdating() {
-        _ = view
-        panelIsOpen = true
-        refreshLoginItemState()
+        showCachedRows()
         refreshSleepState()
         scheduleRefresh(every: 3)
         refreshNow()
         view.window?.makeFirstResponder(search)
     }
 
+    /// Render synchronously from the latest snapshot before starting the next scan.
+    func showCachedRows() {
+        _ = view
+        panelIsOpen = true
+        refreshLoginItemState()
+        rebuildRows()
+    }
+
     func stopUpdating() {
         panelIsOpen = false
+        projectByPID = nil
         systemTask?.cancel()
         systemTask = nil
         timer?.invalidate()
@@ -337,20 +342,21 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     func receive(_ result: AttributedSnapshot) {
         snapshot = result
-        projectByPID = [:]
-        let leftovers = Set(result.leftoverSessions.map(\.id))
-        for session in result.liveSessions + result.leftoverSessions {
-            if expandedSessions[session.id] == nil {
-                expandedSessions[session.id] = leftovers.contains(session.id) || session.uiPriority == 2
-            }
-            for item in session.processes {
-                projectByPID[item.id] = session.projectPath
-                for entry in item.tree { projectByPID[entry.pid] = session.projectPath }
-            }
-            if let pid = session.agentPID { projectByPID[pid] = session.projectPath }
-        }
+        projectByPID = nil
         onSnapshot?(result)
-        if isViewLoaded { rebuildRows() }
+        if panelIsOpen, tabs.selectedSegment != Self.tasksTab { rebuildRows() }
+    }
+
+    private func indexProjects() {
+        var projects: [pid_t: String] = [:]
+        for session in snapshot.liveSessions + snapshot.leftoverSessions {
+            for item in session.processes {
+                projects[item.id] = session.projectPath
+                for entry in item.tree { projects[entry.pid] = session.projectPath }
+            }
+            if let pid = session.agentPID { projects[pid] = session.projectPath }
+        }
+        projectByPID = projects
     }
 
     func selectTab(_ index: Int) {
@@ -375,7 +381,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     private func matches(_ entry: ProcessEntry, project: String = "") -> Bool {
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        return query.isEmpty || [entry.displayName, entry.name, entry.command, entry.workingDirectory, String(entry.pid), project, projectByPID[entry.pid] ?? ""]
+        return query.isEmpty || [entry.displayName, entry.name, entry.command, entry.workingDirectory, String(entry.pid), project, projectByPID?[entry.pid] ?? ""]
             .contains { $0.localizedCaseInsensitiveContains(query) }
             || entry.listeningPorts.contains { $0.localizedCaseInsensitiveContains(query) }
     }
@@ -385,8 +391,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private func rebuildRows() {
-        rows = []
+        guard panelIsOpen else { return }
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty, tabs.selectedSegment != Self.tasksTab, projectByPID == nil { indexProjects() }
+        rows = []
         func appendProcess(_ item: AttributedProcess, session: AgentSession?) {
             rows.append(.process(item, session))
             if expandedProcess == item.id { rows.append(.details(item, fullCommand)) }
@@ -401,7 +409,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
                 default: rows.append(.gap)
                 }
             }
-            let expanded = query.isEmpty ? (expandedSessions[session.id] ?? (leftover || session.uiPriority == 2)) : (searchDisclosure[session.id] ?? true)
+            if expandedSessions[session.id] == nil { expandedSessions[session.id] = leftover || session.uiPriority == 2 }
+            let expanded = query.isEmpty ? (expandedSessions[session.id] ?? false) : (searchDisclosure[session.id] ?? true)
             rows.append(.session(session, expanded, leftover))
             if expanded {
                 let ordered = items.enumerated().sorted {
@@ -674,7 +683,7 @@ extension ProcessListController {
 
     /// The scheduler changed (run started/finished, task edited).
     func tasksDidChange() {
-        guard isViewLoaded, tabs.selectedSegment == Self.tasksTab else { return }
+        guard panelIsOpenForTasks else { return }
         rebuildRows()
     }
 

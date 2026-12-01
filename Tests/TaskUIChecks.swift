@@ -32,6 +32,7 @@ enum TaskUIChecks {
             controller.view.appearance = window.appearance
             controller.systemSummary.update(SystemInformation(cpuPercent: 23, memoryBytes: 10_737_418_240, freeDiskBytes: 137_438_953_472, uptime: 98_040))
             controller.selectTab(ProcessListController.tasksTab)
+            controller.showCachedRows()
             return (controller, window)
         }
         func layout(_ controller: ProcessListController, _ window: NSWindow) {
@@ -82,6 +83,16 @@ enum TaskUIChecks {
         precondition(list.rows.contains { if case .notice(let text, _, _) = $0 { return text.contains("login") }; return false },
                      "a notice explains that missed tasks need the app to open at login")
         precondition(list.rows.filter { if case .task = $0 { return true }; return false }.count == 5, "all five fixture tasks shown")
+        list.stopUpdating()
+        list.scheduler = nil
+        list.tasksDidChange()
+        precondition(list.rows.filter { if case .task = $0 { return true }; return false }.count == 5,
+                     "A hidden Tasks tab skips scheduler-driven row updates")
+        list.showCachedRows()
+        precondition(list.rows.contains { if case .message("Background tasks are not available") = $0 { return true }; return false },
+                     "Reopening Tasks renders the current scheduler state")
+        list.scheduler = scheduler
+        list.tasksDidChange()
         if case .running = scheduler.status("sync") {} else { preconditionFailure("adopted fixture run is shown as running") }
         precondition(Set(scheduler.failedTaskNames) == ["Backup photos", "Long export"], "failed and timed-out tasks drive the indicator")
         list.activateRow(taskRow(list, "sync"))
