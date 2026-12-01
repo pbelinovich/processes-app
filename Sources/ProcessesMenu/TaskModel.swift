@@ -18,9 +18,11 @@ enum TaskSchedule: Codable, Equatable, Sendable {
     /// Local wall-clock time on the given weekdays (1 = Sunday … 7 = Saturday, as in Calendar).
     case weekly(weekdays: [Int], hour: Int, minute: Int)
 
+    static let maxIntervalMinutes = 60 * 24 * 31
+
     var isValid: Bool {
         switch self {
-        case .interval(let minutes): minutes >= 1 && minutes <= 60 * 24 * 31
+        case .interval(let minutes): (1...Self.maxIntervalMinutes).contains(minutes)
         case .daily(let hour, let minute): (0..<24).contains(hour) && (0..<60).contains(minute)
         case .weekly(let days, let hour, let minute):
             !days.isEmpty && days.allSatisfy { (1...7).contains($0) } && (0..<24).contains(hour) && (0..<60).contains(minute)
@@ -29,11 +31,12 @@ enum TaskSchedule: Codable, Equatable, Sendable {
 
     /// First slot strictly after `date`. Interval slots are anchor + k·interval, k ≥ 1.
     func nextSlot(after date: Date, anchor: Date, calendar: Calendar) -> Date? {
+        guard isValid else { return nil }
         switch self {
         case .interval(let minutes):
-            let step = Double(max(1, minutes)) * 60
-            let k = max(1, Int(floor(date.timeIntervalSince(anchor) / step)) + 1)
-            return anchor.addingTimeInterval(Double(k) * step)
+            let step = Double(minutes) * 60
+            let k = max(1, floor(date.timeIntervalSince(anchor) / step) + 1)
+            return anchor.addingTimeInterval(k * step)
         case .daily(let hour, let minute):
             return calendar.nextDate(after: date, matching: DateComponents(hour: hour, minute: minute, second: 0),
                                      matchingPolicy: .nextTime, repeatedTimePolicy: .first, direction: .forward)
@@ -48,13 +51,13 @@ enum TaskSchedule: Codable, Equatable, Sendable {
     /// The most recent slot `s` with `after < s <= now`, or nil. Several missed slots collapse into this one,
     /// which is what makes catch-up run exactly once.
     func latestSlot(after: Date, upTo now: Date, anchor: Date, calendar: Calendar) -> Date? {
-        guard now > after else { return nil }
+        guard isValid, now > after else { return nil }
         switch self {
         case .interval(let minutes):
-            let step = Double(max(1, minutes)) * 60
-            let k = Int(floor(now.timeIntervalSince(anchor) / step))
+            let step = Double(minutes) * 60
+            let k = floor(now.timeIntervalSince(anchor) / step)
             guard k >= 1 else { return nil }
-            let slot = anchor.addingTimeInterval(Double(k) * step)
+            let slot = anchor.addingTimeInterval(k * step)
             return slot > after ? slot : nil
         case .daily, .weekly:
             // Walk forward with the same policy as nextSlot so DST gaps and repeats resolve identically.
@@ -71,6 +74,7 @@ enum TaskSchedule: Codable, Equatable, Sendable {
     }
 
     var summary: String {
+        guard isValid else { return "Invalid schedule" }
         switch self {
         case .interval(let minutes):
             if minutes % 1440 == 0 { return minutes == 1440 ? "Every day" : "Every \(minutes / 1440) days" }
@@ -83,7 +87,7 @@ enum TaskSchedule: Codable, Equatable, Sendable {
             // Monday-first order reads naturally in a schedule.
             let ordered = days.sorted { (($0 + 5) % 7) < (($1 + 5) % 7) }
             let list = ordered.count == 5 && Set(ordered) == [2, 3, 4, 5, 6] ? "Weekdays"
-                : ordered.map { names[($0 - 1 + 7) % 7] }.joined(separator: ", ")
+                : ordered.map { names[$0 - 1] }.joined(separator: ", ")
             return String(format: "%@ at %02d:%02d", list, hour, minute)
         }
     }

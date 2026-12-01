@@ -110,6 +110,12 @@ enum TaskCLIChecks {
         scheduler.reloadFromDisk()
         expect(Set(scheduler.tasks.map(\.id)) == ["hello", "app"] && scheduler.runtime("cli") == nil, "removal applied")
 
+        var invalid = saved
+        invalid.schedule = .weekly(weekdays: [Int.max], hour: 0, minute: 0)
+        try store.write(TaskStore.encoder.encode(TaskConfig(tasks: [invalid])), to: store.configURL)
+        guard case .broken(let message, _) = store.loadConfig() else { fatalError("invalid persisted schedule accepted") }
+        expect(message.contains("invalid schedule"), "invalid persisted weekdays are reported as damage")
+
         // A damaged file is never overwritten by the command line.
         try store.write(Data("{broken".utf8), to: store.configURL)
         let refused = cli("--add-task", "-", stdin: #"{"name":"x","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#)

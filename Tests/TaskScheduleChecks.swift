@@ -108,6 +108,12 @@ enum TaskScheduleChecks {
                "on-time run is not a catch-up")
 
         // Validation.
+        for invalid in [TaskSchedule.interval(minutes: Int.max), .daily(hour: 24, minute: 0),
+                        .weekly(weekdays: [Int.min, Int.max], hour: 9, minute: 30)] {
+            expect(!invalid.isValid && invalid.summary == "Invalid schedule", "invalid schedules are safe to display")
+            expect(invalid.nextSlot(after: anchor, anchor: anchor, calendar: cal) == nil, "invalid schedules have no next slot")
+            expect(invalid.latestSlot(after: anchor, upTo: wake, anchor: anchor, calendar: cal) == nil, "invalid schedules have no due slot")
+        }
         var secret = TaskDefinition(name: "s", executable: "/bin/echo", workingDirectory: "/tmp", schedule: daily)
         secret.environment = ["GITHUB_TOKEN": "x"]
         expect(secret.validationErrors.contains { $0.contains("secret") }, "secrets are rejected")

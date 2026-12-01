@@ -138,6 +138,10 @@ enum TaskUIChecks {
         editor.environment.string = "MODE=fast"
         precondition(editor.current().validationErrors.isEmpty && editor.current().argv() == ["/bin/zsh", "-c", "echo hi"], "shell mode only when chosen")
         precondition(editor.preview.stringValue.contains("PATH /opt/homebrew/bin"), "default PATH shown")
+        editor.unit.selectItem(at: 1)
+        editor.every.stringValue = String(Int.max)
+        editor.changed()
+        precondition(!editor.current().schedule.isValid, "an oversized hourly interval is rejected in preview and on save")
 
         // Menu bar: failure dot keeps size and alignment; orange count unaffected.
         for color in [NSColor.black, .white, .systemOrange] {

@@ -249,7 +249,11 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         let components = Calendar.current.dateComponents([.hour, .minute], from: time.dateValue)
         let hour = components.hour ?? 12, minute = components.minute ?? 0
         switch kind.indexOfSelectedItem {
-        case 0: result.schedule = .interval(minutes: max(0, Int(every.stringValue) ?? 0) * (unit.indexOfSelectedItem == 1 ? 60 : 1))
+        case 0:
+            let multiplier = unit.indexOfSelectedItem == 1 ? 60 : 1
+            let count = Int(every.stringValue) ?? 0
+            let valid = (1...(TaskSchedule.maxIntervalMinutes / multiplier)).contains(count)
+            result.schedule = .interval(minutes: valid ? count * multiplier : 0)
         case 1: result.schedule = .daily(hour: hour, minute: minute)
         default: result.schedule = .weekly(weekdays: weekdays.filter { $0.state == .on }.map(\.tag).sorted(), hour: hour, minute: minute)
         }

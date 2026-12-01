@@ -39,6 +39,7 @@ struct TaskStore: Sendable {
             guard config.version == 1 else { throw Failure.unsupportedVersion(config.version) }
             let ids = config.tasks.map(\.id)
             guard Set(ids).count == ids.count else { throw Failure.duplicateIDs }
+            guard config.tasks.allSatisfy({ $0.schedule.isValid }) else { throw Failure.invalidSchedule }
             return .loaded(config)
         } catch {
             return .broken(message: "tasks.json is damaged: \(Self.describe(error))", backup: backup(configURL))
@@ -147,11 +148,12 @@ struct TaskStore: Sendable {
     }
 
     enum Failure: LocalizedError {
-        case unsupportedVersion(Int), duplicateIDs, damaged(String)
+        case unsupportedVersion(Int), duplicateIDs, invalidSchedule, damaged(String)
         var errorDescription: String? {
             switch self {
             case .unsupportedVersion(let version): "unsupported version \(version)"
             case .duplicateIDs: "two tasks share an id"
+            case .invalidSchedule: "a task has an invalid schedule"
             case .damaged(let message): message + " Fix or reset it in the app first."
             }
         }
