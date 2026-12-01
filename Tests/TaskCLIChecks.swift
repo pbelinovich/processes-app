@@ -54,6 +54,9 @@ enum TaskCLIChecks {
         expect(help.code == 0 && help.output.contains("--add-task") && help.output.contains("\"weekly\""), "guide printed")
         expect(TaskCLI.isInvocation(["ProcessesMenu", "--list-task"]) && cli("--list-task").code == 2,
                "a misspelled task option is a CLI usage error")
+        for option in ["--list-taks", "--unknown", "--enable-login-itme"] {
+            expect(TaskCLI.isInvocation(["ProcessesMenu", option]) && cli(option).code == 2, "unknown long options cannot reach GUI startup")
+        }
         expect(cli("--list-tasks", "extra").code == 2 && cli("--wrong", "--list-tasks").code == 2,
                "only the expected task arguments are accepted")
         expect(!TaskCLI.isInvocation(["ProcessesMenu", "--enable-login-item"]), "other app options keep their own dispatch")

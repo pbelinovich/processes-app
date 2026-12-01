@@ -34,7 +34,8 @@ enum TaskCLI {
     }
 
     static func isInvocation(_ arguments: [String]) -> Bool {
-        arguments.dropFirst().contains { $0.hasPrefix("--") && $0.lowercased().contains("task") }
+        let options = arguments.dropFirst()
+        return options.elementsEqual(["--enable-login-item"]) == false && options.contains { $0.hasPrefix("--") }
     }
 
     static func run(_ arguments: [String], environment: Environment) -> Result {

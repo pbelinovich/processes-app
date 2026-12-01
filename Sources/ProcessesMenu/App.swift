@@ -18,7 +18,7 @@ enum ProcessesMenuApp {
             if result.code == 0 { print(result.output) } else { fputs(result.output + "\n", stderr) }
             exit(result.code)
         }
-        if CommandLine.arguments.contains("--enable-login-item") {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--enable-login-item"]) {
             do {
                 try SMAppService.mainApp.register()
                 guard SMAppService.mainApp.status == .enabled else {
