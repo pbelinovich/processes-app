@@ -1,0 +1,357 @@
+import AppKit
+
+/// Add / edit form. Shows exactly what will run, as whom, where, with which PATH, before saving.
+@MainActor
+final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextViewDelegate {
+    private var task: TaskDefinition
+    private let isNew: Bool
+    var onSave: ((TaskDefinition) throws -> Void)?
+    var onClose: (() -> Void)?
+
+    let name = NSTextField()
+    let mode = NSSegmentedControl(labels: ["Executable + arguments", "Shell command (zsh -c)"], trackingMode: .selectOne, target: nil, action: nil)
+    let executable = NSTextField()
+    let arguments = TaskEditorController.textView()
+    let script = TaskEditorController.textView()
+    let folder = NSTextField()
+    let kind = NSPopUpButton()
+    let every = NSTextField()
+    let unit = NSPopUpButton()
+    let time = NSDatePicker()
+    var weekdays: [NSButton] = []
+    let network = NSButton(checkboxWithTitle: "Needs network: after waking, wait up to 60 s for a connection", target: nil, action: nil)
+    let timeout = NSTextField()
+    let limitEnabled = NSButton(checkboxWithTitle: "Don't catch up if overdue by more than", target: nil, action: nil)
+    let limit = NSTextField()
+    let path = NSTextField()
+    let environment = TaskEditorController.textView()
+    let preview = NSTextField(wrappingLabelWithString: "")
+    let errors = NSTextField(wrappingLabelWithString: "")
+    private var executableRow: NSGridRow!
+    private var argumentsRow: NSGridRow!
+    private var scriptRow: NSGridRow!
+    private var intervalRow: NSGridRow!
+    private var timeRow: NSGridRow!
+    private var weekdayRow: NSGridRow!
+
+    init(task: TaskDefinition?, defaultFolder: String = NSHomeDirectory()) {
+        isNew = task == nil
+        self.task = task ?? TaskDefinition(name: "", workingDirectory: defaultFolder, schedule: .daily(hour: 12, minute: 0))
+        super.init(nibName: nil, bundle: nil)
+        title = isNew ? "New Task" : "Edit Task"
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    static func textView() -> NSTextView {
+        let view = NSTextView()
+        view.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        view.isRichText = false
+        view.isAutomaticQuoteSubstitutionEnabled = false
+        view.isAutomaticDashSubstitutionEnabled = false
+        view.isAutomaticTextReplacementEnabled = false
+        view.isAutomaticSpellingCorrectionEnabled = false
+        view.textContainerInset = NSSize(width: 2, height: 4)
+        return view
+    }
+
+    private func scrolled(_ textView: NSTextView, height: CGFloat) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.documentView = textView
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.heightAnchor.constraint(equalToConstant: height).isActive = true
+        scroll.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        textView.minSize = NSSize(width: 0, height: height)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.delegate = self
+        return scroll
+    }
+
+    private func label(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.alignment = .right
+        label.font = .systemFont(ofSize: 12)
+        return label
+    }
+
+    private func note(_ text: String) -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = .systemFont(ofSize: 11)
+        label.textColor = .secondaryLabelColor
+        return label
+    }
+
+    private func withButton(_ field: NSTextField, _ title: String, _ action: Selector) -> NSStackView {
+        let button = PointerButton(title: title, target: self, action: action)
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        let stack = NSStackView(views: [field, button])
+        stack.spacing = 8
+        field.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        return stack
+    }
+
+    override func loadView() {
+        for field in [name, executable, folder, every, timeout, limit, path] {
+            field.delegate = self
+            field.font = .systemFont(ofSize: 12)
+        }
+        executable.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        path.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        name.placeholderString = "Daily task"
+        executable.placeholderString = "gh   or   /opt/homebrew/bin/age"
+        path.placeholderString = TaskDefinition.defaultPath
+        mode.target = self
+        mode.action = #selector(changed)
+        kind.addItems(withTitles: ["Every…", "Daily", "On weekdays"])
+        kind.target = self
+        kind.action = #selector(changed)
+        unit.addItems(withTitles: ["minutes", "hours"])
+        unit.target = self
+        unit.action = #selector(changed)
+        time.datePickerStyle = .textFieldAndStepper
+        time.datePickerElements = .hourMinute
+        time.target = self
+        time.action = #selector(changed)
+        let symbols = Calendar.current.shortWeekdaySymbols
+        // Monday first; values are Calendar weekdays (1 = Sunday).
+        weekdays = [2, 3, 4, 5, 6, 7, 1].map { day in
+            let button = NSButton(checkboxWithTitle: symbols[day - 1], target: self, action: #selector(changed))
+            button.tag = day
+            return button
+        }
+        for button in [network, limitEnabled] { button.target = self; button.action = #selector(changed) }
+        every.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        timeout.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        limit.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        name.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        path.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        preview.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        preview.isSelectable = true
+        preview.preferredMaxLayoutWidth = 380
+        errors.textColor = .systemRed
+        errors.font = .systemFont(ofSize: 11)
+        errors.preferredMaxLayoutWidth = 380
+
+        let intervalStack = NSStackView(views: [every, unit])
+        let timeoutStack = NSStackView(views: [timeout, note("minutes")])
+        let limitStack = NSStackView(views: [limitEnabled, limit, note("hours")])
+        let weekdayStack = NSStackView(views: weekdays)
+        weekdayStack.spacing = 6
+        let argumentsScroll = scrolled(arguments, height: 54)
+        let scriptScroll = scrolled(script, height: 54)
+        let environmentScroll = scrolled(environment, height: 40)
+
+        let grid = NSGridView(views: [
+            [label("Name"), name],
+            [label("Command"), mode],
+            [label("Executable"), withButton(executable, "Choose…", #selector(chooseExecutable))],
+            [label("Arguments"), argumentsScroll],
+            [label("Shell command"), scriptScroll],
+            [label("Folder"), withButton(folder, "Choose…", #selector(chooseFolder))],
+            [label("Schedule"), kind],
+            [label("Every"), intervalStack],
+            [label("At"), time],
+            [label("Days"), weekdayStack],
+            [label("Options"), network],
+            [NSGridCell.emptyContentView, limitStack],
+            [label("Timeout"), timeoutStack],
+            [label("PATH"), path],
+            [label("Environment"), environmentScroll],
+            [NSGridCell.emptyContentView, note("One KEY=value per line. Never put passwords or tokens here: let the command read them from Keychain or a protected file.")],
+            [label("Will run"), preview],
+            [NSGridCell.emptyContentView, errors]
+        ])
+        grid.rowSpacing = 8
+        grid.columnSpacing = 10
+        grid.column(at: 0).xPlacement = .trailing
+        grid.rowAlignment = .firstBaseline
+        executableRow = grid.row(at: 2)
+        argumentsRow = grid.row(at: 3)
+        scriptRow = grid.row(at: 4)
+        intervalRow = grid.row(at: 7)
+        timeRow = grid.row(at: 8)
+        weekdayRow = grid.row(at: 9)
+        for index in [3, 4, 14] { grid.row(at: index).yPlacement = .top }
+        argumentsRow.cell(at: 0).yPlacement = .top
+
+        let cancel = PointerButton(title: "Cancel", target: self, action: #selector(cancel))
+        cancel.keyEquivalent = "\u{1b}"
+        let save = PointerButton(title: isNew ? "Add Task" : "Save", target: self, action: #selector(saveTask))
+        save.keyEquivalent = "\r"
+        let buttons = NSStackView(views: [cancel, save])
+        let root = UIBackgroundView()
+        for child in [grid, buttons] as [NSView] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(child)
+        }
+        NSLayoutConstraint.activate([
+            grid.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+            grid.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            grid.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -16),
+            buttons.topAnchor.constraint(equalTo: grid.bottomAnchor, constant: 12),
+            buttons.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            buttons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
+            root.widthAnchor.constraint(equalToConstant: 540)
+        ])
+        view = root
+        fill()
+        changed()
+    }
+
+    private func fill() {
+        name.stringValue = task.name
+        mode.selectedSegment = task.mode == .shell ? 1 : 0
+        executable.stringValue = task.executable
+        arguments.string = task.arguments.joined(separator: "\n")
+        script.string = task.script
+        folder.stringValue = task.workingDirectory
+        var hour = 12, minute = 0
+        switch task.schedule {
+        case .interval(let minutes):
+            kind.selectItem(at: 0)
+            if minutes % 60 == 0 { every.stringValue = String(minutes / 60); unit.selectItem(at: 1) }
+            else { every.stringValue = String(minutes); unit.selectItem(at: 0) }
+        case .daily(let h, let m):
+            kind.selectItem(at: 1); hour = h; minute = m
+        case .weekly(let days, let h, let m):
+            kind.selectItem(at: 2); hour = h; minute = m
+            for button in weekdays { button.state = days.contains(button.tag) ? .on : .off }
+        }
+        if every.stringValue.isEmpty { every.stringValue = "60"; unit.selectItem(at: 0) }
+        if weekdays.allSatisfy({ $0.state == .off }) { for button in weekdays where (2...6).contains(button.tag) { button.state = .on } }
+        var components = DateComponents()
+        components.hour = hour
+        components.minute = minute
+        time.dateValue = Calendar.current.date(from: components) ?? Date()
+        network.state = task.needsNetwork ? .on : .off
+        timeout.stringValue = String(task.timeoutMinutes)
+        limitEnabled.state = task.catchUpLimitHours == nil ? .off : .on
+        limit.stringValue = String(task.catchUpLimitHours ?? 12)
+        path.stringValue = task.path ?? ""
+        environment.string = task.environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
+    }
+
+    /// The definition as currently entered.
+    func current() -> TaskDefinition {
+        var result = task
+        result.name = name.stringValue.trimmingCharacters(in: .whitespaces)
+        result.mode = mode.selectedSegment == 1 ? .shell : .direct
+        result.executable = executable.stringValue.trimmingCharacters(in: .whitespaces)
+        result.arguments = arguments.string.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        while result.arguments.last?.isEmpty == true { result.arguments.removeLast() }
+        result.script = script.string
+        result.workingDirectory = folder.stringValue.trimmingCharacters(in: .whitespaces)
+        let components = Calendar.current.dateComponents([.hour, .minute], from: time.dateValue)
+        let hour = components.hour ?? 12, minute = components.minute ?? 0
+        switch kind.indexOfSelectedItem {
+        case 0: result.schedule = .interval(minutes: max(0, Int(every.stringValue) ?? 0) * (unit.indexOfSelectedItem == 1 ? 60 : 1))
+        case 1: result.schedule = .daily(hour: hour, minute: minute)
+        default: result.schedule = .weekly(weekdays: weekdays.filter { $0.state == .on }.map(\.tag).sorted(), hour: hour, minute: minute)
+        }
+        result.needsNetwork = network.state == .on
+        result.timeoutMinutes = Int(timeout.stringValue) ?? 0
+        result.catchUpLimitHours = limitEnabled.state == .on ? (Int(limit.stringValue) ?? 0) : nil
+        let pathValue = path.stringValue.trimmingCharacters(in: .whitespaces)
+        result.path = pathValue.isEmpty ? nil : pathValue
+        var variables: [String: String] = [:]
+        for line in environment.string.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+            let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            variables[String(parts[0]).trimmingCharacters(in: .whitespaces)] = parts.count > 1 ? String(parts[1]) : ""
+        }
+        result.environment = variables
+        return result
+    }
+
+    static func previewText(_ task: TaskDefinition) -> String {
+        let argv = task.argv()
+        var lines = ["As \(NSUserName()), without administrator rights:"]
+        for (index, argument) in argv.enumerated() { lines.append("  [\(index)] \(argument)") }
+        if task.mode == .direct, !argv[0].hasPrefix("/") || !FileManager.default.isExecutableFile(atPath: argv[0]) {
+            lines.append("  ⚠ “\(task.executable)” is not an executable in PATH")
+        }
+        lines.append("in   \(task.expandedWorkingDirectory)")
+        lines.append("PATH \(task.environment["PATH"] ?? task.effectivePath)")
+        if !task.environment.isEmpty { lines.append("+ \(task.environment.count) variable(s): " + task.environment.keys.sorted().joined(separator: ", ")) }
+        return lines.joined(separator: "\n")
+    }
+
+    @objc func changed() {
+        let shell = mode.selectedSegment == 1
+        executableRow.isHidden = shell
+        argumentsRow.isHidden = shell
+        scriptRow.isHidden = !shell
+        let schedule = kind.indexOfSelectedItem
+        intervalRow.isHidden = schedule != 0
+        timeRow.isHidden = schedule == 0
+        weekdayRow.isHidden = schedule != 2
+        limit.isEnabled = limitEnabled.state == .on
+        let value = current()
+        preview.stringValue = Self.previewText(value)
+        errors.stringValue = ""
+    }
+
+    func controlTextDidChange(_ obj: Notification) { changed() }
+    func textDidChange(_ notification: Notification) { changed() }
+
+    @objc private func chooseExecutable() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.directoryURL = URL(fileURLWithPath: "/opt/homebrew/bin")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        executable.stringValue = url.path
+        changed()
+    }
+
+    @objc private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.directoryURL = URL(fileURLWithPath: current().expandedWorkingDirectory)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        folder.stringValue = url.path
+        changed()
+    }
+
+    @objc private func cancel() { onClose?() }
+
+    @objc private func saveTask() {
+        let value = current()
+        let problems = value.validationErrors
+        guard problems.isEmpty else { errors.stringValue = problems.joined(separator: "\n"); return }
+        do {
+            try onSave?(value)
+            onClose?()
+        } catch {
+            errors.stringValue = error.localizedDescription
+        }
+    }
+}
+
+/// Hosts the editor in its own small window; the popover closes while it is open.
+@MainActor
+final class TaskEditorWindow: NSObject, NSWindowDelegate {
+    private var window: NSWindow?
+
+    func show(_ controller: TaskEditorController) {
+        window?.close()
+        let window = NSWindow(contentViewController: controller)
+        window.styleMask = [.titled, .closable]
+        window.title = controller.title ?? "Task"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.level = .floating
+        controller.onClose = { [weak self] in self?.window?.close() }
+        self.window = window
+        window.center()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) { window = nil }
+}

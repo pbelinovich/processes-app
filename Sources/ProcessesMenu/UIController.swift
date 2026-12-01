@@ -10,6 +10,10 @@ enum ProcessRow {
     case message(String)
     case other(Int, Bool)
     case gap
+    case notice(String, String?, () -> Void)
+    case taskSection(Int)
+    case task(TaskRowModel, Bool)
+    case taskDetails(TaskRowModel, Bool)
 
     var height: CGFloat {
         switch self {
@@ -19,6 +23,10 @@ enum ProcessRow {
         case .details(let item, let full): InlineDetailsCell.height(for: item, fullCommand: full)
         case .message: 26
         case .gap: 4
+        case .notice: 30
+        case .taskSection: 30
+        case .task: 28
+        case .taskDetails(let model, let full): TaskDetailsCell.height(for: model, fullHistory: full)
         }
     }
 
@@ -28,7 +36,19 @@ enum ProcessRow {
 final class ProcessListController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     let search = NSSearchField()
     let table = NSTableView()
-    let tabs = PointerSegmentedControl(labels: ["Agents", "All processes"], trackingMode: .selectOne, target: nil, action: nil)
+    let tabs = PointerSegmentedControl(labels: ["Agents", "All processes", "Tasks"], trackingMode: .selectOne, target: nil, action: nil)
+    static let tasksTab = 2
+    /// Background tasks; nil until the app attaches one (checks attach a fixture scheduler).
+    var scheduler: TaskScheduler?
+    /// Whether the app opens at login (missed tasks only catch up while the app runs).
+    var loginItemEnabled: () -> Bool = { true }
+    var onEnableLoginItem: (() -> Void)?
+    /// Called before a separate window (task editor) opens, so the popover can step aside.
+    var onOpenWindow: (() -> Void)?
+    private let editorWindow = TaskEditorWindow()
+    private var expandedTask: String?
+    private var fullTaskHistory = false
+    private var taskTicker: Timer?
     private let status = NSTextField(labelWithString: "Loading…")
     private let scroll = NSScrollView()
     let systemSummary = SystemSummaryView()
@@ -249,6 +269,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         systemTask = nil
         timer?.invalidate()
         timer = nil
+        taskTicker?.invalidate()
+        taskTicker = nil
         if backgroundUpdates { scheduleRefresh(every: 15) }
         // A pending snapshot and stop continue when the popover closes.
     }
@@ -312,6 +334,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     func selectTab(_ index: Int) {
         _ = view
         tabs.selectedSegment = index
+        updateSearchPlaceholder()
         rebuildRows()
     }
 
@@ -322,7 +345,11 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func controlTextDidChange(_ obj: Notification) { searchDisclosure = [:]; searchOtherExpanded = nil; rebuildRows() }
-    @objc private func filtersChanged() { rebuildRows() }
+    @objc private func filtersChanged() { updateSearchPlaceholder(); rebuildRows() }
+
+    private func updateSearchPlaceholder() {
+        search.placeholderString = tabs.selectedSegment == Self.tasksTab ? "Name, command, or folder" : "Name, port, project, or PID"
+    }
 
     private func matches(_ entry: ProcessEntry, project: String = "") -> Bool {
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -362,7 +389,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
                 for item in ordered { appendProcess(item, session: session) }
             }
         }
-        if tabs.selectedSegment == 1 {
+        if tabs.selectedSegment == Self.tasksTab {
+            appendTaskRows(query: query)
+        } else if tabs.selectedSegment == 1 {
             for entry in snapshot.all.filter({ matches($0) }).sorted(by: {
                 let l = $0.residentBytes ?? 0, r = $1.residentBytes ?? 0
                 return l == r ? $0.pid < $1.pid : l > r
@@ -391,11 +420,13 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             }
         }
         if rows.isEmpty { rows = [.message("No results found")] }
-        status.stringValue = statusMessage ?? (tabs.selectedSegment == 1
+        status.stringValue = statusMessage ?? (tabs.selectedSegment == Self.tasksTab ? taskStatusLine
+            : tabs.selectedSegment == 1
             ? "Processes: \(snapshot.all.filter { matches($0) }.count) · RSS · every 3 s"
             : "Sessions: \(snapshot.liveSessions.count) · left behind: \(snapshot.leftoverCount) · every 3 s")
         status.toolTip = stopErrors ?? status.stringValue
         table.reloadData()
+        updateTaskTicker()
         let height = min(688, max(368, 152 + rows.reduce(CGFloat.zero) { $0 + $1.height }))
         let size = NSSize(width: 560, height: height)
         if preferredContentSize != size {
@@ -431,6 +462,24 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         case .other(let count, let expanded):
             return SessionHeaderCell(otherCount: count, expanded: expanded)
         case .gap: return NSView()
+        case .notice(let text, let button, let action):
+            return UISectionCell(title: text, buttonTitle: button, handler: action)
+        case .taskSection(let count):
+            return UISectionCell(title: "Background tasks (\(count))", buttonTitle: "Add task…", neutral: true) { [weak self] in self?.editTask(nil) }
+        case .task(let model, let expanded):
+            let cell = TaskCell()
+            cell.configure(model, expanded: expanded)
+            cell.onToggle = { [weak self] enabled in self?.setTask(model.task.id, enabled: enabled) }
+            return cell
+        case .taskDetails(let model, let full):
+            let cell = TaskDetailsCell(model: model, fullHistory: full)
+            let id = model.task.id
+            cell.onRun = { [weak self] in self?.scheduler?.runNow(id); self?.rebuildRows() }
+            cell.onStop = { [weak self] in self?.scheduler?.stop(id); self?.rebuildRows() }
+            cell.onEdit = { [weak self] in self?.editTask(model.task) }
+            cell.onDelete = { [weak self] in self?.confirmDelete(model.task) }
+            cell.onToggleHistory = { [weak self] in self?.fullTaskHistory.toggle(); self?.rebuildRows() }
+            return cell
         }
     }
 
@@ -449,6 +498,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             else { searchDisclosure[session.id] = !expanded }
             rebuildRows()
         case .process(let item, _): toggleProcess(item.id)
+        case .task(let model, _): toggleTask(model.task.id)
         default: break
         }
     }
@@ -554,4 +604,128 @@ extension AgentSession {
 
 func uiProcessCount(_ count: Int) -> String {
     "\(count) " + (count == 1 ? "process" : "processes")
+}
+
+// MARK: Background tasks tab
+
+extension ProcessListController {
+    func appendTaskRows(query: String) {
+        guard let scheduler else { rows.append(.message("Background tasks are not available")); return }
+        if let error = scheduler.configError {
+            let copy = error.backup.map { " A copy is at \(($0 as NSString).abbreviatingWithTildeInPath)." } ?? ""
+            rows.append(.notice("⚠ \(error.message) Nothing will run.\(copy)", "Start over…") { [weak self] in self?.confirmResetTasks() })
+        }
+        if let warning = scheduler.warning { rows.append(.notice("⚠ " + warning, nil) {}) }
+        if !loginItemEnabled() {
+            rows.append(.notice("Not opening at login: missed tasks run only while the app is open", "Turn on") { [weak self] in
+                self?.onEnableLoginItem?()
+                self?.rebuildRows()
+            })
+        }
+        let tasks = scheduler.tasks.filter { task in
+            query.isEmpty || [task.name, task.executable, task.script, task.workingDirectory, task.arguments.joined(separator: " ")]
+                .contains { $0.localizedCaseInsensitiveContains(query) }
+        }
+        rows.append(.taskSection(scheduler.tasks.count))
+        if scheduler.tasks.isEmpty && scheduler.configError == nil {
+            rows.append(.message("No tasks yet. Add one to run a command on a schedule."))
+        } else if tasks.isEmpty && !query.isEmpty {
+            rows.append(.message("No results found"))
+        }
+        for task in tasks {
+            let expanded = expandedTask == task.id
+            let model = TaskRowModel(task, scheduler: scheduler, withTail: expanded)
+            rows.append(.task(model, expanded))
+            if expanded { rows.append(.taskDetails(model, fullTaskHistory)) }
+        }
+    }
+
+    var panelIsOpenForTasks: Bool { panelIsOpen && tabs.selectedSegment == Self.tasksTab }
+
+    var taskStatusLine: String {
+        guard let scheduler else { return "Tasks" }
+        let running = scheduler.tasks.filter { scheduler.isActive($0.id) }.count
+        let failed = scheduler.failedTaskNames.count
+        let enabled = scheduler.tasks.filter(\.enabled).count
+        return "Tasks: \(scheduler.tasks.count) · enabled \(enabled) · running \(running)" + (failed > 0 ? " · failed \(failed)" : "")
+    }
+
+    /// The scheduler changed (run started/finished, task edited).
+    func tasksDidChange() {
+        guard isViewLoaded, tabs.selectedSegment == Self.tasksTab else { return }
+        rebuildRows()
+    }
+
+    func toggleTask(_ id: String) {
+        expandedTask = expandedTask == id ? nil : id
+        fullTaskHistory = false
+        rebuildRows()
+    }
+
+    /// Elapsed time and live output tick once a second while the tab is visible and something runs.
+    func updateTaskTicker() {
+        let needed = panelIsOpenForTasks && (scheduler.map { s in s.tasks.contains { s.isActive($0.id) } } ?? false)
+        if needed, taskTicker == nil {
+            let ticker = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.rebuildRows() }
+            }
+            RunLoop.main.add(ticker, forMode: .common)
+            taskTicker = ticker
+        } else if !needed {
+            taskTicker?.invalidate()
+            taskTicker = nil
+        }
+    }
+
+    private func setTask(_ id: String, enabled: Bool) {
+        do { try scheduler?.setEnabled(id, enabled) }
+        catch { statusMessage = error.localizedDescription }
+        rebuildRows()
+    }
+
+    func editTask(_ task: TaskDefinition?) {
+        guard let scheduler else { return }
+        if scheduler.configError != nil {
+            statusMessage = "tasks.json is damaged; start over before editing."
+            rebuildRows()
+            return
+        }
+        let editor = TaskEditorController(task: task)
+        editor.onSave = { [weak self] value in
+            if task == nil { try scheduler.add(value) } else { try scheduler.update(value) }
+            self?.statusMessage = nil
+            self?.expandedTask = value.id
+            self?.rebuildRows()
+        }
+        onOpenWindow?()
+        editorWindow.show(editor)
+    }
+
+    private func confirmDelete(_ task: TaskDefinition) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Delete “\(task.name)”?"
+        alert.informativeText = "Its schedule, run history and logs will be removed." + (scheduler?.isActive(task.id) == true ? " The current run will be stopped." : "")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Delete")
+        alert.buttons[1].hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        do {
+            try scheduler?.delete(task.id)
+            if expandedTask == task.id { expandedTask = nil }
+        } catch { statusMessage = error.localizedDescription }
+        rebuildRows()
+    }
+
+    private func confirmResetTasks() {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Start over with an empty task list?"
+        alert.informativeText = "The damaged tasks.json was already copied aside; you can restore tasks from that copy later."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Start over")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        do { try scheduler?.resetBrokenConfig() } catch { statusMessage = error.localizedDescription }
+        rebuildRows()
+    }
 }

@@ -44,6 +44,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let quickSleepItem = NSMenuItem(title: "Keep Mac awake", action: nil, keyEquivalent: "")
     private var quickMenuTask: Task<Void, Never>?
     private var powerSourceNotification: CFRunLoopSource?
+    private let quickLoginItem = NSMenuItem(title: "Open at Login", action: nil, keyEquivalent: "")
+    private let scheduler = TaskScheduler(store: .standard)
+    private var taskTimer: DispatchSourceTimer?
+    private var failedTasks: [String] = []
+    private var systemObservers: [NSObjectProtocol] = []
     /// Inputs of the last drawn button. Assigning an image or title makes the status item
     /// re-render its replicants, which re-announces effectiveAppearance; redrawing on every
     /// announcement kept one core busy forever.
@@ -53,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         var dark: Bool
         var leftoverCount: Int
         var sleepDisabled: Bool?
+        var taskFailed: Bool
     }
 
     /// Status bars ignore contentTintColor for template symbols once the button has a title,
@@ -60,18 +66,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func updateButton() {
         guard let button = item?.button else { return }
         let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let state = ButtonState(dark: dark, leftoverCount: leftoverCount, sleepDisabled: sleepDisabled)
+        let state = ButtonState(dark: dark, leftoverCount: leftoverCount, sleepDisabled: sleepDisabled, taskFailed: !failedTasks.isEmpty)
         guard state != drawnButtonState else { return }
         drawnButtonState = state
         let color: NSColor = leftoverCount > 0 ? .systemOrange : dark ? .white : .black
-        button.image = StatusIcon.make(color: color, sleepDisabled: sleepDisabled == true)
+        button.image = StatusIcon.make(color: color, sleepDisabled: sleepDisabled == true, taskFailed: !failedTasks.isEmpty)
         button.attributedTitle = NSAttributedString(string: leftoverCount > 0 ? " \(leftoverCount)" : "", attributes: [
             .foregroundColor: color,
             .font: NSFont.menuBarFont(ofSize: 0)
         ])
         let tasks = leftoverCount > 0 ? "Left behind by agents: \(leftoverCount)" : "Processes · no processes left behind by agents"
         let sleep = sleepDisabled.map { $0 ? "Mac sleep disabled" : "Normal Mac sleep" } ?? "Sleep status unknown"
-        button.toolTip = tasks + "\n" + sleep
+        let failures = failedTasks.isEmpty ? "" : "\nTask failed: " + failedTasks.joined(separator: ", ")
+        button.toolTip = tasks + "\n" + sleep + failures
         button.setAccessibilityLabel(button.toolTip)
     }
 
@@ -90,6 +97,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         quickSleepItem.action = #selector(toggleSleepFromMenu)
         quickSleepItem.isEnabled = false
         quickMenu.addItem(quickSleepItem)
+        quickLoginItem.target = self
+        quickLoginItem.action = #selector(toggleLoginItem)
+        quickMenu.addItem(quickLoginItem)
         // Handle left clicks on mouse-down and own dismissal, so closing the
         // popover cannot turn the same click into another open on mouse-up.
         popover.behavior = .applicationDefined
@@ -139,6 +149,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         }
         controller.startBackgroundUpdating()
+        startTasks()
+    }
+
+    // MARK: Background tasks
+
+    private func startTasks() {
+        controller.scheduler = scheduler
+        controller.loginItemEnabled = { SMAppService.mainApp.status == .enabled }
+        controller.onEnableLoginItem = { [weak self] in self?.setLoginItem(true) }
+        controller.onOpenWindow = { [weak self] in self?.popover.performClose(nil) }
+        scheduler.calendar = { Calendar.current }
+        scheduler.armTimer = { [weak self] date in self?.armTaskTimer(date) }
+        scheduler.onChange = { [weak self] in
+            guard let self else { return }
+            controller.tasksDidChange()
+            let failed = scheduler.failedTaskNames
+            if failed != failedTasks { failedTasks = failed; updateButton() }
+        }
+        // Wall-clock timers already fire after sleep; these cover wake, clock and time zone changes explicitly.
+        let workspace = NSWorkspace.shared.notificationCenter
+        systemObservers.append(workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scheduler.evaluate() }
+        })
+        for name in [Notification.Name.NSSystemClockDidChange, .NSSystemTimeZoneDidChange] {
+            systemObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    NSTimeZone.resetSystemTimeZone()
+                    self?.scheduler.evaluate()
+                }
+            })
+        }
+        scheduler.start()
+    }
+
+    /// One wall-clock timer for the nearest slot; DispatchWallTime keeps counting while the Mac sleeps.
+    private func armTaskTimer(_ date: Date?) {
+        taskTimer?.cancel()
+        taskTimer = nil
+        guard let date else { return }
+        let fire = date.timeIntervalSince1970 + 0.5
+        let deadline = DispatchWallTime(timespec: timespec(tv_sec: Int(fire), tv_nsec: Int((fire - floor(fire)) * 1_000_000_000)))
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(wallDeadline: deadline, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.scheduler.evaluate() } }
+        timer.resume()
+        taskTimer = timer
+    }
+
+    @objc private func toggleLoginItem() {
+        setLoginItem(SMAppService.mainApp.status != .enabled)
+    }
+
+    private func setLoginItem(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            if enabled && SMAppService.mainApp.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = enabled ? "Could not open Processes at login" : "Could not stop opening at login"
+            alert.informativeText = error.localizedDescription + "\nYou can change this in System Settings → General → Login Items."
+            alert.addButton(withTitle: "OK")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+        quickLoginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        controller.tasksDidChange()
     }
 
     private func isInsidePopoverOrButton(_ event: NSEvent) -> Bool {
@@ -162,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let powerSourceNotification { CFRunLoopSourceInvalidate(powerSourceNotification) }
         if let localEventMonitor { NSEvent.removeMonitor(localEventMonitor) }
         if let globalEventMonitor { NSEvent.removeMonitor(globalEventMonitor) }
+        systemObservers.forEach { NotificationCenter.default.removeObserver($0); NSWorkspace.shared.notificationCenter.removeObserver($0) }
     }
 
     @objc private func toggle() {
@@ -189,7 +268,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             defer { quickMenuTask = nil }
             guard let button = item.button else { return }
             quickSleepItem.isEnabled = controller.preventSleep.isEnabled
-            while quickMenu.items.count > 1 { quickMenu.removeItem(at: 1) }
+            quickLoginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+            while quickMenu.items.count > 2 { quickMenu.removeItem(at: 2) }
             quickMenu.addItem(.separator())
             let version = ProcessInfo.processInfo.operatingSystemVersion
             let heading = NSMenuItem(title: "macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", action: nil, keyEquivalent: "")

@@ -2,7 +2,8 @@ import AppKit
 
 @MainActor
 enum StatusIcon {
-    static func make(color: NSColor, sleepDisabled: Bool) -> NSImage? {
+    /// taskFailed: a small red dot at the bottom-left, opposite the blue sleep dot; never changes size or the orange count.
+    static func make(color: NSColor, sleepDisabled: Bool, taskFailed: Bool = false) -> NSImage? {
         guard let pulse = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Processes")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color])) else { return nil }
         pulse.isTemplate = false
@@ -13,6 +14,10 @@ enum StatusIcon {
             if sleepDisabled {
                 NSColor.systemBlue.setFill()
                 NSBezierPath(ovalIn: NSRect(x: rect.maxX - 5, y: rect.minY, width: 5, height: 5)).fill()
+            }
+            if taskFailed {
+                NSColor.systemRed.setFill()
+                NSBezierPath(ovalIn: NSRect(x: rect.minX, y: rect.minY, width: 5, height: 5)).fill()
             }
             return true
         }
