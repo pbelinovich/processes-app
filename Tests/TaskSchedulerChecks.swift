@@ -437,6 +437,39 @@ enum TaskSchedulerChecks {
         }
 
         // 12. Network: waits, and starts anyway after the timeout with a note.
+        for edit in ["disable", "remove", "reschedule", "command", "manual"] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
+            scheduler.start()
+            var job = task("Pending configuration", .interval(minutes: 10))
+            job.needsNetwork = true
+            try scheduler.add(job)
+            clock.now = clock.now.addingTimeInterval(edit == "manual" ? 1 : 600)
+            if edit == "manual" { scheduler.runNow(job.id) } else { scheduler.evaluate() }
+            await settle()
+            let waiting = await network.count
+            expect(waiting == 1, "the claimed run waits for its network")
+            _ = try store.modify(now: clock.now) { config in
+                switch edit {
+                case "disable": config.tasks[0].enabled = false
+                case "remove": config.tasks.removeAll()
+                case "reschedule": config.tasks[0].schedule = .interval(minutes: 60)
+                case "manual":
+                    config.tasks[0].enabled = false
+                    config.tasks[0].schedule = .interval(minutes: 60)
+                    config.tasks[0].arguments = ["updated"]
+                default: config.tasks[0].arguments = ["updated"]
+                }
+            }
+            await network.allowFirst()
+            await settle()
+            if edit == "command" || edit == "manual" {
+                expect(launcher.requests.map(\.argv) == [["/bin/echo", "updated"]], "pending run uses latest argv")
+            } else {
+                expect(launcher.requests.isEmpty && !scheduler.isActive(job.id), "stale scheduled claim cannot launch after \(edit)")
+            }
+        }
+
         for reload in [true, false] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
             let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })

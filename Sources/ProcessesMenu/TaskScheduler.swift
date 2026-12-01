@@ -215,8 +215,10 @@ final class TaskScheduler {
             case .missing:
                 apply(TaskConfig())
                 return
-            case .loaded: break
+            case .loaded(let latest):
+                if latest != config { apply(latest) }
             }
+            guard !Task.isCancelled, state.tasks[task.id]?.current?.runID == runID else { return }
             waitingForNetwork.remove(task.id)
             pending[task.id] = nil
             launch(task.id, runID: runID, notes: notes)
@@ -397,8 +399,11 @@ final class TaskScheduler {
             if !runtime.applyScheduleRevision(of: task), let previous,
                previous.schedule != task.schedule || (!previous.enabled && task.enabled) { runtime.anchor = anchor }
             state.tasks[task.id] = runtime
-            if previous?.enabled == true && !task.enabled, pending[task.id] != nil, running[task.id] == nil {
+            guard pending[task.id] != nil, let current = runtime.current, current.trigger != .manual else { continue }
+            if !task.enabled {
                 cancelPending(task.id, reason: "Disabled before it started.")
+            } else if previous?.scheduleRevision?.id != task.scheduleRevision?.id || previous?.schedule != task.schedule {
+                cancelPending(task.id, reason: "The schedule changed before the run started.")
             }
         }
         for id in Set(old.tasks.map(\.id)).subtracting(ids) {
