@@ -86,6 +86,7 @@ struct TaskStore: Sendable {
         guard ids.allSatisfy({ !$0.isEmpty }) else { throw Failure.emptyID }
         guard Set(ids).count == ids.count else { throw Failure.duplicateIDs }
         guard config.tasks.allSatisfy({ $0.schedule.isValid }) else { throw Failure.invalidSchedule }
+        guard config.tasks.allSatisfy({ $0.scheduleRevision?.effectiveAt.isTaskTimestamp != false }) else { throw Failure.invalidSchedule }
         guard !config.tasks.contains(where: \.hasEmbeddedNUL) else { throw Failure.embeddedNUL }
         return config
     }
@@ -110,7 +111,8 @@ struct TaskStore: Sendable {
         } catch {
             throw Failure.unreadableState(error.localizedDescription)
         }
-        if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1 { return (state, nil) }
+        if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1,
+           state.tasks.values.allSatisfy(\.hasValidValues) { return (state, nil) }
         let copy = backup(data, of: stateURL)
         return (TaskStateFile(), "state.json was damaged and was reset" + (copy.map { "; a copy is at \($0)" } ?? "") + ".")
     }

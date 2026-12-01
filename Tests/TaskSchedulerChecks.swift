@@ -436,6 +436,22 @@ enum TaskSchedulerChecks {
             expect(fresh.warning?.contains("damaged") == true && fresh.tasks.count == 1, "damaged state resets with a warning")
         }
 
+        // Decodable but unreasonable runtime values never reach the timer or formatters.
+        for damagedAnchor in [true, false] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Damaged runtime", .interval(minutes: 5))
+            try store.save(TaskConfig(tasks: [job]))
+            var runtime = TaskRuntimeState(anchor: damagedAnchor ? Date(timeIntervalSince1970: -1e25) : clock.now)
+            if !damagedAnchor {
+                runtime.append(RunRecord(id: "bad", trigger: .manual, startedAt: clock.now, duration: 1e25, status: .succeeded))
+            }
+            try store.save(TaskStateFile(tasks: [job.id: runtime]))
+            let scheduler = makeScheduler(store, launcher, clock)
+            expect(scheduler.warning?.contains("damaged") == true && scheduler.runtime(job.id)?.history.isEmpty == true,
+                   "out-of-range dates or durations are treated as damaged state")
+            expect(scheduler.nextWake == clock.now.addingTimeInterval(300), "damaged state cannot re-arm a past slot")
+        }
+
         // 12. Network: waits, and starts anyway after the timeout with a note.
         for edit in ["disable", "remove", "reschedule", "command", "manual"] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()

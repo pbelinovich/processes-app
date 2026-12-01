@@ -46,7 +46,7 @@ enum TaskFormat {
     }
 
     static func duration(_ seconds: TimeInterval) -> String {
-        let value = Int(seconds.rounded())
+        guard let value = RunRecord.displaySeconds(seconds) else { return "—" }
         if value < 60 { return "\(value) s" }
         if value < 3600 { return String(format: "%d:%02d", value / 60, value % 60) }
         return String(format: "%d:%02d:%02d", value / 3600, value % 3600 / 60, value % 60)

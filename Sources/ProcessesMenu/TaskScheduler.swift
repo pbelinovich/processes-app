@@ -174,7 +174,7 @@ final class TaskScheduler {
         }
         let wake = config.tasks.compactMap { task in
             state.tasks[task.id].flatMap { ScheduleRules.nextRun(task, state: $0, now: date, calendar: calendar) }
-        }.min()
+        }.filter { $0 > date }.min()
         nextWake = wake
         armTimer?(wake)
         notify()
@@ -291,7 +291,7 @@ final class TaskScheduler {
             recordSkip(in: &taskState, slot: slot, at: endedAt, reason: reason)
         }
         taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt,
-                                   duration: max(0, endedAt.timeIntervalSince(startedAt)), status: outcome.status,
+                                   duration: min(RunRecord.maxDuration, max(0, endedAt.timeIntervalSince(startedAt))), status: outcome.status,
                                    exitCode: outcome.exitCode, signal: outcome.signal, summary: outcome.summary,
                                    logPath: current.logPath))
         taskState.current = nil

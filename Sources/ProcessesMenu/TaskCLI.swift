@@ -180,7 +180,7 @@ enum TaskCLI {
         }
         if let last = state?.history.last {
             var run: [String: Any] = ["status": last.status.rawValue, "startedAt": localISO.string(from: last.startedAt),
-                                      "durationSeconds": Int(last.duration.rounded())]
+                                      "durationSeconds": RunRecord.displaySeconds(last.duration) ?? 0]
             if let code = last.exitCode { run["exitCode"] = Int(code) }
             if let summary = last.summary { run["summary"] = summary }
             if let log = last.logPath { run["log"] = log }

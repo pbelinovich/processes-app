@@ -245,8 +245,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func armTaskTimer(_ date: Date?) {
         taskTimer?.cancel()
         taskTimer = nil
-        guard let date else { return }
+        guard let date, date.isTaskTimestamp else { return }
         let fire = date.timeIntervalSince1970 + 0.5
+        guard fire > Date().timeIntervalSince1970 else {
+            Task { @MainActor [weak self] in self?.scheduler.evaluate() }
+            return
+        }
         let deadline = DispatchWallTime(timespec: timespec(tv_sec: Int(fire), tv_nsec: Int((fire - floor(fire)) * 1_000_000_000)))
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(wallDeadline: deadline, leeway: .seconds(1))
