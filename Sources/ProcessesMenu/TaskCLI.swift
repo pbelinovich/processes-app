@@ -66,10 +66,9 @@ enum TaskCLI {
                 _ = try store.modify(now: environment.now) { config in
                     guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw Failure.usage("No task with id \(id).") }
                     if removeOffline {
-                        if let (state, warning) = try? store.loadState(), warning == nil {
-                            var runtime = state.tasks[id]
-                            let knownIDs = Set(config.tasks.map(\.id)).union(state.tasks.keys)
-                            store.migrateLogs(for: id, knownIDs: knownIDs, runtime: &runtime)
+                        if let (snapshot, warning) = try? store.loadState(), warning == nil {
+                            var runtime = snapshot
+                            store.migrateLogs(for: [id], otherIDs: Set(config.tasks.map(\.id)), state: &runtime)
                         }
                     }
                     if command == "--remove-task" { config.tasks.remove(at: index) } else { config.tasks[index].enabled = command == "--enable-task" }

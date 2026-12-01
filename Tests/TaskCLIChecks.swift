@@ -182,6 +182,33 @@ enum TaskCLIChecks {
         expect(FileManager.default.fileExists(atPath: sharedLog.path) && FileManager.default.fileExists(atPath: migrated.path),
                "removing task ids cannot delete ambiguous or unrelated logs")
 
+        var upper = saved
+        upper.id = "LegacyCase"
+        var lower = saved
+        lower.id = upper.id.lowercased()
+        let caseLog = store.logsURL.appendingPathComponent("LegacyCase/case.log")
+        try store.write(Data("case".utf8), to: caseLog)
+        try store.save(TaskConfig(tasks: [upper, lower]))
+        scheduler.reloadFromDisk()
+        try scheduler.delete(lower.id)
+        try scheduler.delete(upper.id)
+        expect(FileManager.default.fileExists(atPath: caseLog.path), "deleting case aliases never reassigns a legacy shared folder")
+
+        let mixedID = "mixed"
+        let recorded = store.logsURL.appendingPathComponent("mixed/recorded.log")
+        let newer = store.logDirectory(mixedID).appendingPathComponent("newer.log")
+        for log in [recorded, newer] { try store.write(Data("log".utf8), to: log) }
+        let now = Date()
+        var runtime = TaskRuntimeState(anchor: now)
+        runtime.append(RunRecord(id: "recorded", slot: nil, trigger: .manual, startedAt: now, duration: 0,
+                                 status: .succeeded, logPath: recorded.path))
+        var snapshot = TaskStateFile(tasks: [mixedID: runtime])
+        store.migrateLogs(for: [mixedID], state: &snapshot)
+        let migratedRecord = store.logDirectory(mixedID).appendingPathComponent("recorded.log")
+        expect(snapshot.tasks[mixedID]?.history.last?.logPath == migratedRecord.path
+               && FileManager.default.fileExists(atPath: migratedRecord.path) && FileManager.default.fileExists(atPath: newer.path),
+               "recorded legacy logs migrate without replacing an existing new directory")
+
         var invalid = saved
         invalid.id = ""
         expect(invalid.validationErrors.contains { $0.contains("id") }, "empty ids are refused")

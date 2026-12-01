@@ -106,7 +106,7 @@ final class TaskScheduler {
     private func activateLoadedState() {
         stateActivated = true
         let ids = Set(config.tasks.map(\.id))
-        migrateLogs(for: ids, knownIDs: ids.union(state.tasks.keys))
+        store.migrateLogs(for: ids, state: &state)
         let anchor = wholeSecond(now())
         for task in config.tasks {
             if state.tasks[task.id] == nil {
@@ -384,8 +384,7 @@ final class TaskScheduler {
         }
         let old = config
         let ids = Set(updated.tasks.map(\.id))
-        let knownIDs = ids.union(old.tasks.map(\.id)).union(state.tasks.keys)
-        migrateLogs(for: ids.union(old.tasks.map(\.id)), knownIDs: knownIDs)
+        store.migrateLogs(for: ids.union(old.tasks.map(\.id)), state: &state)
         config = updated
         let anchor = wholeSecond(now())
         for task in updated.tasks {
@@ -482,14 +481,6 @@ final class TaskScheduler {
     }
 
     // MARK: Helpers
-
-    private func migrateLogs(for ids: Set<String>, knownIDs: Set<String>) {
-        for id in ids {
-            var runtime = state.tasks[id]
-            store.migrateLogs(for: id, knownIDs: knownIDs, runtime: &runtime)
-            state.tasks[id] = runtime
-        }
-    }
 
     @discardableResult
     private func persist() -> Bool {

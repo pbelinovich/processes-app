@@ -201,34 +201,50 @@ struct TaskStore: Sendable {
         try? FileManager.default.removeItem(at: logDirectory(taskID))
     }
 
-    /// Move legacy folders only when the old key identifies one known task. Keys with replacement
-    /// characters or truncation can't establish ownership, so move only that task's recorded files.
-    func migrateLogs(for taskID: String, knownIDs: Set<String>, runtime: inout TaskRuntimeState?) {
+    func migrateLogs(for ids: Set<String>, otherIDs: Set<String> = [], state: inout TaskStateFile) {
+        let owners = Dictionary(grouping: ids.union(otherIDs).union(state.tasks.keys)) {
+            Self.legacyOwnershipKey(Self.legacyLogKey($0))
+        }
+        for id in ids {
+            let key = Self.legacyLogKey(id)
+            let ownershipKey = Self.legacyOwnershipKey(key)
+            var runtime = state.tasks[id]
+            migrateLogs(for: id, oldKey: key, ownershipKey: ownershipKey,
+                        isShared: (owners[ownershipKey]?.count ?? 0) > 1, runtime: &runtime)
+            state.tasks[id] = runtime
+        }
+    }
+
+    /// Move the entire legacy folder when the old key identifies one known task. If a key
+    /// was sanitized or truncated, migrate only that task's recorded files.
+    private func migrateLogs(for taskID: String, oldKey: String, ownershipKey: String,
+                             isShared: Bool, runtime: inout TaskRuntimeState?) {
         guard !taskID.isEmpty else { return }
-        let oldKey = Self.legacyLogKey(taskID)
         let old = logsURL.appendingPathComponent(oldKey, isDirectory: true)
         let new = logDirectory(taskID)
-        let equivalent = knownIDs.filter {
-            Self.legacyLogKey($0).precomposedStringWithCanonicalMapping.lowercased() ==
-                oldKey.precomposedStringWithCanonicalMapping.lowercased()
-        }
-        let shared = old.appendingPathComponent(".shared-legacy")
         let files = FileManager.default
-        if equivalent.count > 1, files.fileExists(atPath: old.path) {
-            let fd = open(shared.path, O_WRONLY | O_CREAT | O_CLOEXEC, 0o600)
+        let oldExists = files.fileExists(atPath: old.path)
+        guard oldExists || files.fileExists(atPath: new.path) else { return }
+        // Keep a marker next to the old folder so its ownership never changes when an alias is deleted.
+        let shared = logsURL.appendingPathComponent(".legacy-shared-\(Self.digest(Data(ownershipKey.utf8)))")
+        if isShared, oldExists {
+            let fd = open(shared.path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
             if fd >= 0 { close(fd) }
             return
         }
         guard !files.fileExists(atPath: shared.path) else { return }
         let canMoveFolder = !oldKey.contains("_") && oldKey.count < 64 && oldKey.utf8.count <= 64
-        if canMoveFolder { _ = renamex_np(old.path, new.path, UInt32(RENAME_EXCL)) }
+        if oldExists && canMoveFolder { _ = renamex_np(old.path, new.path, UInt32(RENAME_EXCL)) }
 
         func moveLog(_ path: String?) -> String? {
             guard let path else { return nil }
             let source = URL(fileURLWithPath: path)
-            guard source.deletingLastPathComponent().path == old.path else { return path }
+            let parent = source.deletingLastPathComponent()
+            guard parent.lastPathComponent == oldKey,
+                  parent.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path ==
+                      logsURL.resolvingSymlinksInPath().standardizedFileURL.path else { return path }
             let target = new.appendingPathComponent(source.lastPathComponent)
-            if !canMoveFolder, files.fileExists(atPath: source.path) {
+            if files.fileExists(atPath: source.path) {
                 guard (try? prepareDirectory(new)) != nil else { return path }
                 _ = renamex_np(source.path, target.path, UInt32(RENAME_EXCL))
             }
@@ -262,6 +278,11 @@ struct TaskStore: Sendable {
 
     private static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func legacyOwnershipKey(_ key: String) -> String {
+        key.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+            .precomposedStringWithCanonicalMapping
     }
 
     static func describe(_ error: Error) -> String {
