@@ -70,6 +70,14 @@ enum TaskUIChecks {
 
         // Interactions and states.
         let (list, window) = try controller(dark: true, login: false)
+        layout(list, window)
+        precondition(list.openAtLogin.state == .off && list.openAtLogin.title == "Open at login", "login checkbox reflects the system state")
+        precondition(!list.openAtLogin.frame.intersects(list.preventSleep.frame) && list.view.bounds.contains(list.openAtLogin.frame)
+                     && abs(list.openAtLogin.frame.maxX - 548) < 1, "login checkbox sits right of the sleep checkbox without overlap")
+        var requested: Bool?
+        list.onSetLoginItem = { requested = $0 }
+        list.openAtLogin.performClick(nil)
+        precondition(requested == true, "clicking the checkbox asks to open at login")
         guard let scheduler = list.scheduler else { fatalError() }
         precondition(list.rows.contains { if case .notice(let text, _, _) = $0 { return text.contains("login") }; return false },
                      "a notice explains that missed tasks need the app to open at login")

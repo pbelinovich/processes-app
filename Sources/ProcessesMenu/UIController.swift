@@ -42,7 +42,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     var scheduler: TaskScheduler?
     /// Whether the app opens at login (missed tasks only catch up while the app runs).
     var loginItemEnabled: () -> Bool = { true }
-    var onEnableLoginItem: (() -> Void)?
+    /// Turns opening at login on or off; the checkbox then re-reads loginItemEnabled().
+    var onSetLoginItem: ((Bool) -> Void)?
+    let openAtLogin = PointerButton(checkboxWithTitle: "Open at login", target: nil, action: nil)
     /// Called before a separate window (task editor) opens, so the popover can step aside.
     var onOpenWindow: (() -> Void)?
     private let editorWindow = TaskEditorWindow()
@@ -107,6 +109,12 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         preventSleep.action = #selector(togglePreventSleep)
         preventSleep.font = .systemFont(ofSize: 12)
         preventSleep.isEnabled = false
+        openAtLogin.cell = AlignedCheckboxCell(textCell: openAtLogin.title)
+        openAtLogin.setButtonType(.switch)
+        openAtLogin.target = self
+        openAtLogin.action = #selector(toggleOpenAtLogin)
+        openAtLogin.font = .systemFont(ofSize: 12)
+        openAtLogin.toolTip = "Open Processes when you log in. Missed background tasks run only while the app is open."
         preventSleep.toolTip = "The first change requires an administrator password to set up access. Later changes need no password. Works on power and battery. Do not put an awake Mac in a bag."
         let column = NSTableColumn(identifier: .init("process"))
         column.width = 560
@@ -130,7 +138,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         scroll.documentView = table
         let separator = NSBox()
         separator.boxType = .separator
-        for child in [tabs, search, refresh, scroll, separator, systemSummary, preventSleep, status, quit] {
+        for child in [tabs, search, refresh, scroll, separator, systemSummary, preventSleep, openAtLogin, status, quit] {
             child.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(child)
         }
@@ -159,7 +167,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             systemSummary.trailingAnchor.constraint(equalTo: quit.leadingAnchor, constant: -8),
             systemSummary.heightAnchor.constraint(equalToConstant: 14),
             preventSleep.leadingAnchor.constraint(equalTo: tabs.leadingAnchor),
-            preventSleep.trailingAnchor.constraint(lessThanOrEqualTo: tabs.trailingAnchor),
+            preventSleep.trailingAnchor.constraint(lessThanOrEqualTo: openAtLogin.leadingAnchor, constant: -12),
+            openAtLogin.trailingAnchor.constraint(equalTo: tabs.trailingAnchor),
+            openAtLogin.centerYAnchor.constraint(equalTo: preventSleep.centerYAnchor),
             preventSleep.topAnchor.constraint(equalTo: separator.bottomAnchor, constant: 8),
             status.leadingAnchor.constraint(equalTo: tabs.leadingAnchor),
             status.bottomAnchor.constraint(equalTo: systemSummary.topAnchor, constant: -2),
@@ -169,6 +179,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             quit.widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
             quit.heightAnchor.constraint(equalToConstant: 24)
         ])
+        refreshLoginItemState()
         rebuildRows()
     }
 
@@ -227,6 +238,16 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         }
     }
 
+    @objc private func toggleOpenAtLogin() {
+        onSetLoginItem?(openAtLogin.state != .on)
+        refreshLoginItemState()
+    }
+
+    func refreshLoginItemState() {
+        let state: NSControl.StateValue = loginItemEnabled() ? .on : .off
+        if openAtLogin.state != state { openAtLogin.state = state }
+    }
+
     @objc private func togglePreventSleep() {
         setPreventSleepDisabled(preventSleep.state != .on)
     }
@@ -257,6 +278,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     func startUpdating() {
         _ = view
         panelIsOpen = true
+        refreshLoginItemState()
         refreshSleepState()
         scheduleRefresh(every: 3)
         refreshNow()
@@ -618,7 +640,7 @@ extension ProcessListController {
         if let warning = scheduler.warning { rows.append(.notice("⚠ " + warning, nil) {}) }
         if !loginItemEnabled() {
             rows.append(.notice("Not opening at login: missed tasks run only while the app is open", "Turn on") { [weak self] in
-                self?.onEnableLoginItem?()
+                self?.onSetLoginItem?(true)
                 self?.rebuildRows()
             })
         }

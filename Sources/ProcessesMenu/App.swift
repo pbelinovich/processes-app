@@ -169,7 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func startTasks() {
         controller.scheduler = scheduler
         controller.loginItemEnabled = { SMAppService.mainApp.status == .enabled }
-        controller.onEnableLoginItem = { [weak self] in self?.setLoginItem(true) }
+        controller.onSetLoginItem = { [weak self] enabled in self?.setLoginItem(enabled) }
         controller.onOpenWindow = { [weak self] in self?.popover.performClose(nil) }
         scheduler.calendar = { Calendar.current }
         scheduler.armTimer = { [weak self] date in self?.armTaskTimer(date) }
@@ -241,6 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             alert.runModal()
         }
         quickLoginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        controller.refreshLoginItemState()
         controller.tasksDidChange()
     }
 
