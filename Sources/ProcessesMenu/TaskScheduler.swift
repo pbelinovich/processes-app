@@ -309,12 +309,14 @@ final class TaskScheduler {
 
     enum EditError: LocalizedError {
         case configBroken, invalid([String]), unknownTask, duplicateID
+        case commandConflict(TaskDefinition)
         var errorDescription: String? {
             switch self {
             case .configBroken: "tasks.json is damaged; reset it before editing."
             case .invalid(let errors): errors.joined(separator: "\n")
             case .unknownTask: "This task no longer exists."
             case .duplicateID: "A task with this id already exists."
+            case .commandConflict: "The command changed while the editor was open. Review the refreshed form, reapply your edits, and save again."
             }
         }
     }
@@ -335,7 +337,11 @@ final class TaskScheduler {
         guard errors.isEmpty else { throw EditError.invalid(errors) }
         apply(try store.modify(now: now) { config in
             guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else { throw EditError.unknownTask }
-            let updated = task.applyingEditorChanges(since: original, to: config.tasks[index])
+            let latest = config.tasks[index]
+            if !task.hasSameCommand(as: original), !latest.hasSameCommand(as: original), !latest.hasSameCommand(as: task) {
+                throw EditError.commandConflict(latest)
+            }
+            let updated = task.applyingEditorChanges(since: original, to: latest)
             let mergedErrors = updated.validationErrors(checkWorkingDirectory: false)
             guard mergedErrors.isEmpty else { throw EditError.invalid(mergedErrors) }
             config.tasks[index] = updated

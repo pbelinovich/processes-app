@@ -191,6 +191,10 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         return errors
     }
 
+    func hasSameCommand(as other: Self) -> Bool {
+        mode == other.mode && executable == other.executable && arguments == other.arguments && script == other.script
+    }
+
     /// Applies just the editable fields that differ from the editor's original snapshot.
     func applyingEditorChanges(since original: Self, to latest: Self) -> Self {
         var result = latest

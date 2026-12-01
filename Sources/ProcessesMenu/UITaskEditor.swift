@@ -3,12 +3,12 @@ import AppKit
 /// Add / edit form. Shows exactly what will run, as whom, where, with which PATH, before saving.
 @MainActor
 final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextViewDelegate {
-    private let task: TaskDefinition
+    private var task: TaskDefinition
     private let isNew: Bool
     private var initialForm: TaskDefinition?
     private var initialArguments = ""
     private var initialEnvironment = ""
-    var onSave: ((TaskDefinition) throws -> Void)?
+    var onSave: ((TaskDefinition, TaskDefinition?) throws -> Void)?
     var onClose: (() -> Void)?
 
     let name = NSTextField()
@@ -209,6 +209,10 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             root.widthAnchor.constraint(equalToConstant: 540)
         ])
         view = root
+        loadForm()
+    }
+
+    private func loadForm() {
         fill()
         initialArguments = arguments.string
         initialEnvironment = environment.string
@@ -348,13 +352,17 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
 
     @objc private func cancel() { onClose?() }
 
-    @objc private func saveTask() {
+    @objc func saveTask() {
         let value = current()
         let problems = value.validationErrors
         guard problems.isEmpty else { errors.stringValue = problems.joined(separator: "\n"); return }
         do {
-            try onSave?(value)
+            try onSave?(value, isNew ? nil : task)
             onClose?()
+        } catch TaskScheduler.EditError.commandConflict(let latest) {
+            task = latest
+            loadForm()
+            errors.stringValue = TaskScheduler.EditError.commandConflict(latest).localizedDescription
         } catch {
             errors.stringValue = error.localizedDescription
         }

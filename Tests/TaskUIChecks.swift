@@ -248,6 +248,28 @@ enum TaskUIChecks {
         editor.every.stringValue = String(Int.max)
         editor.changed()
         precondition(!editor.current().schedule.isValid, "an oversized hourly interval is rejected in preview and on save")
+        let original = scheduler.tasks.first { $0.id == "backup" }!
+        let conflictingEditor = TaskEditorController(task: original)
+        _ = conflictingEditor.view
+        var closed = false
+        conflictingEditor.onClose = { closed = true }
+        conflictingEditor.onSave = { try scheduler.update($0, original: $1!) }
+        conflictingEditor.executable.stringValue = "/usr/bin/false"
+        conflictingEditor.changed()
+        precondition(conflictingEditor.preview.string.contains("/usr/bin/false"), "the editor previews its pending direct command")
+        _ = try scheduler.store.modify { config in
+            let index = config.tasks.firstIndex { $0.id == original.id }!
+            config.tasks[index].mode = .shell
+            config.tasks[index].script = "echo latest"
+        }
+        conflictingEditor.saveTask()
+        precondition(!closed && conflictingEditor.errors.stringValue.contains("command changed")
+                     && conflictingEditor.current().argv() == ["/bin/zsh", "-c", "echo latest"]
+                     && conflictingEditor.preview.string.contains("echo latest"), "a command conflict refreshes the form and refuses the save")
+        conflictingEditor.script.string = "echo reapplied"
+        conflictingEditor.saveTask()
+        precondition(closed && scheduler.tasks.first { $0.id == original.id }?.script == "echo reapplied",
+                     "reapplying the command uses the refreshed baseline")
         var unusual = scheduler.tasks.first { $0.id == "backup" }!
         unusual.arguments = ["one\nargument", "ends", ""]
         unusual.environment = ["MULTILINE": "one\ntwo=three"]

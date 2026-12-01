@@ -814,8 +814,8 @@ extension ProcessListController {
             return
         }
         let editor = TaskEditorController(task: task)
-        editor.onSave = { [weak self] value in
-            if let task { try scheduler.update(value, original: task) } else { try scheduler.add(value) }
+        editor.onSave = { [weak self] value, original in
+            if let original { try scheduler.update(value, original: original) } else { try scheduler.add(value) }
             self?.statusMessage = nil
             self?.expandedTask = value.id
             self?.rebuildRows()
