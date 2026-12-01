@@ -204,6 +204,16 @@ enum TaskCLIChecks {
         expect(refused.code == 1 && (try? String(contentsOf: store.configURL, encoding: .utf8)) == "{broken", "damaged config left intact")
         scheduler.reloadFromDisk()
         expect(scheduler.configError != nil && scheduler.nextWake == nil, "the app stops scheduling when the file is damaged")
+        let firstBackup = scheduler.configError?.backup
+        expect(firstBackup != nil, "damage has a backup")
+        try store.write(Data("{different damage".utf8), to: store.configURL)
+        guard case .broken(_, let secondBackup?) = store.loadConfig() else { fatalError("second snapshot must be backed up") }
+        try store.write(Data("{broken".utf8), to: store.configURL)
+        guard case .broken(_, let repeatedBackup) = store.loadConfig() else { fatalError("original is still broken") }
+        let firstBytes = try Data(contentsOf: URL(fileURLWithPath: firstBackup!))
+        let secondBytes = try Data(contentsOf: URL(fileURLWithPath: secondBackup))
+        expect(repeatedBackup == firstBackup && firstBackup != secondBackup && firstBytes == Data("{broken".utf8)
+               && secondBytes == Data("{different damage".utf8), "each distinct damaged snapshot is backed up once, including rapid edits")
         print("PASS: task CLI (help, minimal JSON with defaults, refusals, partial update, locked merge with app edits, enable/disable/remove, list, run request, damaged file untouched, live reload)")
     }
 }

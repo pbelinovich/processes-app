@@ -65,9 +65,12 @@ struct TaskStore: Sendable {
     }
 
     func loadConfig() -> LoadResult {
-        guard let data = try? Data(contentsOf: configURL) else {
-            return FileManager.default.fileExists(atPath: configURL.path)
-                ? .broken(message: "Could not read tasks.json.", backup: nil) : .missing
+        let data: Data
+        do {
+            guard let snapshot = try read(configURL) else { return .missing }
+            data = snapshot
+        } catch {
+            return .broken(message: "Could not read tasks.json: \(error.localizedDescription)", backup: nil)
         }
         do {
             let config = try Self.decoder.decode(TaskConfig.self, from: data)
@@ -79,31 +82,38 @@ struct TaskStore: Sendable {
             guard !config.tasks.contains(where: \.hasEmbeddedNUL) else { throw Failure.embeddedNUL }
             return .loaded(config)
         } catch {
-            return .broken(message: "tasks.json is damaged: \(Self.describe(error))", backup: backup(configURL))
+            return .broken(message: "tasks.json is damaged: \(Self.describe(error))", backup: backup(data, of: configURL))
         }
     }
 
     /// A damaged state file is backed up and replaced by an empty one: without history the scheduler
     /// re-anchors at the current time, which can delay a run but never repeats one.
     func loadState() throws -> (TaskStateFile, warning: String?) {
-        let fd = open(stateURL.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        let data: Data
+        do {
+            guard let snapshot = try read(stateURL) else { return (TaskStateFile(), nil) }
+            data = snapshot
+        } catch {
+            throw Failure.unreadableState(error.localizedDescription)
+        }
+        if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1 { return (state, nil) }
+        let copy = backup(data, of: stateURL)
+        return (TaskStateFile(), "state.json was damaged and was reset" + (copy.map { "; a copy is at \($0)" } ?? "") + ".")
+    }
+
+    private func read(_ url: URL) throws -> Data? {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         if fd < 0 {
             let failure = errno
-            if failure == ENOENT { return (TaskStateFile(), nil) }
-            throw Failure.unreadableState(String(cString: strerror(failure)))
+            if failure == ENOENT { return nil }
+            throw POSIXError(.init(rawValue: failure) ?? .EIO)
         }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
-            throw Failure.unreadableState("expected a regular file")
-        }
-        let data: Data
-        do { data = try handle.readToEnd() ?? Data() }
-        catch { throw Failure.unreadableState(error.localizedDescription) }
-        if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1 { return (state, nil) }
-        let copy = backup(stateURL)
-        return (TaskStateFile(), "state.json was damaged and was reset" + (copy.map { "; a copy is at \($0)" } ?? "") + ".")
+        guard fstat(fd, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw Failure.notRegularFile }
+        return try handle.readToEnd() ?? Data()
     }
 
     func save(_ config: TaskConfig) throws { try write(Self.encoder.encode(config), to: configURL) }
@@ -147,7 +157,7 @@ struct TaskStore: Sendable {
     }
 
     /// temp file (0600, O_EXCL) → fsync → rename: readers see either the old or the new file, never a partial one.
-    func write(_ data: Data, to url: URL) throws {
+    func write(_ data: Data, to url: URL, replaceExisting: Bool = true) throws {
         try prepareDirectory(url.deletingLastPathComponent())
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
@@ -163,7 +173,11 @@ struct TaskStore: Sendable {
         }
         if failure == 0 && fsync(fd) != 0 { failure = errno }
         close(fd)
-        if failure == 0 && rename(temporary.path, url.path) != 0 { failure = errno }
+        if failure == 0 {
+            let renamed = replaceExisting ? rename(temporary.path, url.path)
+                : renamex_np(temporary.path, url.path, UInt32(RENAME_EXCL))
+            if renamed != 0 { failure = errno }
+        }
         if failure != 0 {
             unlink(temporary.path)
             throw POSIXError(.init(rawValue: failure) ?? .EIO)
@@ -227,11 +241,18 @@ struct TaskStore: Sendable {
         }
     }
 
-    private func backup(_ url: URL) -> String? {
-        let stamp = Self.stampFormatter.string(from: Date())
-        let copy = url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).damaged-\(stamp)")
-        guard let data = try? Data(contentsOf: url), (try? write(data, to: copy)) != nil else { return nil }
-        return copy.path
+    private func backup(_ data: Data, of url: URL) -> String? {
+        let hash = Self.digest(data)
+        let copy = url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).damaged-\(hash)")
+        if FileManager.default.fileExists(atPath: copy.path) { return copy.path }
+        do {
+            try write(data, to: copy, replaceExisting: false)
+            return copy.path
+        } catch let error as POSIXError where error.code == .EEXIST {
+            return copy.path // Another reader already backed up the same bytes.
+        } catch {
+            return nil
+        }
     }
 
     private static func legacyLogKey(_ value: String) -> String {
@@ -254,7 +275,7 @@ struct TaskStore: Sendable {
     }
 
     enum Failure: LocalizedError {
-        case unsupportedVersion(Int), duplicateIDs, emptyID, invalidSchedule, embeddedNUL, damaged(String), unreadableState(String)
+        case unsupportedVersion(Int), duplicateIDs, emptyID, invalidSchedule, embeddedNUL, notRegularFile, damaged(String), unreadableState(String)
         var errorDescription: String? {
             switch self {
             case .unsupportedVersion(let version): "unsupported version \(version)"
@@ -262,6 +283,7 @@ struct TaskStore: Sendable {
             case .emptyID: "a task has an empty id"
             case .invalidSchedule: "a task has an invalid schedule"
             case .embeddedNUL: "a task contains a NUL character"
+            case .notRegularFile: "expected a regular file"
             case .damaged(let message): message + " Fix or reset it in the app first."
             case .unreadableState(let reason): "Could not read state.json: \(reason). The file was left in place."
             }
