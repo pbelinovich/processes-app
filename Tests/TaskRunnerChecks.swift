@@ -49,7 +49,7 @@ enum TaskRunnerChecks {
         func log(_ request: LaunchRequest) -> String { (try? String(contentsOf: request.logURL, encoding: .utf8)) ?? "" }
 
         // Success, separate argv (no shell), timestamps, stdout/stderr tagged, working folder, STATUS line.
-        let ok = request(["/bin/sh", "-c", "pwd; echo to-stderr >&2; echo 'STATUS: 3 files synced'", "ignored-arg"])
+        let ok = request(["/bin/sh", "-c", "pwd; echo to-stderr >&2; echo 'STATUS: 3 files synced' >&2", "ignored-arg"])
         var outcome = await (try start(ok)).waitForExit()
         expect(outcome.status == .succeeded && outcome.exitCode == 0, "exit 0 succeeds: \(outcome)")
         expect(outcome.summary == "3 files synced", "final STATUS: line becomes the summary: \(String(describing: outcome.summary))")
@@ -59,6 +59,13 @@ enum TaskRunnerChecks {
         expect(okLog.range(of: #"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} out"#, options: .regularExpression) != nil, "lines carry timestamps")
         if okLog.contains("waitid failed") { print("NOTE: waitid is unavailable in this environment; exit detection falls back to polling") }
         expect(mode(ok.logURL.path) == 0o600 && mode(ok.logURL.deletingLastPathComponent().path) == 0o700, "log 0600, folder 0700")
+        let streamLog = try TaskLogWriter(url: request(["/bin/echo"]).logURL, limit: 8192)
+        streamLog.line("STATUS: earlier stdout", stream: "out")
+        streamLog.line("ordinary later stderr", stream: "err")
+        expect(streamLog.statusLine == nil, "an earlier STATUS is ignored when a different line is observed last")
+        streamLog.line("STATUS: latest stderr", stream: "err")
+        expect(streamLog.statusLine == "latest stderr", "the last observed STATUS from either stream becomes the summary")
+        streamLog.close()
 
         // Non-zero exit, argument with spaces stays one argument.
         let fail = request(["/usr/bin/false"])
@@ -67,6 +74,12 @@ enum TaskRunnerChecks {
         let spaced = request(["/bin/echo", "a  b", "$HOME"])
         _ = await (try start(spaced)).waitForExit()
         expect(log(spaced).contains(" out a  b $HOME"), "arguments are not interpreted by a shell")
+        do {
+            _ = try start(request(["/bin/echo", "left\0right"]))
+            expect(false, "runner must reject a command with an embedded NUL")
+        } catch {
+            expect(error.localizedDescription.contains("NUL"), "the runner reports the NUL instead of truncating the argument")
+        }
 
         // Environment: default PATH, no inherited agent markers, values never logged.
         let env = request(["/usr/bin/env"])
@@ -82,9 +95,46 @@ enum TaskRunnerChecks {
         let flood = request(["/bin/sh", "-c", "i=0; while [ $i -lt 20000 ]; do echo line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; echo 'STATUS: done'"], limit: 64 * 1024)
         outcome = await (try start(flood)).waitForExit()
         let size = (try FileManager.default.attributesOfItem(atPath: flood.logURL.path)[.size] as? Int) ?? 0
-        expect(outcome.status == .succeeded && size < 64 * 1024 + 4096, "log is capped near the limit (\(size) bytes)")
-        expect(log(flood).contains("output exceeded"), "truncation is noted")
+        expect(outcome.status == .succeeded && size <= 64 * 1024, "log file never exceeds the limit (\(size) bytes)")
+        expect(log(flood).contains("output exceeded") && log(flood).contains("succeeded, exit 0"),
+               "the capped file retains both the truncation and outcome notes")
         expect(outcome.summary == "done", "STATUS still read after truncation")
+        let oversizedName = TaskDefinition(name: String(repeating: "é", count: 200_000), executable: "/bin/echo",
+                                           workingDirectory: work.path, schedule: .interval(minutes: 60))
+        let cappedHeader = request(["/bin/echo", "captured"], limit: 8192, task: oversizedName)
+        outcome = await (try start(cappedHeader)).waitForExit()
+        let headerSize = try Data(contentsOf: cappedHeader.logURL).count
+        let cappedText = log(cappedHeader)
+        expect(outcome.status == .succeeded && headerSize <= 8192 && cappedText.contains("…")
+               && cappedText.contains("captured") && cappedText.contains("succeeded, exit 0"), "long headers leave room for output and the footer")
+        do {
+            var original = rlimit()
+            expect(getrlimit(RLIMIT_FSIZE, &original) == 0, "read the test process file size limit")
+            let handler = signal(SIGXFSZ, SIG_IGN)
+            defer {
+                _ = setrlimit(RLIMIT_FSIZE, &original)
+                _ = signal(SIGXFSZ, handler)
+            }
+            var limited = original
+            limited.rlim_cur = 1024
+            expect(setrlimit(RLIMIT_FSIZE, &limited) == 0, "impose a file size limit")
+            let limitedRun = try start(request(["/bin/sh", "-c",
+                "i=0; while [ $i -lt 200 ]; do echo 'output for log failure testing'; i=$((i+1)); done; echo 'STATUS: complete'"]))
+            outcome = await limitedRun.waitForExit()
+            expect(outcome.status == .succeeded && outcome.summary?.contains("Could not write the run log") == true
+                   && outcome.summary?.contains("complete") == true && limitedRun.tail(1) == ["STATUS: complete"],
+                   "report a write failure without losing the exit status, summary or tail")
+
+            let writerRequest = request(["/bin/echo"])
+            let writer = try TaskLogWriter(url: writerRequest.logURL, limit: 8192)
+            writer.line(String(repeating: "x", count: 2048), stream: "out")
+            expect(writer.summary(addingFailureTo: nil) != nil, "record the file limit failure")
+            expect(setrlimit(RLIMIT_FSIZE, &original) == 0, "restore the file size limit")
+            writer.line("later output", stream: "out")
+            writer.close()
+            expect(writer.tail(1) == ["later output"] && !log(writerRequest).contains("later output"),
+                   "the failed sink stays disabled while the in-memory tail grows")
+        }
 
         // Timeout.
         let started = Date()
@@ -105,6 +155,25 @@ enum TaskRunnerChecks {
         expect(!alive(childPID) && !alive(hungRun.pid), "children ignoring SIGTERM are force-stopped")
         expect(Date().timeIntervalSince(hungStart) < 6, "force stop follows the grace period")
 
+        // A TERM handler can fork after the stop snapshot and let its leader exit.
+        let lateChild = request(["/bin/sh", "-c", """
+            trap 'trap "" TERM; /bin/sleep 8 >/dev/null 2>&1 & echo $! > late-child.pid; exit 0' TERM
+            echo ready > stop-ready
+            while :; do /bin/sleep 0.05; done
+            """])
+        let lateRun = try start(lateChild)
+        let ready = work.appendingPathComponent("stop-ready")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: ready.path) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        expect(FileManager.default.fileExists(atPath: ready.path), "TERM handler is installed")
+        lateRun.stop()
+        outcome = await lateRun.waitForExit()
+        let latePID = pid_t((try String(contentsOf: work.appendingPathComponent("late-child.pid"), encoding: .utf8))
+            .trimmingCharacters(in: .whitespacesAndNewlines))!
+        for _ in 0..<30 where alive(latePID) { try await Task.sleep(nanoseconds: 10_000_000) }
+        expect(outcome.status == .stopped && !alive(latePID), "a child forked during TERM is killed in the original group")
+
         // Stop by the user; a background child still holding the pipes does not keep the run open.
         let stoppable = request(["/bin/sh", "-c", "/bin/sleep 60 & /bin/sleep 60"])
         let stopRun = try start(stoppable)
@@ -112,10 +181,38 @@ enum TaskRunnerChecks {
         stopRun.stop()
         outcome = await stopRun.waitForExit()
         expect(outcome.status == .stopped, "stop by user: \(outcome)")
-        let detached = request(["/bin/sh", "-c", "(/bin/sleep 3 &) ; echo started"])
+        let detached = request(["/bin/sh", "-c", "/bin/sleep 8 & echo $! > detached.pid; echo started"])
         let detachedStart = Date()
-        outcome = await (try start(detached)).waitForExit()
+        let detachedRun = try LiveTaskLauncher(stopGrace: 0.1).launch(detached)
+        detachedRun.resume()
+        outcome = await detachedRun.waitForExit()
         expect(outcome.status == .succeeded && Date().timeIntervalSince(detachedStart) < 2.5, "leader exit completes the run even if a child holds stdout")
+        let detachedPID = pid_t((try String(contentsOf: work.appendingPathComponent("detached.pid"), encoding: .utf8))
+            .trimmingCharacters(in: .whitespacesAndNewlines))!
+        guard let child = ProcessService.details(detachedPID), child.pbi_pgid == UInt32(detachedRun.pid),
+              child.pbi_status != UInt32(SZOMB) else { fatalError("expected a live child in the original group") }
+        let childEntry = ProcessEntry(pid: detachedPID, name: "sleep", owner: "", uid: child.pbi_uid,
+                                      startedSeconds: child.pbi_start_tvsec, startedMicroseconds: child.pbi_start_tvusec)
+        defer { try? ProcessService.terminate(childEntry, force: true) }
+        expect(ProcessService.taskTree(leader: detachedRun.pid, startedSeconds: detachedRun.pidStartSeconds,
+                                       startedMicroseconds: detachedRun.pidStartMicroseconds).isEmpty,
+               "a reaped leader cannot seed a stop tree even if its original process group still exists")
+        detachedRun.stop()
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let survivor = ProcessService.details(detachedPID)
+        expect(survivor?.pbi_status != UInt32(SZOMB) && survivor?.pbi_start_tvsec == child.pbi_start_tvsec
+               && survivor?.pbi_start_tvusec == child.pbi_start_tvusec, "a completed run's stop handle leaves the surviving child alone")
+        let busy = request(["/bin/sh", "-c", """
+            /usr/bin/yes spill &
+            writer=$!
+            (/bin/sleep 3; kill "$writer" 2>/dev/null) >/dev/null 2>&1 &
+            /bin/sleep 0.1
+            exit 0
+            """], timeout: 0.8, limit: 8192)
+        let busyStart = Date()
+        outcome = await (try start(busy)).waitForExit()
+        expect(outcome.status == .succeeded && outcome.exitCode == 0 && Date().timeIntervalSince(busyStart) < 1.8,
+               "continuous descendant output is bounded and the leader's exit determines the result")
 
         // Missing executable: a clear launch failure, no crash.
         do {
@@ -137,22 +234,28 @@ enum TaskRunnerChecks {
         expect(outcome.status == .interrupted, "adopted run ends as interrupted: \(outcome)")
         _ = await orphanRun.waitForExit()
 
-        // Suspended start: nothing runs before resume(); a crash leftover is found by argv and discarded.
+        // Suspended start: nothing runs before resume(), and aborting the owned child never resumes it.
         let marker = work.appendingPathComponent("ran-\(UUID().uuidString)").path
-        let suspendedRequest = request(["/usr/bin/touch", marker])
-        let claimed = Date()
-        let suspended = try launcher.launch(suspendedRequest)
-        try await Task.sleep(nanoseconds: 300_000_000)
-        expect(!FileManager.default.fileExists(atPath: marker), "a suspended run has not executed")
-        expect(launcher.isSuspended(pid: suspended.pid, seconds: suspended.pidStartSeconds, microseconds: suspended.pidStartMicroseconds), "reported as suspended")
-        let found = launcher.findUnstarted(argv: suspendedRequest.argv, claimedAt: claimed)
-        expect(found?.pid == suspended.pid, "an unstarted run is found by argv and start time")
-        launcher.discard(pid: found!.pid, seconds: found!.seconds, microseconds: found!.microseconds)
-        outcome = await suspended.waitForExit()
-        expect(!FileManager.default.fileExists(atPath: marker) && outcome.signal == SIGKILL, "a discarded run never executes: \(outcome)")
+        let neverStarted = try launcher.launch(request(["/usr/bin/touch", marker], timeout: 0.05))
+        try await Task.sleep(nanoseconds: 150_000_000)
+        neverStarted.abortBeforeResume()
+        expect(!alive(neverStarted.pid) && !FileManager.default.fileExists(atPath: marker),
+               "aborting before resume kills and reaps without executing the command, even after its timeout")
+        _ = await neverStarted.waitForExit()
         let resumedRequest = request(["/usr/bin/touch", marker])
         _ = await (try start(resumedRequest)).waitForExit()
         expect(FileManager.default.fileExists(atPath: marker), "resume() lets it run")
+        let selfStopped = try start(request(["/bin/sh", "-c", "echo ran > self-stopped; kill -STOP $$; /bin/sleep 0.1"]))
+        for _ in 0..<100 where ProcessService.details(selfStopped.pid)?.pbi_status != UInt32(SSTOP) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        expect(FileManager.default.fileExists(atPath: work.appendingPathComponent("self-stopped").path)
+               && ProcessService.details(selfStopped.pid)?.pbi_status == UInt32(SSTOP), "the stopped command already executed user code")
+        expect(launcher.adopt(pid: selfStopped.pid, seconds: selfStopped.pidStartSeconds,
+                             microseconds: selfStopped.pidStartMicroseconds, timeout: 0, logURL: nil) == nil,
+               "recovery keeps its hands off a stopped process")
+        expect(kill(selfStopped.pid, SIGCONT) == 0, "the stopped process was left alone")
+        _ = await selfStopped.waitForExit()
 
         // Log retention: at most 50 per task, newest kept.
         let retention = TaskDefinition(name: "r", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 1))

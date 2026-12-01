@@ -108,11 +108,21 @@ enum TaskScheduleChecks {
                "on-time run is not a catch-up")
 
         // Validation.
+        for invalid in [TaskSchedule.interval(minutes: Int.max), .daily(hour: 24, minute: 0),
+                        .weekly(weekdays: [Int.min, Int.max], hour: 9, minute: 30)] {
+            expect(!invalid.isValid && invalid.summary == "Invalid schedule", "invalid schedules are safe to display")
+            expect(invalid.nextSlot(after: anchor, anchor: anchor, calendar: cal) == nil, "invalid schedules have no next slot")
+            expect(invalid.latestSlot(after: anchor, upTo: wake, anchor: anchor, calendar: cal) == nil, "invalid schedules have no due slot")
+        }
         var secret = TaskDefinition(name: "s", executable: "/bin/echo", workingDirectory: "/tmp", schedule: daily)
         secret.environment = ["GITHUB_TOKEN": "x"]
         expect(secret.validationErrors.contains { $0.contains("secret") }, "secrets are rejected")
         let sudo = TaskDefinition(name: "s", mode: .shell, script: "echo hi && sudo rm x", workingDirectory: "/tmp", schedule: daily)
         expect(sudo.validationErrors.contains { $0.contains("sudo") }, "sudo is rejected")
+        for script in ["/usr/bin/sudo echo example", "'/usr/local/bin/doas' echo example", "\"sudo\" echo example"] {
+            let definition = TaskDefinition(name: "guardrail", mode: .shell, script: script, workingDirectory: "/tmp", schedule: daily)
+            expect(definition.validationErrors.contains { $0.contains("administrator") }, "absolute and quoted elevation tools are rejected")
+        }
         let resolved = TaskDefinition(name: "e", executable: "echo", arguments: ["a b"], workingDirectory: "/tmp", schedule: daily).argv()
         expect(resolved.first == "/bin/echo" && resolved.last == "a b", "argv resolves PATH and keeps arguments separate: \(resolved)")
         print("PASS: schedule math (daily, weekly, interval, DST gap/repeat, time zone change, catch-up once/limit, overlap, validation)")

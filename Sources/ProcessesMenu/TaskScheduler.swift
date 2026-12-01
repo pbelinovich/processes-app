@@ -57,6 +57,8 @@ final class TaskScheduler {
     /// tasks.json could not be read: nothing runs and editing is blocked until reset.
     private(set) var configError: (message: String, backup: String?)?
     private(set) var warning: String?
+    private var stateReadFailed = false
+    private var stateActivated = false
     private(set) var nextWake: Date?
     private var running: [String: any RunningTask] = [:]
     private var pending: [String: Task<Void, Never>] = [:]
@@ -84,49 +86,59 @@ final class TaskScheduler {
             configError = (message, backup)
             config = TaskConfig()
         }
-        let (loadedState, stateWarning) = store.loadState()
-        state = loadedState
-        warning = stateWarning
-        guard configError == nil else { notify(); return }
+        loadState()
+        guard configError == nil, !stateReadFailed else { notify(); return }
+        activateLoadedState()
+    }
+
+    private func loadState() {
+        do {
+            let (loadedState, stateWarning) = try store.loadState()
+            state = loadedState
+            warning = stateWarning
+            stateReadFailed = false
+        } catch {
+            warning = error.localizedDescription
+            stateReadFailed = true
+        }
+    }
+
+    private func activateLoadedState() {
+        stateActivated = true
         let ids = Set(config.tasks.map(\.id))
-        for task in config.tasks where state.tasks[task.id] == nil { state.tasks[task.id] = TaskRuntimeState(anchor: wholeSecond(now())) }
+        let legacyIDs = Set(config.tasks.filter { $0.creationID == nil }.map(\.id))
+        store.migrateLogs(for: legacyIDs, otherIDs: ids, state: &state)
+        let anchor = wholeSecond(now())
+        for task in config.tasks {
+            if state.tasks[task.id] == nil || state.tasks[task.id]?.creationID != task.creationID {
+                state.tasks[task.id] = newRuntime(for: task, anchor: anchor)
+            } else {
+                state.tasks[task.id]?.applyScheduleRevision(of: task)
+            }
+        }
         for id in state.tasks.keys where !ids.contains(id) { state.tasks[id] = nil }
         recover()
         persist()
         evaluate()
     }
 
-    /// Resolves runs that were in progress when the app last stopped, without losing or repeating them.
+    /// Watches verified survivors and accounts for ambiguous claims without signalling a process or replaying a slot.
     private func recover() {
         for task in config.tasks {
             guard var taskState = state.tasks[task.id], let current = taskState.current else { continue }
             let logURL = current.logPath.map { URL(fileURLWithPath: $0) }
             let startedAt = current.startedAt ?? current.claimedAt
-            var neverRan = true
             if let pid = current.pid, let seconds = current.pidStartSeconds, let micro = current.pidStartMicroseconds {
-                if launcher.isSuspended(pid: pid, seconds: seconds, microseconds: micro) {
-                    // Saved but never resumed: the command did not run.
-                    launcher.discard(pid: pid, seconds: seconds, microseconds: micro)
-                } else {
-                    neverRan = false
-                    let remaining = Double(task.timeoutMinutes) * 60 - now().timeIntervalSince(startedAt)
-                    if let handle = launcher.adopt(pid: pid, seconds: seconds, microseconds: micro, timeout: max(0, remaining), logURL: logURL) {
-                        running[task.id] = handle
-                        watch(task.id, handle: handle)
-                        continue
-                    }
-                    taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt,
-                                               duration: 0, status: .interrupted,
-                                               summary: "The app stopped during this run; the exit code is unknown.", logPath: current.logPath))
+                let remaining = Double(task.timeoutMinutes) * 60 - now().timeIntervalSince(startedAt)
+                if let handle = launcher.adopt(pid: pid, seconds: seconds, microseconds: micro, timeout: max(0, remaining), logURL: logURL) {
+                    running[task.id] = handle
+                    watch(task.id, runID: current.runID, handle: handle)
+                    continue
                 }
-            } else if let found = launcher.findUnstarted(argv: task.argv(), claimedAt: current.claimedAt) {
-                // Crash between spawn and saving the PID: the process is still suspended and never ran.
-                launcher.discard(pid: found.pid, seconds: found.seconds, microseconds: found.microseconds)
             }
-            if neverRan && current.trigger != .manual {
-                // Claimed but never ran: give the slot back so it runs once now.
-                taskState.lastDueAt = current.previousDueAt
-            }
+            taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt,
+                                       duration: 0, status: .interrupted,
+                                       summary: "The app stopped during this run; its outcome is unknown.", logPath: current.logPath))
             taskState.current = nil
             state.tasks[task.id] = taskState
         }
@@ -135,12 +147,18 @@ final class TaskScheduler {
     // MARK: Scheduling
 
     /// Starts due runs, records skipped slots and arms the timer for the next one. Cheap; call on any wake-up.
-    func evaluate() {
-        guard started, configError == nil else { nextWake = nil; armTimer?(nil); return }
+    func evaluate(retryState: Bool = false) {
+        if retryState, stateReadFailed, configError == nil {
+            reloadFromDisk()
+            return
+        }
+        guard started, configError == nil, !stateReadFailed else { nextWake = nil; armTimer?(nil); return }
         let date = now()
         let calendar = calendar()
         for task in config.tasks {
             guard var taskState = state.tasks[task.id] else { continue }
+            // Completion accounts for overlaps through the leader's exit time.
+            if running[task.id]?.endedAt != nil { continue }
             // A clock moved far back must not silence the task for days.
             let future = date.addingTimeInterval(86_400)
             if taskState.anchor > future || (taskState.lastDueAt ?? .distantPast) > future {
@@ -152,9 +170,7 @@ final class TaskScheduler {
             switch ScheduleRules.decide(task, state: taskState, now: date, calendar: calendar) {
             case .none: break
             case .skip(let slot, let reason):
-                taskState.lastDueAt = slot
-                taskState.append(RunRecord(id: shortID(), slot: slot, trigger: .scheduled, startedAt: date, duration: 0,
-                                           status: .skipped, summary: reason))
+                recordSkip(in: &taskState, slot: slot, at: date, reason: reason)
                 state.tasks[task.id] = taskState
                 persist()
             case .run(let slot, let catchUp):
@@ -163,40 +179,61 @@ final class TaskScheduler {
         }
         let wake = config.tasks.compactMap { task in
             state.tasks[task.id].flatMap { ScheduleRules.nextRun(task, state: $0, now: date, calendar: calendar) }
-        }.min()
+        }.filter { $0 > date }.min()
         nextWake = wake
         armTimer?(wake)
         notify()
     }
 
+    private func recordSkip(in taskState: inout TaskRuntimeState, slot: Date, at date: Date, reason: String) {
+        taskState.lastDueAt = slot
+        taskState.append(RunRecord(id: shortID(), slot: slot, trigger: .scheduled, startedAt: date, duration: 0,
+                                   status: .skipped, summary: reason))
+    }
+
     private func begin(_ task: TaskDefinition, slot: Date?, trigger: RunTrigger) {
         guard var taskState = state.tasks[task.id], taskState.current == nil, pending[task.id] == nil else { return }
         let runID = shortID()
-        taskState.current = CurrentRun(runID: runID, slot: slot, trigger: trigger, claimedAt: now(), previousDueAt: taskState.lastDueAt)
+        taskState.current = CurrentRun(runID: runID, slot: slot, trigger: trigger, claimedAt: now())
         if let slot { taskState.lastDueAt = slot }
         state.tasks[task.id] = taskState
-        persist() // write-ahead: the claim exists before any process does
+        guard persist() else {
+            recordLaunchFailure(task.id, in: taskState, at: now(), message: warning ?? "Could not save the run claim.")
+            notify()
+            return
+        }
         pending[task.id] = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, state.tasks[task.id]?.current?.runID == runID else { return }
             var notes: [String] = []
             if task.needsNetwork {
                 waitingForNetwork.insert(task.id)
                 notify()
                 let online = await network.waitForNetwork(timeout: networkTimeout)
-                waitingForNetwork.remove(task.id)
                 if !online { notes.append("no network after \(Int(networkTimeout)) s; starting anyway") }
             }
-            guard !Task.isCancelled else { return }
-            launch(task.id, runID: runID, notes: notes)
+            guard !Task.isCancelled, state.tasks[task.id]?.current?.runID == runID else { return }
+            // A network wait can outlast a config edit or a delayed reload notification.
+            switch store.loadConfig() {
+            case .broken(let message, let backup):
+                suspendForBrokenConfig(message: message, backup: backup)
+                return
+            case .missing:
+                apply(TaskConfig())
+                return
+            case .loaded(let latest):
+                if latest != config { apply(latest) }
+            }
+            guard !Task.isCancelled, state.tasks[task.id]?.current?.runID == runID else { return }
+            waitingForNetwork.remove(task.id)
             pending[task.id] = nil
-            notify()
+            launch(task.id, runID: runID, notes: notes)
         }
         notify()
     }
 
     private func launch(_ id: String, runID: String, notes: [String]) {
-        guard let task = config.tasks.first(where: { $0.id == id }), var taskState = state.tasks[id],
-              let current = taskState.current, current.runID == runID else { return }
+        guard configError == nil, let task = config.tasks.first(where: { $0.id == id }), let taskState = state.tasks[id],
+              taskState.current?.runID == runID else { return }
         let startedAt = now()
         let logURL = store.logDirectory(id).appendingPathComponent("\(TaskStore.stampFormatter.string(from: startedAt))-\(runID).log")
         var request = LaunchRequest(taskID: id, runID: runID, name: task.name, argv: task.argv(),
@@ -204,45 +241,62 @@ final class TaskScheduler {
                                     environment: LaunchRequest.environment(for: task, runID: runID),
                                     timeout: Double(task.timeoutMinutes) * 60, logURL: logURL)
         request.notes = notes
-        taskState.lastStartedAt = startedAt
         do {
             let handle = try launcher.launch(request)
-            taskState.current?.startedAt = startedAt
-            taskState.current?.pid = handle.pid
-            taskState.current?.pidStartSeconds = handle.pidStartSeconds
-            taskState.current?.pidStartMicroseconds = handle.pidStartMicroseconds
-            taskState.current?.logPath = logURL.path
-            state.tasks[id] = taskState
-            persist()
+            var launched = taskState
+            launched.lastStartedAt = startedAt
+            launched.current?.startedAt = startedAt
+            launched.current?.pid = handle.pid
+            launched.current?.pidStartSeconds = handle.pidStartSeconds
+            launched.current?.pidStartMicroseconds = handle.pidStartMicroseconds
+            launched.current?.logPath = logURL.path
+            state.tasks[id] = launched
+            guard persist() else {
+                handle.abortBeforeResume()
+                throw LaunchFailure(message: warning ?? "Could not save the process identity.")
+            }
             running[id] = handle
             handle.resume() // only now, with the PID saved, may the command run
             store.pruneLogs(id, keep: [logURL.path])
-            watch(id, handle: handle)
+            watch(id, runID: runID, handle: handle)
         } catch {
-            taskState.current = nil
             let exists = FileManager.default.fileExists(atPath: logURL.path)
-            taskState.append(RunRecord(id: runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt, duration: 0,
-                                       status: .launchFailed, summary: error.localizedDescription, logPath: exists ? logURL.path : nil))
-            state.tasks[id] = taskState
-            persist()
+            recordLaunchFailure(id, in: taskState, at: startedAt, message: error.localizedDescription,
+                                logPath: exists ? logURL.path : nil)
             store.pruneLogs(id)
         }
         notify()
     }
 
-    private func watch(_ id: String, handle: any RunningTask) {
+    private func recordLaunchFailure(_ id: String, in snapshot: TaskRuntimeState, at date: Date, message: String, logPath: String? = nil) {
+        guard let current = snapshot.current else { return }
+        var taskState = snapshot
+        taskState.current = nil
+        taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: date, duration: 0,
+                                   status: .launchFailed, summary: message, logPath: logPath))
+        state.tasks[id] = taskState
+        persist()
+    }
+
+    private func watch(_ id: String, runID: String, handle: any RunningTask) {
         Task { [weak self] in
             let outcome = await handle.waitForExit()
-            self?.complete(id, outcome: outcome)
+            self?.complete(id, runID: runID, handle: handle, outcome: outcome)
         }
     }
 
-    private func complete(_ id: String, outcome: RunOutcome) {
+    private func complete(_ id: String, runID: String, handle: any RunningTask, outcome: RunOutcome) {
+        guard running[id] === handle, var taskState = state.tasks[id],
+              let current = taskState.current, current.runID == runID else { return }
         running[id] = nil
-        guard var taskState = state.tasks[id], let current = taskState.current else { evaluate(); return }
         let startedAt = current.startedAt ?? current.claimedAt
+        let endedAt = outcome.endedAt ?? now()
+        if configError == nil, let task = config.tasks.first(where: { $0.id == id }),
+           case .skip(let slot, let reason) = ScheduleRules.decide(task, state: taskState, now: endedAt, calendar: calendar()) {
+            recordSkip(in: &taskState, slot: slot, at: endedAt, reason: reason)
+        }
         taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt,
-                                   duration: max(0, now().timeIntervalSince(startedAt)), status: outcome.status,
+                                   duration: min(RunRecord.maxDuration, max(0, endedAt.timeIntervalSince(startedAt))), status: outcome.status,
                                    exitCode: outcome.exitCode, signal: outcome.signal, summary: outcome.summary,
                                    logPath: current.logPath))
         taskState.current = nil
@@ -255,12 +309,14 @@ final class TaskScheduler {
 
     enum EditError: LocalizedError {
         case configBroken, invalid([String]), unknownTask, duplicateID
+        case commandConflict(TaskDefinition)
         var errorDescription: String? {
             switch self {
             case .configBroken: "tasks.json is damaged; reset it before editing."
             case .invalid(let errors): errors.joined(separator: "\n")
             case .unknownTask: "This task no longer exists."
             case .duplicateID: "A task with this id already exists."
+            case .commandConflict: "The command changed while the editor was open. Review the refreshed form, reapply your edits, and save again."
             }
         }
     }
@@ -269,26 +325,33 @@ final class TaskScheduler {
         guard configError == nil else { throw EditError.configBroken }
         let errors = task.validationErrors
         guard errors.isEmpty else { throw EditError.invalid(errors) }
-        apply(try store.modify { config in
+        apply(try store.modify(now: now) { config in
             guard !config.tasks.contains(where: { $0.id == task.id }) else { throw EditError.duplicateID }
             config.tasks.append(task)
         })
     }
 
-    func update(_ task: TaskDefinition) throws {
+    func update(_ task: TaskDefinition, original: TaskDefinition) throws {
         guard configError == nil else { throw EditError.configBroken }
         let errors = task.validationErrors
         guard errors.isEmpty else { throw EditError.invalid(errors) }
-        apply(try store.modify { config in
+        apply(try store.modify(now: now) { config in
             guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else { throw EditError.unknownTask }
-            config.tasks[index] = task
+            let latest = config.tasks[index]
+            if !task.hasSameCommand(as: original), !latest.hasSameCommand(as: original), !latest.hasSameCommand(as: task) {
+                throw EditError.commandConflict(latest)
+            }
+            let updated = task.applyingEditorChanges(since: original, to: latest)
+            let mergedErrors = updated.validationErrors(checkWorkingDirectory: false)
+            guard mergedErrors.isEmpty else { throw EditError.invalid(mergedErrors) }
+            config.tasks[index] = updated
         })
     }
 
     /// Disabling lets a run in progress finish; use stop() to end it.
     func setEnabled(_ id: String, _ enabled: Bool) throws {
         guard configError == nil else { throw EditError.configBroken }
-        apply(try store.modify { config in
+        apply(try store.modify(now: now) { config in
             guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw EditError.unknownTask }
             config.tasks[index].enabled = enabled
         })
@@ -310,35 +373,58 @@ final class TaskScheduler {
             configError = nil
             apply(TaskConfig())
         case .broken(let message, let backup):
-            configError = (message, backup)
-            nextWake = nil
-            armTimer?(nil)
-            notify()
+            suspendForBrokenConfig(message: message, backup: backup)
         }
+    }
+
+    private func suspendForBrokenConfig(message: String, backup: String?) {
+        configError = (message, backup)
+        nextWake = nil
+        armTimer?(nil)
+        for id in Array(pending.keys) {
+            cancelPending(id, reason: "tasks.json became unreadable before the run started.")
+        }
+        notify()
     }
 
     /// Brings runtime state in line with a new set of definitions.
     private func apply(_ updated: TaskConfig) {
+        if !stateActivated {
+            config = updated
+            if stateReadFailed { loadState() }
+            if stateReadFailed { notify() } else { activateLoadedState() }
+            return
+        }
         let old = config
+        let ids = Set(updated.tasks.map(\.id))
+        let legacyIDs = Set((updated.tasks + old.tasks.filter { !ids.contains($0.id) })
+            .filter { $0.creationID == nil }.map(\.id))
+        store.migrateLogs(for: legacyIDs, otherIDs: ids.union(old.tasks.map(\.id)), state: &state)
         config = updated
         let anchor = wholeSecond(now())
         for task in updated.tasks {
-            guard let previous = old.tasks.first(where: { $0.id == task.id }), state.tasks[task.id] != nil else {
-                state.tasks[task.id] = state.tasks[task.id] ?? TaskRuntimeState(anchor: anchor)
+            guard var runtime = state.tasks[task.id], runtime.creationID == task.creationID else {
+                detachRun(task.id)
+                state.tasks[task.id] = newRuntime(for: task, anchor: anchor)
                 continue
             }
-            // A changed schedule or re-enabling starts counting from now instead of catching up old slots.
-            if previous.schedule != task.schedule || (!previous.enabled && task.enabled) { state.tasks[task.id]?.anchor = anchor }
-            if previous.enabled && !task.enabled, pending[task.id] != nil, running[task.id] == nil {
+            let previous = old.tasks.first { $0.id == task.id }
+            // Legacy definitions edited on disk may lack a revision.
+            if !runtime.applyScheduleRevision(of: task), let previous,
+               previous.schedule != task.schedule || (!previous.enabled && task.enabled) {
+                runtime.anchor = anchor
+                runtime.lastDueAt = nil
+            }
+            state.tasks[task.id] = runtime
+            guard pending[task.id] != nil, let current = runtime.current, current.trigger != .manual else { continue }
+            if !task.enabled {
                 cancelPending(task.id, reason: "Disabled before it started.")
+            } else if previous?.scheduleRevision?.id != task.scheduleRevision?.id || previous?.schedule != task.schedule {
+                cancelPending(task.id, reason: "The schedule changed before the run started.")
             }
         }
-        let ids = Set(updated.tasks.map(\.id))
         for id in Set(old.tasks.map(\.id)).subtracting(ids) {
-            pending[id]?.cancel()
-            pending[id] = nil
-            running[id]?.stop()
-            running[id] = nil
+            detachRun(id)
             state.tasks[id] = nil
             store.removeLogs(id)
         }
@@ -346,8 +432,19 @@ final class TaskScheduler {
         evaluate()
     }
 
+    private func newRuntime(for task: TaskDefinition, anchor: Date) -> TaskRuntimeState {
+        TaskRuntimeState(anchor: anchor, scheduleRevisionID: task.scheduleRevision?.id, creationID: task.creationID)
+    }
+
+    private func detachRun(_ id: String) {
+        pending[id]?.cancel()
+        pending[id] = nil
+        waitingForNetwork.remove(id)
+        running.removeValue(forKey: id)?.stop()
+    }
+
     func runNow(_ id: String) {
-        guard configError == nil, let task = config.tasks.first(where: { $0.id == id }) else { return }
+        guard configError == nil, !stateReadFailed, let task = config.tasks.first(where: { $0.id == id }) else { return }
         begin(task, slot: nil, trigger: .manual)
     }
 
@@ -370,13 +467,11 @@ final class TaskScheduler {
     }
 
     /// Starts over after a damaged tasks.json; the damaged file was already copied aside.
-    func resetBrokenConfig() throws {
-        guard configError != nil else { return }
-        try store.save(TaskConfig())
+    func resetBrokenConfig(backup: String?) throws {
+        do { try store.resetBrokenConfig(backup: backup) }
+        catch { reloadFromDisk(); throw error }
         configError = nil
-        config = TaskConfig()
-        started = false
-        start()
+        apply(TaskConfig())
     }
 
     // MARK: Queries
@@ -416,9 +511,16 @@ final class TaskScheduler {
 
     // MARK: Helpers
 
-    private func persist() {
-        do { try store.save(state) }
-        catch { warning = "Could not save task state: \(error.localizedDescription)" }
+    @discardableResult
+    private func persist() -> Bool {
+        guard !stateReadFailed else { return false }
+        do {
+            try store.save(state)
+            return true
+        } catch {
+            warning = "Could not save task state: \(error.localizedDescription)"
+            return false
+        }
     }
 
     private func notify() { onChange?() }

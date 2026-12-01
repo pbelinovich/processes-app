@@ -48,8 +48,25 @@ struct SystemInformation: Sendable {
             let disk = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory())
             return Self(cpuPercent: cpu, memoryBytes: usedMemory(),
                         freeDiskBytes: (disk?[.systemFreeSize] as? NSNumber)?.uint64Value,
-                        uptime: ProcessInfo.processInfo.systemUptime)
+                        uptime: elapsedUptime())
         }.value
+    }
+
+    static func elapsedUptime(bootTime: () -> timeval? = kernelBootTime,
+                              now: () -> TimeInterval = { Date().timeIntervalSince1970 }) -> TimeInterval {
+        if let boot = bootTime() {
+            return max(0, now() - (Double(boot.tv_sec) + Double(boot.tv_usec) / 1_000_000))
+        }
+        // Darwin's continuous clock also counts time spent asleep.
+        return Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
+    }
+
+    private static func kernelBootTime() -> timeval? {
+        var boot = timeval()
+        var size = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.boottime", &boot, &size, nil, 0) == 0,
+              size == MemoryLayout<timeval>.size, boot.tv_sec > 0 else { return nil }
+        return boot
     }
 
     private static func cpuTicks() -> [UInt32]? {

@@ -53,6 +53,7 @@ enum ScreenshotUIChecks {
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             controller.view.appearance = window.appearance
             controller.receive(snapshot)
+            controller.showCachedRows()
             controller.systemSummary.update(SystemInformation(cpuPercent: 23, memoryBytes: 10_737_418_240,
                                                               freeDiskBytes: 137_438_953_472, uptime: 98_040))
             controller.selectTab(all ? 1 : 0)
@@ -66,7 +67,7 @@ enum ScreenshotUIChecks {
             window.setContentSize(controller.preferredContentSize)
             controller.view.layoutSubtreeIfNeeded()
             controller.table.layoutSubtreeIfNeeded()
-            if let hoverPID, let row = controller.rows.firstIndex(where: { if case .process(let item, _) = $0 { return item.id == hoverPID }; return false }) {
+            if let hoverPID, let row = controller.rows.firstIndex(where: { if case .process(let item, _, _) = $0 { return item.id == hoverPID }; return false }) {
                 let cell = controller.table.view(atColumn: 0, row: row, makeIfNecessary: true) as! ProcessCell
                 cell.setHoveredForCheck(true)
                 precondition(cell.memoryLabel.isHidden && !cell.stop.isHidden, "Hover must replace memory with Stop")
@@ -192,22 +193,36 @@ enum ScreenshotUIChecks {
 
         let controller = ProcessListController()
         _ = controller.view
+        var badgeCount: Int?
+        controller.onSnapshot = { badgeCount = $0.leftoverCount }
         controller.receive(fixture)
+        precondition(badgeCount == fixture.leftoverCount && controller.rows.isEmpty && controller.table.numberOfRows == 0,
+                     "A hidden loaded view publishes the badge without building table rows")
+        controller.showCachedRows()
         func sessionRow(_ id: String) -> Int {
-            controller.rows.firstIndex { if case .session(let session, _, _) = $0 { return session.id == id }; return false }!
+            controller.rows.firstIndex { if case .session(let session, _, _, _) = $0 { return session.id == id }; return false }!
         }
         func processIDs() -> Set<pid_t> {
-            Set(controller.rows.compactMap { if case .process(let item, _) = $0 { return item.id }; return nil })
+            Set(controller.rows.compactMap { if case .process(let item, _, _) = $0 { return item.id }; return nil })
         }
         precondition(processIDs().contains(91_011), "Expanded significant sessions include MCP")
         precondition(!processIDs().contains(91_004), "MCP-only session is collapsed by default")
         let defaults = ProcessListController()
         _ = defaults.view
         defaults.receive(fixture)
+        defaults.showCachedRows()
         let original = fixture.liveSessions.first { $0.id == "live-vite" }!
         let nowEmpty = AgentSession(id: original.id, kind: original.kind, sessionID: original.sessionID, agentPID: original.agentPID, projectPath: original.projectPath, startedSeconds: original.startedSeconds, state: original.state, processes: [])
         defaults.receive(AttributedSnapshot(liveSessions: [nowEmpty], leftoverSessions: [], otherServers: [], all: []))
-        precondition(defaults.rows.contains { if case .session(let session, let expanded, _) = $0 { return session.id == original.id && expanded }; return false }, "Initial disclosure state must survive changes to session processes")
+        precondition(defaults.rows.contains { if case .session(let session, let expanded, _, _) = $0 { return session.id == original.id && !expanded }; return false },
+                     "Automatic disclosure follows the current session when the user has made no choice")
+        let quiet = fixture.liveSessions.first { $0.id == "live-codex" }!
+        let nowLeftover = AgentSession(id: quiet.id, kind: quiet.kind, sessionID: quiet.sessionID, agentPID: nil, projectPath: quiet.projectPath,
+                                       startedSeconds: quiet.startedSeconds, state: .ended, processes: quiet.processes)
+        defaults.receive(AttributedSnapshot(liveSessions: [quiet], leftoverSessions: [], otherServers: [], all: []))
+        defaults.receive(AttributedSnapshot(liveSessions: [], leftoverSessions: [nowLeftover], otherServers: [], all: []))
+        precondition(defaults.rows.contains { if case .session(let session, true, true, _) = $0 { return session.id == quiet.id }; return false },
+                     "A previously auto-collapsed session expands when it becomes a leftover")
         controller.activateRow(sessionRow("live-codex"))
         precondition(processIDs().contains(91_004))
         let emptyRow = sessionRow("live-empty")
@@ -248,6 +263,7 @@ enum ScreenshotUIChecks {
         let longController = ProcessListController()
         _ = longController.view
         longController.receive(longSnapshot)
+        longController.showCachedRows()
         longController.toggleProcess(longEntry.pid)
         let detailRow = longController.rows.firstIndex { if case .details = $0 { return true }; return false }!
         let detail = longController.tableView(longController.table, viewFor: nil, row: detailRow) as! InlineDetailsCell
@@ -267,6 +283,24 @@ enum ScreenshotUIChecks {
         controller.setQuery("no-such-fixture")
         precondition(processIDs().isEmpty)
         precondition(controller.preferredContentSize.height == 368, "Empty lists shrink to minimum height")
+        controller.setQuery("")
+        controller.stopUpdating()
+        controller.receive(.empty)
+        precondition(badgeCount == 0 && !processIDs().isEmpty, "A closed popover keeps its rows until reopened")
+        controller.showCachedRows()
+        precondition(processIDs().isEmpty, "Reopening renders the latest cached snapshot synchronously")
+        controller.selectTab(0)
+        controller.receive(fixture)
+        precondition(processIDs().contains(91_010) && !processIDs().contains(91_004),
+                     "Disappeared sessions revert to default disclosure if they return")
+        controller.setQuery("figma-mcp")
+        controller.activateRow(sessionRow("live-vite"))
+        precondition(processIDs().isEmpty)
+        controller.stopUpdating()
+        controller.receive(.empty)
+        controller.receive(fixture)
+        controller.showCachedRows()
+        precondition(processIDs() == [91_012], "Search overrides are pruned even while the popover is closed")
         precondition(app.windows.allSatisfy { !$0.isVisible }, "No windows may be shown")
         print("PASS: persistent session disclosure, one inline process, search and content sizing")
     }

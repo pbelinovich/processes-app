@@ -6,20 +6,26 @@ import Foundation
 enum TaskCLI {
     static let changedNotification = "local.processes.tasks.changed"
     static let runNotification = "local.processes.tasks.run"
+    static let notificationTaskID = "taskID"
 
     static let commands: Set<String> = ["--tasks-help", "--list-tasks", "--add-task", "--update-task", "--remove-task",
                                         "--enable-task", "--disable-task", "--run-task"]
 
     struct Environment {
         var store: TaskStore
-        var now: Date = Date()
+        var now: () -> Date = Date.init
         var calendar: Calendar = .current
         var readInput: (String) throws -> Data = { argument in
             argument == "-" ? FileHandle.standardInput.readDataToEndOfFile() : try Data(contentsOf: URL(fileURLWithPath: argument))
         }
+        var validate: (TaskDefinition) -> [String] = { $0.validationErrors }
         var isAppRunning: () -> Bool = { false }
-        /// Distributed notification (name, task id) to the running app.
-        var post: (String, String?) -> Void = { _, _ in }
+        /// Distributed notification (name, support directory, task id) to the running app.
+        var post: (String, String, String?) -> Void = { _, _, _ in }
+
+        func notify(_ name: String, id: String? = nil) {
+            post(name, store.notificationScope, id)
+        }
     }
 
     struct Result: Equatable {
@@ -27,10 +33,21 @@ enum TaskCLI {
         var code: Int32
     }
 
+    static func isInvocation(_ arguments: [String]) -> Bool {
+        let options = arguments.dropFirst()
+        return options.elementsEqual(["--enable-login-item"]) == false && options.contains { $0.hasPrefix("--") }
+    }
+
     static func run(_ arguments: [String], environment: Environment) -> Result {
-        guard let command = arguments.first(where: commands.contains) else { return Result(output: guide, code: 2) }
-        let index = arguments.firstIndex(of: command)!
-        let value = arguments.count > index + 1 ? arguments[index + 1] : nil
+        let options = arguments.dropFirst()
+        guard let command = options.first, commands.contains(command) else {
+            return Result(output: "Unknown task option. See --tasks-help.\n\n" + guide, code: 2)
+        }
+        let needsValue = command != "--tasks-help" && command != "--list-tasks"
+        guard options.count <= (needsValue ? 2 : 1) else {
+            return Result(output: "Unexpected arguments for \(command). See --tasks-help.", code: 2)
+        }
+        let value = options.dropFirst().first
         let store = environment.store
         do {
             switch command {
@@ -41,31 +58,25 @@ enum TaskCLI {
             case "--add-task", "--update-task":
                 guard let value else { throw Failure.usage("\(command) needs a JSON file path or - for stdin.") }
                 let input = try environment.readInput(value)
-                var saved: TaskDefinition?
-                _ = try store.modify { config in
-                    let task = try decode(input, existing: command == "--update-task" ? config.tasks : nil)
-                    let errors = task.validationErrors
-                    guard errors.isEmpty else { throw Failure.invalid(errors) }
-                    if let index = config.tasks.firstIndex(where: { $0.id == task.id }) {
-                        guard command == "--update-task" else { throw Failure.usage("A task with id \(task.id) already exists; use --update-task.") }
-                        config.tasks[index] = task
-                    } else {
-                        guard command == "--add-task" else { throw Failure.usage("No task with id \(task.id).") }
-                        config.tasks.append(task)
-                    }
-                    saved = task
-                }
-                environment.post(changedNotification, nil)
-                return Result(output: try json(summary(saved!, environment: environment, includeState: false)) + appliesNote(environment), code: 0)
+                let saved = try saveDefinition(input, updating: command == "--update-task", environment: environment)
+                environment.notify(changedNotification)
+                return Result(output: try json(summary(saved, environment: environment)) + appliesNote(environment), code: 0)
             case "--remove-task", "--enable-task", "--disable-task":
                 guard let id = value else { throw Failure.usage("\(command) needs a task id.") }
-                _ = try store.modify { config in
+                let removeOffline = command == "--remove-task" && !environment.isAppRunning()
+                _ = try store.modify(now: environment.now) { config in
                     guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw Failure.usage("No task with id \(id).") }
+                    if removeOffline, config.tasks[index].creationID == nil {
+                        if let (snapshot, warning) = try? store.loadState(), warning == nil {
+                            var runtime = snapshot
+                            store.migrateLogs(for: [id], otherIDs: Set(config.tasks.map(\.id)), state: &runtime)
+                        }
+                    }
                     if command == "--remove-task" { config.tasks.remove(at: index) } else { config.tasks[index].enabled = command == "--enable-task" }
                 }
                 // The app removes logs itself when it reloads; without the app, do it here.
-                if command == "--remove-task" && !environment.isAppRunning() { store.removeLogs(id) }
-                environment.post(changedNotification, nil)
+                if removeOffline { store.removeLogs(id) }
+                environment.notify(changedNotification)
                 return Result(output: "OK" + appliesNote(environment), code: 0)
             case "--run-task":
                 guard let id = value else { throw Failure.usage("--run-task needs a task id.") }
@@ -73,7 +84,7 @@ enum TaskCLI {
                     throw Failure.usage("No task with id \(id).")
                 }
                 guard environment.isAppRunning() else { throw Failure.usage("Processes is not running; open it first.") }
-                environment.post(runNotification, id)
+                environment.notify(runNotification, id: id)
                 return Result(output: "Requested. Check the result with --list-tasks.", code: 0)
             default:
                 return Result(output: guide, code: 2)
@@ -81,6 +92,52 @@ enum TaskCLI {
         } catch {
             return Result(output: "Error: " + ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription), code: 1)
         }
+    }
+
+    private static func saveDefinition(_ input: Data, updating: Bool, environment: Environment) throws -> TaskDefinition {
+        let store = environment.store
+        func validate(_ task: TaskDefinition) throws {
+            let errors = environment.validate(task)
+            guard errors.isEmpty else { throw Failure.invalid(errors) }
+        }
+        if !updating {
+            let task = try decode(input, existing: nil)
+            try validate(task)
+            _ = try store.modify(now: environment.now) { config in
+                guard !config.tasks.contains(where: { $0.id == task.id }) else {
+                    throw Failure.usage("A task with id \(task.id) already exists; use --update-task.")
+                }
+                config.tasks.append(task)
+            }
+            return task
+        }
+
+        // A folder check may block. Validate against a snapshot, then verify it is still current
+        // under the edit lock. A concurrent edit is merged and validated again outside the lock.
+        for _ in 0..<5 {
+            let tasks: [TaskDefinition]
+            switch store.loadConfig() {
+            case .loaded(let config): tasks = config.tasks
+            case .missing: tasks = []
+            case .broken(let message, _): throw TaskStore.Failure.damaged(message)
+            }
+            let task = try decode(input, existing: tasks)
+            let previous = tasks.first { $0.id == task.id }
+            try validate(task)
+            do {
+                _ = try store.modify(now: environment.now) { config in
+                    guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else {
+                        throw Failure.usage("No task with id \(task.id).")
+                    }
+                    guard config.tasks[index] == previous else { throw Failure.concurrentEdit }
+                    config.tasks[index] = task
+                }
+                return task
+            } catch Failure.concurrentEdit {
+                continue
+            }
+        }
+        throw Failure.concurrentEdit
     }
 
     /// Accepts a partial object; for updates the given keys overlay the existing task with that id.
@@ -102,26 +159,30 @@ enum TaskCLI {
         }
     }
 
-    static func list(_ environment: Environment) throws -> String {
+    static func list(_ environment: Environment, loadState: (TaskStore) throws -> TaskStateFile = { try $0.loadState().0 }) throws -> String {
         switch environment.store.loadConfig() {
         case .missing: return "[]"
         case .broken(let message, _): throw Failure.usage(message)
         case .loaded(let config):
-            return try json(config.tasks.map { summary($0, environment: environment, includeState: true) })
+            guard !config.tasks.isEmpty else { return "[]" }
+            let snapshot = try loadState(environment.store)
+            return try json(config.tasks.map { summary($0, environment: environment, snapshot: snapshot) })
         }
     }
 
-    static func summary(_ task: TaskDefinition, environment: Environment, includeState: Bool) -> [String: Any] {
+    private static func summary(_ task: TaskDefinition, environment: Environment, snapshot: TaskStateFile? = nil) -> [String: Any] {
         var result: [String: Any] = ["id": task.id, "name": task.name, "enabled": task.enabled, "schedule": task.schedule.summary,
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
-        guard includeState else { return result }
-        let state = environment.store.loadState().0.tasks[task.id]
-        if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now, calendar: environment.calendar) {
+        guard let snapshot else { return result }
+        var state = snapshot.tasks[task.id]
+        if state?.creationID != task.creationID { state = nil }
+        state?.applyScheduleRevision(of: task)
+        if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now(), calendar: environment.calendar) {
             result["nextRun"] = localISO.string(from: next)
         }
         if let last = state?.history.last {
             var run: [String: Any] = ["status": last.status.rawValue, "startedAt": localISO.string(from: last.startedAt),
-                                      "durationSeconds": Int(last.duration.rounded())]
+                                      "durationSeconds": RunRecord.displaySeconds(last.duration) ?? 0]
             if let code = last.exitCode { run["exitCode"] = Int(code) }
             if let summary = last.summary { run["summary"] = summary }
             if let log = last.logPath { run["log"] = log }
@@ -147,11 +208,12 @@ enum TaskCLI {
     }
 
     enum Failure: LocalizedError {
-        case usage(String), invalid([String])
+        case usage(String), invalid([String]), concurrentEdit
         var errorDescription: String? {
             switch self {
             case .usage(let message): message
             case .invalid(let errors): "Task not saved:\n- " + errors.joined(separator: "\n- ")
+            case .concurrentEdit: "The task changed while it was being validated. Try again."
             }
         }
     }
@@ -176,7 +238,7 @@ enum TaskCLI {
         "name": "Daily report",
         "executable": "gh",                      // absolute path or a name found in PATH; no shell involved
         "arguments": ["workflow", "run", "report.yml"],   // one array element per argument
-        "workingDirectory": "~/projects/reports",
+        "workingDirectory": "~/projects/reports",   // absolute path; ~ expands to the home folder
         "schedule": {"daily": {"hour": 12, "minute": 0}},
         "needsNetwork": true,                    // optional, default false: waits up to 60 s for a network
         "timeoutMinutes": 15,                    // optional, default 15 (1–1440)
@@ -197,7 +259,7 @@ enum TaskCLI {
         (names containing TOKEN, SECRET, PASSWORD, API_KEY … are refused); let the command read them from Keychain or a file.
       - A missed run (sleep, shutdown, app closed) runs once when the app is back; overlapping runs are skipped.
       - Exit code 0 = success. A final output line "STATUS: <text>" is shown as the run's summary.
-      - Logs: ~/Library/Application Support/Processes/Logs/<id>/ (one file per run, 5 MB cap, newest 50 kept).
+      - Logs: ~/Library/Application Support/Processes/Logs/ (a separate directory per task, one file per run, 5 MB cap, newest 50 kept).
       - Before adding, show the user the exact argv and folder from the command's output, and ask before enabling
         anything destructive. After --add-task, check `--list-tasks` for nextRun.
 

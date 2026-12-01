@@ -3,6 +3,12 @@ import AppKit
 @main
 enum PointerUIChecks {
     @MainActor
+    private final class ObservedHoverCell: HoverCell {
+        private(set) var changes = 0
+        override func hoverChanged() { changes += 1 }
+    }
+
+    @MainActor
     static func main() {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let controller = ProcessListController()
@@ -38,6 +44,13 @@ enum PointerUIChecks {
         }
         controller.tabs.mouseExited(with: event)
         precondition(NSCursor.current == .arrow)
+        let hover = ObservedHoverCell()
+        hover.setHoveredForCheck(true)
+        hover.updateTrackingAreas()
+        hover.updateTrackingAreas()
+        precondition(hover.changes == 1, "Rebuilding tracking areas for a stationary pointer leaves the hover state alone")
+        hover.setHoveredForCheck(false)
+        precondition(hover.changes == 2, "A hover transition still updates the cell")
         precondition(!window.isVisible)
         print("PASS: checkbox cursor after enable/disable, both tab selections, pointer exit")
     }

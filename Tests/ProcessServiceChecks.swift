@@ -5,7 +5,17 @@ import Darwin
 @main
 enum ProcessServiceChecks {
     static func main() async throws {
-        if CommandLine.arguments.contains("--marker-child") { sleep(60); return }
+        if CommandLine.arguments.contains("--marker-child") ||
+            ProcessInfo.processInfo.environment["PROCESSES_EMPTY_ARGV_FIXTURE"] == "hold" { sleep(60); return }
+        if CommandLine.arguments.dropFirst().first == "--port-probe-child" {
+            _ = signal(SIGTERM, SIG_IGN)
+            let pid = getpid()
+            try Data(String(pid).utf8).write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+            FileHandle.standardOutput.write(Data("p\(pid)\nn*:8080\n".utf8))
+            if CommandLine.arguments[3] == "closed" { close(STDOUT_FILENO) }
+            sleep(30)
+            return
+        }
         let snapshot = ProcessService.snapshot()
         guard let own = snapshot.first(where: { $0.pid == getpid() }) else {
             fatalError("Current process missing from snapshot")
@@ -17,6 +27,13 @@ enum ProcessServiceChecks {
         precondition(!own.command.isEmpty)
         precondition(own.workingDirectory == FileManager.default.currentDirectoryPath)
         expectFailure { try ProcessService.terminate(own) }
+
+        let attributionEntries = ProcessService.attributionEntries()
+        let compactOwn = attributionEntries.first { $0.pid == own.pid }
+        precondition(compactOwn?.command == own.command && compactOwn?.parentPID == own.parentPID)
+        precondition(attributionEntries.allSatisfy {
+            $0.uid == getuid() && $0.residentBytes == nil && $0.workingDirectory.isEmpty && $0.owner.isEmpty
+        })
 
         let parsed = ProcessService.parseListeningPorts("p42\nn127.0.0.1:3000\nn[::1]:3000\nn*:8080\np43\nn*:9000\n")
         precondition(parsed[42] == ["3000", "8080"] && parsed[43] == ["9000"])
@@ -38,6 +55,7 @@ enum ProcessServiceChecks {
         precondition(found == 0)
         let port = String(UInt16(bigEndian: address.sin_port))
         precondition(ProcessService.listeningPorts()[getpid()]?.contains(port) == true)
+        try await checkPortProbeDeadline()
 
         for force in [false, true] {
             let child = Process()
@@ -58,20 +76,39 @@ enum ProcessServiceChecks {
             precondition(child.terminationStatus == (force ? SIGKILL : SIGTERM))
         }
         checkMessagingSocketParser()
+        checkIncompleteArguments()
+        checkEmptyArgvZero()
         try await checkMarkersAndStopping()
         print("PASS: RSS, parent PID, PGID, command, cwd, TCP listener, whitelist parser, self/stale identity protection, inherited marker, child-first tree stop, TERM-to-KILL escalation")
     }
 
+    static func checkPortProbeDeadline() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for mode in ["open", "closed"] {
+            let pidFile = directory.appendingPathComponent(mode)
+            let start = ContinuousClock.now
+            let ports = ProcessService.listeningPorts(executable: CommandLine.arguments[0],
+                arguments: ["--port-probe-child", pidFile.path, mode], timeout: .milliseconds(500))
+            precondition(ports.isEmpty && start.duration(to: .now) < .seconds(3))
+            let pid = pid_t(try String(contentsOf: pidFile, encoding: .utf8))!
+            let cleanupDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while kill(pid, 0) == 0 && ContinuousClock.now < cleanupDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            precondition(kill(pid, 0) == -1 && errno == ESRCH)
+        }
+        print("PASS: port probe timeout drops partial output and kills and reaps the child, with or without early EOF")
+    }
+
     static func checkMarkersAndStopping() async throws {
         // A synthetic byte buffer proves that only the whitelist's values reach the result.
-        var bytes = withUnsafeBytes(of: Int32(2)) { Array($0) }
-        bytes += Array("/bin/sleep\0\0/bin/sleep\060\0UNRELATED_SECRET=not-an-argument\0CODEX_SESSION_ID=fallback\0CODEX_THREAD_ID=preferred\0\0".utf8)
-        let parsed = ProcessService.parseArguments(bytes[...])
+        let parsed = parseFixture(2, contents: "/bin/sleep\060\0UNRELATED_SECRET=not-an-argument\0CODEX_SESSION_ID=fallback\0CODEX_THREAD_ID=preferred\0\0")
         precondition(parsed.command == "/bin/sleep 60")
         precondition(parsed.marker == AgentMarker(kind: .codex, sessionID: "preferred"))
-        var claudeBytes = withUnsafeBytes(of: Int32(1)) { Array($0) }
-        claudeBytes += Array("/bin/sleep\0\0/bin/sleep\0CLAUDECODE=1\0CLAUDE_CODE_SESSION_ID=synthetic\0UNRELATED_SECRET=ignored\0".utf8)
-        precondition(ProcessService.parseArguments(claudeBytes[...]).marker == AgentMarker(kind: .claude, sessionID: "synthetic"))
+        let claude = parseFixture(1, contents: "/bin/sleep\0CLAUDECODE=1\0CLAUDE_CODE_SESSION_ID=synthetic\0UNRELATED_SECRET=ignored\0")
+        precondition(claude.marker == AgentMarker(kind: .claude, sessionID: "synthetic"))
 
         let markerChild = Process()
         markerChild.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -105,6 +142,8 @@ enum ProcessServiceChecks {
         precondition(unrestrictedEntry.agentMarker == marker || unrestrictedEntry.agentMarker == expectedClaude)
         let inherited = ProcessService.processArguments(unrestrictedEntry.pid, capacity: ProcessService.argumentBufferCapacity())
         precondition(inherited.markers.first { $0.kind == .claude }?.hostPID == getpid())
+        let retried = ProcessService.processArguments(unrestrictedEntry.pid, capacity: 36)
+        precondition(retried.command == inherited.command && retried.markers == inherited.markers)
         let staleChild = ProcessEntry(pid: unrestrictedEntry.pid, name: "stale", owner: "synthetic", uid: getuid(),
                                       startedSeconds: unrestrictedEntry.startedSeconds + 1, startedMicroseconds: 0)
         let staleStop = await ProcessService.stop([staleChild], grace: 0)
@@ -135,6 +174,14 @@ enum ProcessServiceChecks {
             shell.waitUntilExit()
         }
         precondition(tree.count == 3)
+        let leader = tree.first { $0.pid == shell.processIdentifier }!
+        func capturedTree(seconds: UInt64, microseconds: UInt64) -> [ProcessEntry] {
+            ProcessService.taskTree(leader: leader.pid, startedSeconds: seconds, startedMicroseconds: microseconds)
+        }
+        let captured = capturedTree(seconds: leader.startedSeconds, microseconds: leader.startedMicroseconds)
+        precondition(Set(captured.map(\.pid)) == ownPIDs)
+        precondition(capturedTree(seconds: leader.startedSeconds + 1, microseconds: leader.startedMicroseconds).isEmpty)
+        precondition(capturedTree(seconds: leader.startedSeconds, microseconds: leader.startedMicroseconds + 1).isEmpty)
         // Input order deliberately does not encode the parent tree's depth.
         let result = await ProcessService.stop(tree.sorted { $0.pid < $1.pid }, grace: 1)
         precondition(result.failed.isEmpty && result.killed.isEmpty && Set(result.stopped) == ownPIDs)
@@ -142,6 +189,8 @@ enum ProcessServiceChecks {
         for entry in tree {
             precondition(ProcessService.details(entry.pid).map { $0.pbi_status == UInt32(SZOMB) } ?? true)
         }
+        precondition(capturedTree(seconds: leader.startedSeconds, microseconds: leader.startedMicroseconds).isEmpty)
+        print("PASS: verified task tree rejects stale and exited leader identities")
 
         let stubborn = Process()
         stubborn.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -161,13 +210,60 @@ enum ProcessServiceChecks {
         precondition(protected.failed[getpid()] != nil && protected.stopped.isEmpty && protected.killed.isEmpty)
     }
 
+    static func parseFixture(_ argc: Int32, path: String = "/bin/sleep", contents: String) -> ProcessService.Arguments {
+        var bytes = withUnsafeBytes(of: argc) { Array($0) }
+        bytes += path.utf8
+        bytes.append(0)
+        while (bytes.count - MemoryLayout<Int32>.size) % 8 != 0 { bytes.append(0) }
+        bytes += contents.utf8
+        return ProcessService.parseArguments(bytes[...])
+    }
+
+    static func checkIncompleteArguments() {
+        let unterminatedPath = withUnsafeBytes(of: Int32(1)) { Array($0) } + Array("/bin/sleep".utf8)
+        let argv = "/bin/sleep\0"
+        for incomplete in [
+            ProcessService.parseArguments(unterminatedPath[...]),
+            parseFixture(2, contents: argv + "60"),
+            parseFixture(2, contents: argv),
+            parseFixture(1, contents: argv + "CODEX_THREAD_ID=synthetic"),
+            parseFixture(1, contents: argv + "CODEX_THREAD_ID=synthetic\0CLAUDE_CODE_MESSAGING_SOCKET=/tmp/123.sock"),
+            parseFixture(1, contents: argv + "PROCESSES_TASK_RUN=task/run")
+        ] {
+            precondition(incomplete.command.isEmpty && incomplete.markers.isEmpty && incomplete.taskRun == nil)
+        }
+        let complete = parseFixture(1, contents: argv + "CODEX_THREAD_ID=synthetic\0PROCESSES_TASK_RUN=task/run\0")
+        precondition(complete.command == "/bin/sleep" && complete.marker?.sessionID == "synthetic" && complete.taskRun == "task/run")
+        print("PASS: incomplete PROCARGS2 path, arguments, and environment fail closed")
+    }
+
+    static func checkEmptyArgvZero() {
+        for path in ["/bin/sh", "/bin/sleep", "/tmp/seven-args", "/synthetic path/test"] {
+            let parsed = parseFixture(2, path: path, contents: "\0argument\0UNRELATED=fixture\0CODEX_THREAD_ID=synthetic\0")
+            let quoted = path.contains(" ") ? "\"\(path)\"" : path
+            precondition(parsed.command == quoted + " argument" && parsed.marker?.sessionID == "synthetic")
+        }
+        let executable = CommandLine.arguments[0]
+        let argv = [strdup(""), nil]
+        let settings = ["UNRELATED=synthetic", "PROCESSES_EMPTY_ARGV_FIXTURE=hold", "CODEX_THREAD_ID=empty-argv-fixture"]
+        let environment = settings.map { setting in strdup(setting) } + [nil]
+        defer {
+            argv.forEach { free($0) }
+            environment.forEach { free($0) }
+        }
+        var child: pid_t = 0
+        precondition(posix_spawn(&child, executable, nil, nil, argv, environment) == 0)
+        let parsed = ProcessService.processArguments(child, capacity: ProcessService.argumentBufferCapacity())
+        kill(child, SIGTERM)
+        while waitpid(child, nil, 0) < 0 && errno == EINTR {}
+        precondition((Attribution.executable(parsed.command) as NSString).lastPathComponent == (executable as NSString).lastPathComponent)
+        precondition(!parsed.command.contains("UNRELATED") && parsed.marker?.sessionID == "empty-argv-fixture")
+        print("PASS: empty argv[0] uses the saved executable path and keeps environment entries out of the command")
+    }
+
     static func checkMessagingSocketParser() {
         func parse(_ environment: [String]) -> ProcessService.Arguments {
-            var bytes = withUnsafeBytes(of: Int32(1)) { Array($0) }
-            bytes += Array("/bin/sleep\0\0/bin/sleep\0".utf8)
-            for entry in environment { bytes += entry.utf8; bytes.append(0) }
-            bytes.append(0)
-            return ProcessService.parseArguments(bytes[...])
+            parseFixture(1, contents: "/bin/sleep\0" + environment.joined(separator: "\0") + "\0\0")
         }
         let key = "CLAUDE_CODE_MESSAGING_SOCKET="
         for environment in [

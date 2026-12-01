@@ -9,15 +9,12 @@ func expect(_ condition: Bool, _ message: String, file: StaticString = #file, li
 
 struct NoLauncher: TaskLauncher {
     func launch(_ request: LaunchRequest) throws -> any RunningTask { throw LaunchFailure(message: "checks never launch") }
-    func findUnstarted(argv: [String], claimedAt: Date) -> (pid: pid_t, seconds: UInt64, microseconds: UInt64)? { nil }
-    func isSuspended(pid: pid_t, seconds: UInt64, microseconds: UInt64) -> Bool { false }
-    func discard(pid: pid_t, seconds: UInt64, microseconds: UInt64) {}
     func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? { nil }
 }
 
 struct Online: NetworkWaiter { func waitForNetwork(timeout: TimeInterval) async -> Bool { true } }
 
-final class Posted: @unchecked Sendable { var items: [(String, String?)] = [] }
+final class Posted: @unchecked Sendable { var items: [(name: String, scope: String, id: String?)] = [] }
 
 @main
 enum TaskCLIChecks {
@@ -28,21 +25,41 @@ enum TaskCLIChecks {
         let work = root.appendingPathComponent("work")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         let store = TaskStore(directory: root.appendingPathComponent("support"))
+        let otherStore = TaskStore(directory: root.appendingPathComponent("other-support"))
+        guard let owner = try store.acquireSchedulerLock() else { fatalError("initial scheduler lock refused") }
+        do {
+            defer { close(owner) }
+            let duplicate = try store.acquireSchedulerLock()
+            expect(duplicate == nil && store.hasScheduler && !otherStore.hasScheduler, "the lock identifies only this store's scheduler")
+            guard let otherOwner = try otherStore.acquireSchedulerLock() else { fatalError("another store was locked") }
+            close(otherOwner)
+        }
+        expect(!store.hasScheduler, "closing the lifetime lock allows another scheduler")
         let posted = Posted()
         var input = Data()
         var running = true
+        var validate: (TaskDefinition) -> [String] = { $0.validationErrors }
         func cli(_ arguments: String..., stdin: String? = nil) -> TaskCLI.Result {
             if let stdin { input = Data(stdin.utf8) }
             var environment = TaskCLI.Environment(store: store)
             environment.readInput = { _ in input }
+            environment.validate = validate
             environment.isAppRunning = { running }
-            environment.post = { posted.items.append(($0, $1)) }
+            environment.post = { posted.items.append(($0, $1, $2)) }
             return TaskCLI.run(["ProcessesMenu"] + arguments, environment: environment)
         }
 
         // Help is self-contained.
         let help = cli("--tasks-help")
         expect(help.code == 0 && help.output.contains("--add-task") && help.output.contains("\"weekly\""), "guide printed")
+        expect(TaskCLI.isInvocation(["ProcessesMenu", "--list-task"]) && cli("--list-task").code == 2,
+               "a misspelled task option is a CLI usage error")
+        for option in ["--list-taks", "--unknown", "--enable-login-itme"] {
+            expect(TaskCLI.isInvocation(["ProcessesMenu", option]) && cli(option).code == 2, "unknown long options cannot reach GUI startup")
+        }
+        expect(cli("--list-tasks", "extra").code == 2 && cli("--wrong", "--list-tasks").code == 2,
+               "only the expected task arguments are accepted")
+        expect(!TaskCLI.isInvocation(["ProcessesMenu", "--enable-login-item"]), "other app options keep their own dispatch")
 
         // A running app with a scheduler over the same files.
         let scheduler = TaskScheduler(store: store, launcher: NoLauncher(), network: Online())
@@ -54,10 +71,20 @@ enum TaskCLIChecks {
          "schedule": {"interval": {"minutes": 60}}}
         """)
         expect(added.code == 0 && added.output.contains("\"/bin/echo\"") && added.output.contains("\"a b\""), "added: \(added.output)")
-        expect(posted.items.last?.0 == TaskCLI.changedNotification, "the app is told to reload")
+        expect(posted.items.last?.name == TaskCLI.changedNotification && posted.items.last?.scope == store.notificationScope
+               && posted.items.last?.scope != otherStore.notificationScope, "only the matching store is told to reload")
         scheduler.reloadFromDisk()
         expect(scheduler.tasks.map(\.id) == ["hello"] && scheduler.runtime("hello") != nil && scheduler.nextRun("hello") != nil,
                "the running app picks up the new task with a schedule")
+        var editTime = Date(timeIntervalSince1970: 1_800_000_000)
+        var datedEdit = TaskCLI.Environment(store: store, now: { editTime })
+        datedEdit.readInput = { _ in
+            editTime += 601
+            return Data(#"{"id":"hello","schedule":{"interval":{"minutes":1}}}"#.utf8)
+        }
+        expect(TaskCLI.run(["ProcessesMenu", "--update-task", "-"], environment: datedEdit).code == 0, "delayed input edit succeeded")
+        guard case .loaded(let stamped) = store.loadConfig() else { fatalError() }
+        expect(stamped.tasks[0].scheduleRevision?.effectiveAt == editTime, "the edit is dated after input arrives")
         let saved = scheduler.tasks[0]
         expect(saved.timeoutMinutes == 15 && saved.enabled && !saved.needsNetwork && saved.mode == .direct, "documented defaults")
 
@@ -68,6 +95,9 @@ enum TaskCLIChecks {
             (#"{"name":"x","executable":"/bin/echo","environment":{"GH_TOKEN":"1"},"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "secret"),
             (#"{"name":"x","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":25,"minute":0}}}"#, "schedule"),
             (#"{"name":"x","executable":"/bin/echo","workingDirectory":"/no/such/folder","schedule":{"daily":{"hour":1,"minute":0}}}"#, "folder"),
+            (#"{"name":"x","executable":"/bin/echo","workingDirectory":".","schedule":{"daily":{"hour":1,"minute":0}}}"#, "absolute path"),
+            (#"{"name":"x","executable":"/bin/echo","arguments":["left\u0000right"],"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "NUL"),
+            (#"{"name":"x","executable":"/bin/echo","environment":{"MODE":"left\u0000right"},"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "NUL"),
             (#"{"name":"x","workingDirectory":"/tmp"}"#, "schedule"),
             ("not json", "Error"),
         ] {
@@ -82,6 +112,33 @@ enum TaskCLIChecks {
         scheduler.reloadFromDisk()
         expect(scheduler.tasks[0].schedule == .daily(hour: 7, minute: 15) && scheduler.tasks[0].needsNetwork
                && scheduler.tasks[0].arguments == ["a b", "c"], "only given fields change")
+        var validationCount = 0
+        validate = { candidate in
+            let fd = open(store.directory.appendingPathComponent(".tasks.lock").path, O_RDWR | O_CLOEXEC)
+            expect(fd >= 0, "edit lock exists")
+            expect(flock(fd, LOCK_EX | LOCK_NB) == 0, "CLI directory validation runs outside the config lock")
+            close(fd)
+            validationCount += 1
+            if validationCount == 1 {
+                _ = try! store.modify { $0.tasks[0].enabled = false }
+            }
+            return candidate.validationErrors
+        }
+        let raced = cli("--update-task", "-", stdin: #"{"id":"hello","name":"Updated concurrently"}"#)
+        validate = { $0.validationErrors }
+        guard case .loaded(let concurrent) = store.loadConfig() else { fatalError() }
+        expect(raced.code == 0 && validationCount == 2 && concurrent.tasks[0].name == "Updated concurrently"
+               && !concurrent.tasks[0].enabled, "a concurrent edit is retained and validation retries without the lock")
+        expect(cli("--enable-task", "hello").code == 0, "restore task for later checks")
+        let opened = scheduler.tasks[0]
+        var edited = opened
+        edited.name = "From the editor"
+        let commandChange = cli("--update-task", "-", stdin: #"{"id":"hello","enabled":false,"arguments":["CLI argument"]}"#)
+        expect(commandChange.code == 0, "a CLI edit lands while the editor is open")
+        try scheduler.update(edited, original: opened)
+        expect(scheduler.tasks[0].name == "From the editor" && !scheduler.tasks[0].enabled
+               && scheduler.tasks[0].arguments == ["CLI argument"], "saving a stale editor merges only its own changes")
+        expect(cli("--enable-task", "hello").code == 0, "restore task after editor checks")
 
         // The app and the command line edit the same file without losing each other's changes.
         var second = TaskDefinition(name: "From app", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 30))
@@ -100,7 +157,14 @@ enum TaskCLIChecks {
         let listed = cli("--list-tasks")
         let array = try JSONSerialization.jsonObject(with: Data(listed.output.utf8)) as! [[String: Any]]
         expect(array.count == 3 && array.contains { $0["id"] as? String == "hello" && $0["nextRun"] != nil }, "list has next runs: \(listed.output)")
-        expect(cli("--run-task", "hello").code == 0 && posted.items.last! == (TaskCLI.runNotification, "hello"), "run request posted")
+        var stateLoads = 0
+        _ = try TaskCLI.list(TaskCLI.Environment(store: store)) { store in
+            stateLoads += 1
+            return try store.loadState().0
+        }
+        expect(stateLoads == 1, "all list rows share one runtime snapshot")
+        expect(cli("--run-task", "hello").code == 0 && posted.items.last?.name == TaskCLI.runNotification
+               && posted.items.last?.scope == store.notificationScope && posted.items.last?.id == "hello", "scoped run request posted")
         running = false
         expect(cli("--run-task", "hello").code == 1, "run needs the app")
         try store.prepareDirectory(store.logDirectory("cli"))
@@ -110,14 +174,106 @@ enum TaskCLIChecks {
         scheduler.reloadFromDisk()
         expect(Set(scheduler.tasks.map(\.id)) == ["hello", "app"] && scheduler.runtime("cli") == nil, "removal applied")
 
+        var legacy = saved
+        legacy.creationID = nil
+        var migration = legacy
+        migration.id = "legacy"
+        var dot = legacy
+        dot.id = "a.b"
+        var underscore = legacy
+        underscore.id = "a_b"
+        expect(store.logDirectory(dot.id) != store.logDirectory(underscore.id), "legacy aliases have distinct log directories")
+        let legacyLog = store.logsURL.appendingPathComponent("legacy/old.log")
+        let sharedLog = store.logsURL.appendingPathComponent("a_b/shared.log")
+        for log in [legacyLog, sharedLog] { try store.write(Data("old".utf8), to: log) }
+        try store.save(TaskConfig(tasks: [migration, dot, underscore]))
+        scheduler.reloadFromDisk()
+        let migrated = store.logDirectory(migration.id).appendingPathComponent("old.log")
+        expect(FileManager.default.fileExists(atPath: migrated.path), "a unique legacy folder is migrated")
+        try store.write(Data("other".utf8), to: store.logDirectory(underscore.id).appendingPathComponent("other.log"))
+        try scheduler.delete(dot.id)
+        try scheduler.delete(underscore.id)
+        store.removeLogs("")
+        expect(FileManager.default.fileExists(atPath: sharedLog.path) && FileManager.default.fileExists(atPath: migrated.path),
+               "removing task ids cannot delete ambiguous or unrelated logs")
+
+        var upper = legacy
+        upper.id = "LegacyCase"
+        var lower = legacy
+        lower.id = upper.id.lowercased()
+        let caseLog = store.logsURL.appendingPathComponent("LegacyCase/case.log")
+        try store.write(Data("case".utf8), to: caseLog)
+        try store.save(TaskConfig(tasks: [upper, lower]))
+        scheduler.reloadFromDisk()
+        try scheduler.delete(lower.id)
+        try scheduler.delete(upper.id)
+        expect(FileManager.default.fileExists(atPath: caseLog.path), "deleting case aliases never reassigns a legacy shared folder")
+
+        let mixedID = "mixed"
+        let recorded = store.logsURL.appendingPathComponent("mixed/recorded.log")
+        let newer = store.logDirectory(mixedID).appendingPathComponent("newer.log")
+        for log in [recorded, newer] { try store.write(Data("log".utf8), to: log) }
+        let now = Date()
+        var runtime = TaskRuntimeState(anchor: now)
+        runtime.append(RunRecord(id: "recorded", slot: nil, trigger: .manual, startedAt: now, duration: 0,
+                                 status: .succeeded, logPath: recorded.path))
+        var snapshot = TaskStateFile(tasks: [mixedID: runtime])
+        store.migrateLogs(for: [mixedID], state: &snapshot)
+        let migratedRecord = store.logDirectory(mixedID).appendingPathComponent("recorded.log")
+        expect(snapshot.tasks[mixedID]?.history.last?.logPath == migratedRecord.path
+               && FileManager.default.fileExists(atPath: migratedRecord.path) && FileManager.default.fileExists(atPath: newer.path),
+               "recorded legacy logs migrate without replacing an existing new directory")
+
+        var invalid = saved
+        invalid.id = ""
+        expect(invalid.validationErrors.contains { $0.contains("id") }, "empty ids are refused")
+        try store.save(TaskConfig(tasks: [invalid]))
+        guard case .broken = store.loadConfig() else { fatalError("empty persisted id accepted") }
+        invalid.id = saved.id
+        invalid.schedule = .weekly(weekdays: [Int.max], hour: 0, minute: 0)
+        try store.write(TaskStore.encoder.encode(TaskConfig(tasks: [invalid])), to: store.configURL)
+        guard case .broken(let message, _) = store.loadConfig() else { fatalError("invalid persisted schedule accepted") }
+        expect(message.contains("invalid schedule"), "invalid persisted weekdays are reported as damage")
+        invalid.schedule = saved.schedule
+        invalid.workingDirectory += "\0ignored"
+        try store.save(TaskConfig(tasks: [invalid]))
+        guard case .broken(let nulMessage, _) = store.loadConfig() else { fatalError("NUL persisted path accepted") }
+        expect(nulMessage.contains("NUL"), "embedded NULs in persisted definitions are rejected")
+
         // A damaged file is never overwritten by the command line.
         try store.write(Data("{broken".utf8), to: store.configURL)
         let refused = cli("--add-task", "-", stdin: #"{"name":"x","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#)
         expect(refused.code == 1 && (try? String(contentsOf: store.configURL, encoding: .utf8)) == "{broken", "damaged config left intact")
         scheduler.reloadFromDisk()
         expect(scheduler.configError != nil && scheduler.nextWake == nil, "the app stops scheduling when the file is damaged")
+        let firstBackup = scheduler.configError?.backup
+        expect(firstBackup != nil, "damage has a backup")
+        try store.write(Data("{different damage".utf8), to: store.configURL)
+        guard case .broken(_, let secondBackup?) = store.loadConfig() else { fatalError("second snapshot must be backed up") }
+        try store.write(Data("{broken".utf8), to: store.configURL)
+        guard case .broken(_, let repeatedBackup) = store.loadConfig() else { fatalError("original is still broken") }
+        let firstBytes = try Data(contentsOf: URL(fileURLWithPath: firstBackup!))
+        let secondBytes = try Data(contentsOf: URL(fileURLWithPath: secondBackup))
+        expect(repeatedBackup == firstBackup && firstBackup != secondBackup && firstBytes == Data("{broken".utf8)
+               && secondBytes == Data("{different damage".utf8), "each distinct damaged snapshot is backed up once, including rapid edits")
+        func refuseReset(_ backup: String?, bytes: Data) throws {
+            do {
+                try store.resetBrokenConfig(backup: backup)
+                fatalError("unsafe reset succeeded")
+            } catch {}
+            if chmod(store.configURL.path, 0o600) != 0 { fatalError("restore readability") }
+            let kept = try Data(contentsOf: store.configURL)
+            expect(kept == bytes, "reset must leave the current file intact")
+        }
+        try refuseReset(secondBackup, bytes: firstBytes)
+        expect(chmod(store.configURL.path, 0) == 0, "make config unreadable")
+        try refuseReset(firstBackup, bytes: firstBytes)
+        try store.write(secondBytes, to: URL(fileURLWithPath: firstBackup!))
+        try refuseReset(firstBackup, bytes: firstBytes)
+        guard case .broken(_, nil) = store.loadConfig() else { fatalError("mismatched backup advertised") }
+        let repaired = try TaskStore.encoder.encode(TaskConfig(tasks: [saved]))
+        try store.write(repaired, to: store.configURL)
+        try refuseReset(firstBackup, bytes: repaired)
         print("PASS: task CLI (help, minimal JSON with defaults, refusals, partial update, locked merge with app edits, enable/disable/remove, list, run request, damaged file untouched, live reload)")
     }
 }
-
-func == (left: (String, String?), right: (String, String?)) -> Bool { left.0 == right.0 && left.1 == right.1 }

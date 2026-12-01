@@ -31,7 +31,9 @@ class HoverCell: NSTableCellView {
         updateHover()
     }
     private func updateHover() {
-        hovered = forcedHover ?? (window.map { bounds.contains(convert($0.mouseLocationOutsideOfEventStream, from: nil)) } ?? false)
+        let isHovered = forcedHover ?? (window.map { bounds.contains(convert($0.mouseLocationOutsideOfEventStream, from: nil)) } ?? false)
+        guard hovered != isHovered else { return }
+        hovered = isHovered
         hoverChanged()
         needsDisplay = true
     }
@@ -59,11 +61,10 @@ final class SessionHeaderCell: HoverCell {
     private let expanded: Bool
     override var isClickable: Bool { !chevron.isHidden }
 
-    init(session: AgentSession, expanded: Bool, leftover: Bool = false) {
+    init(session: AgentSession, expanded: Bool, leftover: Bool, age: String) {
         self.expanded = expanded
         dotColor = leftover ? .systemOrange : session.state == .active ? .systemGreen : .systemGray
         super.init(frame: .zero)
-        let age = ProcessEntry.durationLabel(seconds: max(0, Int(Date().timeIntervalSince1970) - Int(session.startedSeconds)))
         let text = NSMutableAttributedString(string: session.kind.displayName, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.labelColor])
         text.append(NSAttributedString(string: " " + session.uiProjectName, attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor]))
         text.append(NSAttributedString(string: " · " + age + session.state.uiSuffix, attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
@@ -87,6 +88,8 @@ final class SessionHeaderCell: HoverCell {
     }
 
     private func prepare(mcp: [AttributedProcess], title: String) {
+        chevron.frame = NSRect(x: 12, y: 9, width: 10, height: 10)
+        chevron.frameCenterRotation = expanded ? 90 : 0
         chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: expanded ? "Collapse" : "Expand")
         chevron.symbolConfiguration = .init(pointSize: 10, weight: .medium)
         chevron.contentTintColor = .secondaryLabelColor
@@ -104,9 +107,6 @@ final class SessionHeaderCell: HoverCell {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func layout() {
         super.layout()
-        chevron.frameCenterRotation = 0
-        chevron.frame = NSRect(x: 12, y: 9, width: 10, height: 10)
-        chevron.frameCenterRotation = expanded ? 90 : 0
         dot.frame = NSRect(x: 28, y: 10.5, width: 7, height: 7)
         let capsuleWidth: CGFloat = mcpLabel.stringValue.isEmpty ? 0 : ceil(mcpLabel.intrinsicContentSize.width) + 12
         mcpLabel.frame = NSRect(x: bounds.width - 12 - capsuleWidth, y: 6, width: capsuleWidth, height: 16)
@@ -175,7 +175,6 @@ final class ProcessCell: HoverCell {
     let memoryLabel = NSTextField(labelWithString: "")
     let stop = PointerButton(title: "Stop", target: nil, action: nil)
     private var ports: [NSButton] = []
-    private var leftover = false
     var onStop: (() -> Void)?
     var onDetails: (() -> Void)?
 
@@ -194,9 +193,8 @@ final class ProcessCell: HoverCell {
         for child in [icon, nameLabel, memoryLabel, stop] { addSubview(child) }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    func configure(_ item: AttributedProcess, session: AgentSession?, stopping: Bool) {
+    func configure(_ item: AttributedProcess, leftover: Bool, stopping: Bool) {
         let entry = item.entry
-        switch session?.state { case .ended, .idle: leftover = true; default: leftover = false }
         nameLabel.stringValue = entry.displayName
         nameLabel.textColor = item.role == .mcp && !leftover ? .secondaryLabelColor : .labelColor
         memoryLabel.stringValue = entry.memoryLabel

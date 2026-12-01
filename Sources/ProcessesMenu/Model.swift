@@ -78,7 +78,7 @@ struct AttributedProcess: Identifiable, Sendable {
 }
 
 enum SessionState: Sendable, Equatable {
-    case active                 // agent process alive and (for daemon threads) recently active
+    case active                 // live agent or daemon thread without evidence of idleness
     case idle(seconds: Int)     // agent host alive but this session quiet for a long time (e.g. Codex desktop thread)
     case ended                  // no agent process for this session any more
     case host                   // owned by a live agent host (Codex app daemon) itself, not by one of its threads
@@ -110,7 +110,8 @@ struct AttributedSnapshot: Sendable {
     /// Raw list for the "All processes" tab.
     let all: [ProcessEntry]
     /// Number of top-level leftover items (badge in the menu bar).
-    var leftoverCount: Int { leftoverSessions.reduce(0) { $0 + $1.processes.count } }
+    var leftoverCount: Int { badgeCount ?? leftoverSessions.reduce(0) { $0 + $1.processes.count } }
+    var badgeCount: Int? = nil
 
     static let empty = AttributedSnapshot(liveSessions: [], leftoverSessions: [], otherServers: [], all: [])
 }

@@ -9,68 +9,126 @@ enum ProcessService {
         return info
     }
 
-    static func snapshot() -> [ProcessEntry] {
-        let ports = listeningPorts()
+    private static func processIDs() -> ArraySlice<pid_t> {
         // Leave room for processes created between the two calls.
         let capacity = max(Int(proc_listallpids(nil, 0)) + 256, 1024)
         var pids = [pid_t](repeating: 0, count: capacity)
         let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
-        guard count > 0 else { return [] }
+        return pids.prefix(Int(max(0, count)))
+    }
+
+    /// Captures group members and descendants only while the task leader matches its stored birth.
+    /// An empty result means the leader could not be verified throughout the scan.
+    static func taskTree(leader: pid_t, startedSeconds: UInt64, startedMicroseconds: UInt64) -> [ProcessEntry] {
+        guard leader > 1, leader != getpid(), startedSeconds > 0 else { return [] }
+        let uid = getuid()
+        func isLeader(_ info: proc_bsdinfo) -> Bool {
+            info.pbi_uid == uid && info.pbi_start_tvsec == startedSeconds &&
+                info.pbi_start_tvusec == startedMicroseconds && info.pbi_status != UInt32(SZOMB)
+        }
+        guard let before = details(leader), isLeader(before) else { return [] }
+        var entries: [pid_t: ProcessEntry] = [:]
+        var hasLeader = false
+        for pid in processIDs() where pid > 1 {
+            guard let info = details(pid) else { continue }
+            if pid == leader {
+                guard isLeader(info) else { return [] }
+                hasLeader = true
+            }
+            entries[pid] = ProcessEntry(pid: pid, name: "", owner: "", uid: info.pbi_uid,
+                                        startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
+                                        parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid))
+        }
+        guard hasLeader, let after = details(leader), isLeader(after) else { return [] }
+
+        let children = Dictionary(grouping: entries.values, by: \.parentPID)
+        var tree = entries.values.filter { $0.processGroup == leader || $0.pid == leader }
+        var seen = Set(tree.map(\.pid))
+        var index = 0
+        while index < tree.count {
+            let parent = tree[index].pid
+            index += 1
+            for child in children[parent] ?? [] where seen.insert(child.pid).inserted { tree.append(child) }
+        }
+        return tree
+    }
+
+    static func snapshot() -> [ProcessEntry] { capture(includeDetails: true) }
+
+    static func attributionEntries() -> [ProcessEntry] { capture(includeDetails: false) }
+
+    private static func capture(includeDetails: Bool) -> [ProcessEntry] {
+        let uid = getuid()
+        let ports = listeningPorts()
+        let pids = processIDs()
+        guard !pids.isEmpty else { return [] }
         var owners: [uid_t: String] = [:]
         var argumentBuffer = [UInt8](repeating: 0, count: argumentBufferCapacity())
         var markerCandidates: [pid_t: [AgentMarker]] = [:]
-        let entries = pids.prefix(Int(count)).compactMap { pid -> ProcessEntry? in
-            guard pid > 0, var info = details(pid) else { return nil }
+        let entries = pids.compactMap { pid -> ProcessEntry? in
+            guard pid > 0, var info = details(pid), includeDetails || info.pbi_uid == uid else { return nil }
             let name = withUnsafePointer(to: &info.pbi_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
             }
             let fallback = withUnsafePointer(to: &info.pbi_comm) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) }
             }
-            if owners[info.pbi_uid] == nil {
-                owners[info.pbi_uid] = getpwuid(info.pbi_uid).map { String(cString: $0.pointee.pw_name) } ?? String(info.pbi_uid)
+            let arguments = info.pbi_uid == uid ? processArguments(pid, buffer: &argumentBuffer) : .empty
+            if !arguments.markers.isEmpty { markerCandidates[pid] = arguments.markers }
+            let owner: String
+            if includeDetails {
+                if owners[info.pbi_uid] == nil {
+                    owners[info.pbi_uid] = getpwuid(info.pbi_uid).map { String(cString: $0.pointee.pw_name) } ?? String(info.pbi_uid)
+                }
+                owner = owners[info.pbi_uid]!
+            } else { owner = "" }
+            var entry = ProcessEntry(pid: pid, name: name.isEmpty ? fallback : name,
+                                     owner: owner, uid: info.pbi_uid,
+                                     startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
+                                     parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid),
+                                     command: arguments.command, listeningPorts: ports[pid] ?? [],
+                                     agentMarker: arguments.marker, backgroundTaskRun: arguments.taskRun)
+            if includeDetails {
+                var task = proc_taskinfo()
+                let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
+                if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, taskSize) == taskSize {
+                    entry.residentBytes = task.pti_resident_size
+                }
+                entry.workingDirectory = workingDirectory(pid)
             }
-            var task = proc_taskinfo()
-            let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
-            let hasMemory = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, taskSize) == taskSize
-            let arguments = info.pbi_uid == getuid() ? processArguments(pid, buffer: &argumentBuffer) : Arguments(command: "", markers: [])
-            markerCandidates[pid] = arguments.markers
-            return ProcessEntry(pid: pid, name: name.isEmpty ? fallback : name,
-                                owner: owners[info.pbi_uid]!, uid: info.pbi_uid,
-                                startedSeconds: info.pbi_start_tvsec,
-                                startedMicroseconds: info.pbi_start_tvusec,
-                                parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid),
-                                residentBytes: hasMemory ? task.pti_resident_size : nil,
-                                command: arguments.command, listeningPorts: ports[pid] ?? [],
-                                workingDirectory: workingDirectory(pid), agentMarker: arguments.marker,
-                                backgroundTaskRun: arguments.taskRun)
-        }.sorted {
+            return entry
+        }
+        let resolved = resolvingMarkers(entries, candidates: markerCandidates)
+        guard includeDetails else { return resolved }
+        return resolved.sorted {
             let comparison = $0.name.localizedCaseInsensitiveCompare($1.name)
             return comparison == .orderedSame ? $0.pid < $1.pid : comparison == .orderedAscending
         }
-        return resolvingMarkers(entries, candidates: markerCandidates)
     }
 
     /// Nested agents can inherit another agent's markers. Prefer the nearest live agent's kind;
     /// without ancestry, a Codex thread identifier takes priority over a general session identifier.
     static func resolvingMarkers(_ entries: [ProcessEntry], candidates: [pid_t: [AgentMarker]]) -> [ProcessEntry] {
+        let mixedKinds = candidates.compactMapValues { markers -> Set<AgentKind>? in
+            let kinds = Set(markers.map(\.kind))
+            return kinds.count > 1 ? kinds : nil
+        }
+        guard !mixedKinds.isEmpty else { return entries }
         let byPID = Dictionary(entries.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        let ancestry = ProcessAncestry(byPID, includeSystemRoot: true)
+        let agents = byPID.compactMapValues { entry in
+            Attribution.isAgentHelper(entry) ? nil : Attribution.agentKind(entry)
+        }
+        var nearest: [Set<AgentKind>: [pid_t: AgentKind]] = [:]
+        for kinds in Set(mixedKinds.values) {
+            nearest[kinds] = ancestry.nearest(agents.filter { kinds.contains($0.value) })
+        }
         return entries.map { entry in
-            let markers = candidates[entry.pid] ?? []
-            guard Set(markers.map(\.kind)).count > 1 else { return entry }
-            var current: ProcessEntry? = entry
-            var seen: Set<pid_t> = []
-            while let ancestor = current, ancestor.uid == entry.uid, seen.insert(ancestor.pid).inserted {
-                guard ancestor.startedSeconds <= entry.startedSeconds else { break }
-                if let kind = Attribution.agentKind(ancestor), !Attribution.isAgentHelper(ancestor),
-                   let marker = markers.first(where: { $0.kind == kind }) {
-                    var resolved = entry
-                    resolved.agentMarker = marker
-                    return resolved
-                }
-                current = byPID[ancestor.parentPID]
-            }
-            return entry
+            guard let kinds = mixedKinds[entry.pid], let kind = nearest[kinds]?[entry.pid],
+                  let marker = candidates[entry.pid]?.first(where: { $0.kind == kind }) else { return entry }
+            var resolved = entry
+            resolved.agentMarker = marker
+            return resolved
         }
     }
 
@@ -83,14 +141,16 @@ enum ProcessService {
         }
     }
 
-    /// KERN_ARGMAX is shared by the snapshot; each owned process needs only one PROCARGS2 call.
-    static func argumentBufferCapacity() -> Int {
+    /// Most processes fit in the starting buffer and need only one PROCARGS2 call.
+    static func argumentBufferCapacity() -> Int { argumentMaximum }
+
+    private static let argumentMaximum: Int = {
         var maximum: Int32 = 0
         var size = MemoryLayout<Int32>.size
         var mib: [Int32] = [CTL_KERN, KERN_ARGMAX]
         guard sysctl(&mib, 2, &maximum, &size, nil, 0) == 0, maximum > 0 else { return 262_144 }
         return Int(maximum)
-    }
+    }()
 
     static func commandLine(_ pid: pid_t) -> String {
         guard details(pid)?.pbi_uid == getuid() else { return "" }
@@ -103,18 +163,37 @@ enum ProcessService {
         /// PROCESSES_TASK_RUN: set on processes started by a background task of this app.
         var taskRun: String? = nil
         var marker: AgentMarker? { markers.first }
+        static let empty = Arguments(command: "", markers: [])
     }
 
     static func processArguments(_ pid: pid_t, capacity: Int) -> Arguments {
-        var bytes = [UInt8](repeating: 0, count: capacity)
+        let limit = argumentMaximum + MemoryLayout<Int32>.size
+        var bytes = [UInt8](repeating: 0, count: min(limit, max(0, capacity)))
         return processArguments(pid, buffer: &bytes)
     }
 
     static func processArguments(_ pid: pid_t, buffer bytes: inout [UInt8]) -> Arguments {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = bytes.count
-        let result = bytes.withUnsafeMutableBytes { sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }
-        guard result == 0 else { return Arguments(command: "", markers: []) }
+        let headerSize = MemoryLayout<Int32>.size
+        // Darwin caps the argument area at ARG_MAX, excluding the leading argc.
+        let limit = argumentMaximum + headerSize
+        let capacity = min(bytes.count, limit)
+        if capacity > headerSize {
+            var size = capacity
+            let status = bytes.withUnsafeMutableBytes { sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }
+            if status == 0 && size < capacity { return parseArguments(bytes.prefix(size)) }
+            guard status == 0 || errno == ENOMEM else { return .empty }
+        }
+
+        // A successful reply at capacity can be shifted: the kernel copied the tail of the stack.
+        var needed = 0
+        guard sysctl(&mib, 3, nil, &needed, nil, 0) == 0, needed > headerSize, needed <= limit else { return .empty }
+        let retryCapacity = min(limit, max(capacity + 1, needed + 1))
+        guard retryCapacity > capacity else { return .empty }
+        if bytes.count < retryCapacity { bytes = [UInt8](repeating: 0, count: retryCapacity) }
+        var size = retryCapacity
+        let status = bytes.withUnsafeMutableBytes { sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }
+        guard status == 0, size < retryCapacity else { return .empty }
         return parseArguments(bytes.prefix(size))
     }
 
@@ -153,10 +232,10 @@ enum ProcessService {
     static func parseArguments(_ bytes: ArraySlice<UInt8>) -> Arguments {
         bytes.withUnsafeBytes { buffer in
             guard buffer.count > MemoryLayout<Int32>.size, let base = buffer.baseAddress else {
-                return Arguments(command: "", markers: [])
+                return .empty
             }
             let argc = buffer.loadUnaligned(as: Int32.self)
-            guard argc > 0, argc < buffer.count else { return Arguments(command: "", markers: []) }
+            guard argc > 0, argc < buffer.count else { return .empty }
             func endOfString(_ start: Int) -> Int {
                 guard start < buffer.count,
                       let end = memchr(base.advanced(by: start), 0, buffer.count - start) else { return buffer.count }
@@ -166,14 +245,22 @@ enum ProcessService {
                 String(decoding: UnsafeBufferPointer(start: base.advanced(by: start).assumingMemoryBound(to: UInt8.self),
                                                      count: end - start), as: UTF8.self)
             }
-            var offset = endOfString(MemoryLayout<Int32>.size)
-            while offset < buffer.count && buffer[offset] == 0 { offset += 1 }
+            let pathStart = MemoryLayout<Int32>.size
+            let pathEnd = endOfString(pathStart)
+            guard pathEnd > pathStart, pathEnd < buffer.count else { return .empty }
+            // exec aligns the saved path field to the target's pointer size. PROCARGS2 strips
+            // its executable_path= prefix; it is 16 bytes, so 64-bit alignment stays the same.
+            let alignment = MemoryLayout<UInt>.size
+            let pathLength = pathEnd - pathStart + 1
+            let padding = (alignment - pathLength % alignment) % alignment
+            var offset = pathEnd + 1 + padding
+            guard offset <= buffer.count, (pathEnd + 1..<offset).allSatisfy({ buffer[$0] == 0 }) else { return .empty }
             var arguments: [String] = []
-            for _ in 0..<argc {
-                guard offset < buffer.count else { return Arguments(command: arguments.joined(separator: " "), markers: []) }
+            for index in 0..<argc {
                 let end = endOfString(offset)
-                guard end < buffer.count else { return Arguments(command: arguments.joined(separator: " "), markers: []) }
-                let argument = decode(offset, end)
+                guard end < buffer.count else { return .empty }
+                // An empty argv[0] still consumes one argument. Use the saved executable name for display.
+                let argument = index == 0 && end == offset ? decode(pathStart, pathEnd) : decode(offset, end)
                 arguments.append(argument.contains(where: { $0.isWhitespace }) ? "\"\(argument)\"" : argument)
                 offset = end + 1
             }
@@ -182,6 +269,7 @@ enum ProcessService {
             var taskRun: String?
             while offset < buffer.count {
                 let end = endOfString(offset)
+                guard end < buffer.count else { return .empty }
                 if end == offset { break } // environment terminator, before Apple's trailing strings
                 for (priority, key) in environmentKeys.enumerated() where end - offset > key.bytes.count {
                     let matches = key.bytes.withUnsafeBytes { expected in
@@ -218,16 +306,84 @@ enum ProcessService {
     }
 
     static func listeningPorts() -> [pid_t: [String]] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        process.arguments = ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpn"]
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return [:] }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return parseListeningPorts(String(decoding: data, as: UTF8.self))
+        listeningPorts(executable: "/usr/sbin/lsof", arguments: ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpn"],
+                       timeout: .seconds(2))
+    }
+
+    static func listeningPorts(executable: String, arguments: [String], timeout: Duration) -> [pid_t: [String]] {
+        var output: [Int32] = [-1, -1]
+        guard pipe(&output) == 0 else { return [:] }
+        let readFD = output[0]
+        var writeFD = output[1]
+        defer {
+            close(readFD)
+            if writeFD >= 0 { close(writeFD) }
+        }
+        guard fcntl(readFD, F_SETFD, FD_CLOEXEC) == 0, fcntl(writeFD, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(readFD, F_SETFL, O_NONBLOCK) == 0 else { return [:] }
+
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else { return [:] }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        var attributes: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attributes) == 0 else { return [:] }
+        defer { posix_spawnattr_destroy(&attributes) }
+        guard posix_spawn_file_actions_adddup2(&actions, writeFD, STDOUT_FILENO) == 0,
+              posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
+              posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0,
+              posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0 else { return [:] }
+
+        let argv = ([executable] + arguments).map { strdup($0) }
+        defer { argv.forEach { free($0) } }
+        guard !argv.contains(nil) else { return [:] }
+        var pid: pid_t = 0
+        guard posix_spawn(&pid, executable, &actions, &attributes, argv + [nil], _NSGetEnviron().pointee) == 0 else { return [:] }
+        close(writeFD)
+        writeFD = -1
+
+        var ownsChild = true
+        defer {
+            if ownsChild {
+                // Our child stays unreaped until after signaling, so its PID cannot be recycled.
+                let child = pid
+                kill(child, SIGKILL)
+                // Never make the caller wait for a stuck kernel operation to finish after SIGKILL.
+                DispatchQueue.global(qos: .utility).async {
+                    while waitpid(child, nil, 0) < 0 && errno == EINTR {}
+                }
+            }
+        }
+
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        var descriptor = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while ContinuousClock.now < deadline {
+            if descriptor.fd < 0 {
+                let result = waitpid(pid, nil, WNOHANG)
+                if result == pid {
+                    ownsChild = false
+                    return parseListeningPorts(String(decoding: data, as: UTF8.self))
+                }
+                if result < 0 && errno != EINTR {
+                    if errno == ECHILD { ownsChild = false }
+                    return [:]
+                }
+                // EOF can arrive before the child exits; keep the same deadline.
+                usleep(1_000)
+                continue
+            }
+            let remaining = ContinuousClock.now.duration(to: deadline).components
+            let milliseconds = Double(remaining.seconds) * 1_000 + Double(remaining.attoseconds) / 1e15
+            let ready = poll(&descriptor, 1, Int32(max(1, min(100, milliseconds.rounded(.up)))))
+            if ready < 0 && errno != EINTR { return [:] }
+            guard ready > 0 else { continue }
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(readFD, $0.baseAddress, $0.count) }
+            if count > 0 { data.append(contentsOf: buffer.prefix(count)) }
+            else if count == 0 { descriptor.fd = -1 }
+            else if errno != EAGAIN && errno != EINTR { return [:] }
+        }
+        return [:]
     }
 
     static func parseListeningPorts(_ output: String) -> [pid_t: [String]] {
