@@ -64,10 +64,12 @@ enum Attribution {
 
         let ancestry = ProcessAncestry(byPID)
         let liveAgents = agents.filter { !isAgentHelper(byPID[$0.key]!) }
+        let daemonPIDs = Set(liveAgents.keys.filter { isCodexDaemon(byPID[$0]!) })
         let liveAgentPIDs = Dictionary(uniqueKeysWithValues: liveAgents.keys.map { ($0, $0) })
         let nearestAgent = ancestry.nearest(liveAgentPIDs)
-        let explicitMarkers = byPID.compactMapValues(\.agentMarker)
-        let nearestMarker = ancestry.nearest(explicitMarkers)
+        // A daemon is shared infrastructure. Only markers below it can name its threads.
+        let explicitMarkers = byPID.compactMapValues(\.agentMarker).filter { !daemonPIDs.contains($0.key) }
+        let nearestMarker = ancestry.nearest(explicitMarkers, stoppingAt: daemonPIDs)
         let markerKinds = Set(explicitMarkers.values.map(\.kind))
         var nearestAgentOfKind: [AgentKind: [pid_t: pid_t]] = [:]
         for kind in markerKinds {
@@ -81,7 +83,7 @@ enum Attribution {
         var markerAgents: [AgentMarker: ProcessEntry] = [:]
         var hostAgents: [AgentMarker: ProcessEntry] = [:]
         for entry in owned {
-            guard let rawMarker = entry.agentMarker else { continue }
+            guard let rawMarker = explicitMarkers[entry.pid] else { continue }
             let marker = sessionIdentity(rawMarker)
             // Code mode hosts are implementation helpers, not proof that a CLI session is alive.
             if let pid = nearestAgentOfKind[marker.kind]?[entry.pid], let agent = byPID[pid] {
@@ -116,7 +118,7 @@ enum Attribution {
             } else if let pid = nearestAgent[entry.pid], let agent = byPID[pid], let kind = liveAgents[pid] {
                 let markers = agentMarkers[agent.pid] ?? []
                 // A Codex daemon's unmarked children can be shared across threads.
-                let marker = !isCodexDaemon(agent) && markers.count == 1 ? markers.first : nil
+                let marker = !daemonPIDs.contains(pid) && markers.count == 1 ? markers.first : nil
                 identity = Identity(kind: kind, marker: marker, agent: agent)
             } else {
                 identity = nil
@@ -136,10 +138,10 @@ enum Attribution {
             let file = identity.marker.flatMap { filesBySession[$0] }
             let state: SessionState
             if let agent = identity.agent {
-                if isCodexDaemon(agent) && identity.marker == nil {
+                if daemonPIDs.contains(agent.pid) && identity.marker == nil {
                     // Unmarked children (e.g. MCP pools) belong to the daemon and live as long as it does.
                     state = .host
-                } else if isCodexDaemon(agent) {
+                } else if daemonPIDs.contains(agent.pid) {
                     // A daemon's existence says nothing about a particular thread's activity.
                     let age = file.map { max(0, now.timeIntervalSince($0.modifiedAt)) }
                     // Exclude a live thread from bulk stopping until we have evidence it is idle.
@@ -425,7 +427,8 @@ enum Attribution {
                    wallTime: Date = Date(), includeProjects: Bool = true) -> [AgentMarker: SessionFile] {
             let owned = processes.filter { $0.uid == getuid() }
             let wanted = Set(owned.compactMap { process -> AgentMarker? in
-                guard let marker = process.agentMarker, includeProjects || marker.kind == .codex else { return nil }
+                guard let marker = process.agentMarker, includeProjects || marker.kind == .codex,
+                      !Attribution.isCodexDaemon(process) else { return nil }
                 return Attribution.sessionIdentity(marker)
             })
             lock.lock()
@@ -551,12 +554,12 @@ struct ProcessAncestry {
         births = entries.mapValues(\.startedSeconds)
     }
 
-    func nearest<Value>(_ anchors: [pid_t: Value]) -> [pid_t: Value] {
+    func nearest<Value>(_ anchors: [pid_t: Value], stoppingAt boundaries: Set<pid_t> = []) -> [pid_t: Value] {
         var matches = anchors
         var visited = Set(anchors.keys)
         var pending = anchors.map { (pid: $0.key, newest: births[$0.key]!, value: $0.value) }
         while let (parent, newest, value) = pending.popLast() {
-            for child in children[parent] ?? [] where visited.insert(child).inserted {
+            for child in children[parent] ?? [] where !boundaries.contains(child) && visited.insert(child).inserted {
                 let birth = births[child]!
                 if newest <= birth { matches[child] = value }
                 // Preserve the whole path's cutoff so a younger descendant can still match.

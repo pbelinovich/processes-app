@@ -77,6 +77,20 @@ enum AttributionChecks {
         precondition(mixedDaemon.liveSessions.count == 1 && mixedDaemon.liveSessions[0].state == .host)
         precondition(Set(mixedDaemon.liveSessions[0].processes.flatMap(\.tree).map(\.pid)) == [302, 303])
         precondition(Set(mixedDaemon.leftoverSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid)) == [301, 304])
+        var ambientDaemon = daemonTree[0]
+        ambientDaemon.agentMarker = codex
+        ambientDaemon.parentPID = 305
+        let ambientPool = Attribution.build(from: [entry(305, "codex", marker: codex), ambientDaemon, pool,
+            entry(303, "worker", parent: 302)],
+            now: now, sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))])
+        precondition(ambientPool.leftoverCount == 0)
+        let shared = ambientPool.liveSessions.first { $0.state == .host }
+        precondition(shared?.agentPID == ambientDaemon.pid && shared?.sessionID == nil)
+        precondition(Set(shared?.processes.flatMap(\.tree).map(\.pid) ?? []) == [302, 303])
+        let ambientWithThread = Attribution.build(from: [ambientDaemon, daemonTree[1], pool],
+            now: now, sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))])
+        precondition(ambientWithThread.leftoverSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid) == [301])
+        precondition(ambientWithThread.liveSessions.first?.processes.map(\.id) == [302])
         let idleDaemon = Attribution.build(from: [daemonTree[0]], now: now)
         precondition(idleDaemon.liveSessions.isEmpty && idleDaemon.leftoverSessions.isEmpty, "A daemon without tasks is not a session row")
         let noAgent = Attribution.build(from: Array(daemonTree.dropFirst()), now: now,
