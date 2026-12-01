@@ -53,7 +53,12 @@ enum ProcessService {
         return tree
     }
 
-    static func snapshot() -> [ProcessEntry] {
+    static func snapshot() -> [ProcessEntry] { capture(includeDetails: true) }
+
+    static func attributionEntries() -> [ProcessEntry] { capture(includeDetails: false) }
+
+    private static func capture(includeDetails: Bool) -> [ProcessEntry] {
+        let uid = getuid()
         let ports = listeningPorts()
         let pids = processIDs()
         guard !pids.isEmpty else { return [] }
@@ -61,35 +66,44 @@ enum ProcessService {
         var argumentBuffer = [UInt8](repeating: 0, count: argumentBufferCapacity())
         var markerCandidates: [pid_t: [AgentMarker]] = [:]
         let entries = pids.compactMap { pid -> ProcessEntry? in
-            guard pid > 0, var info = details(pid) else { return nil }
+            guard pid > 0, var info = details(pid), includeDetails || info.pbi_uid == uid else { return nil }
             let name = withUnsafePointer(to: &info.pbi_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
             }
             let fallback = withUnsafePointer(to: &info.pbi_comm) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) }
             }
-            if owners[info.pbi_uid] == nil {
-                owners[info.pbi_uid] = getpwuid(info.pbi_uid).map { String(cString: $0.pointee.pw_name) } ?? String(info.pbi_uid)
+            let arguments = info.pbi_uid == uid ? processArguments(pid, buffer: &argumentBuffer) : .empty
+            if !arguments.markers.isEmpty { markerCandidates[pid] = arguments.markers }
+            let owner: String
+            if includeDetails {
+                if owners[info.pbi_uid] == nil {
+                    owners[info.pbi_uid] = getpwuid(info.pbi_uid).map { String(cString: $0.pointee.pw_name) } ?? String(info.pbi_uid)
+                }
+                owner = owners[info.pbi_uid]!
+            } else { owner = "" }
+            var entry = ProcessEntry(pid: pid, name: name.isEmpty ? fallback : name,
+                                     owner: owner, uid: info.pbi_uid,
+                                     startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
+                                     parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid),
+                                     command: arguments.command, listeningPorts: ports[pid] ?? [],
+                                     agentMarker: arguments.marker, backgroundTaskRun: arguments.taskRun)
+            if includeDetails {
+                var task = proc_taskinfo()
+                let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
+                if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, taskSize) == taskSize {
+                    entry.residentBytes = task.pti_resident_size
+                }
+                entry.workingDirectory = workingDirectory(pid)
             }
-            var task = proc_taskinfo()
-            let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
-            let hasMemory = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, taskSize) == taskSize
-            let arguments = info.pbi_uid == getuid() ? processArguments(pid, buffer: &argumentBuffer) : .empty
-            markerCandidates[pid] = arguments.markers
-            return ProcessEntry(pid: pid, name: name.isEmpty ? fallback : name,
-                                owner: owners[info.pbi_uid]!, uid: info.pbi_uid,
-                                startedSeconds: info.pbi_start_tvsec,
-                                startedMicroseconds: info.pbi_start_tvusec,
-                                parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid),
-                                residentBytes: hasMemory ? task.pti_resident_size : nil,
-                                command: arguments.command, listeningPorts: ports[pid] ?? [],
-                                workingDirectory: workingDirectory(pid), agentMarker: arguments.marker,
-                                backgroundTaskRun: arguments.taskRun)
-        }.sorted {
+            return entry
+        }
+        let resolved = resolvingMarkers(entries, candidates: markerCandidates)
+        guard includeDetails else { return resolved }
+        return resolved.sorted {
             let comparison = $0.name.localizedCaseInsensitiveCompare($1.name)
             return comparison == .orderedSame ? $0.pid < $1.pid : comparison == .orderedAscending
         }
-        return resolvingMarkers(entries, candidates: markerCandidates)
     }
 
     /// Nested agents can inherit another agent's markers. Prefer the nearest live agent's kind;

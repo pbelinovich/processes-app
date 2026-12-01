@@ -24,6 +24,7 @@ enum AttributionChecks {
         try checkSessionFileCache()
         try checkCachedRolloutReplacement()
         checkDeepAttributionAndGroupOrder()
+        checkBadgeCaptureParity()
         let liveClaude = Attribution.build(from: [
             entry(100, "claude"),
             entry(101, "npm exec", parent: 100, command: "npm exec @playwright/mcp --browser chrome", marker: claude),
@@ -152,6 +153,40 @@ enum AttributionChecks {
         precondition(cyclic.leftoverSessions[0].processes.flatMap(\.tree).count == 2)
         print("PASS: live Claude/MCP, orphan Codex/server wrappers, daemon mtime, manual server, browser helpers, CLI ancestry, session isolation, project fallback, cyclic parents")
     }
+    static func checkBadgeCaptureParity() {
+        let missing = AgentMarker(kind: .codex, sessionID: "missing-rollout")
+        let detachedHost = AgentMarker(kind: .claude, sessionID: "known-live", hostPID: 150_012)
+        var background = entry(150_015, "node", marker: claude, ports: ["8093"])
+        background.backgroundTaskRun = "synthetic-task/run"
+        let processes = [
+            entry(150_001, "zsh", marker: claude),
+            entry(150_002, "chrome", parent: 150_001),
+            entry(150_003, "node", parent: 150_001, ports: ["8090"]),
+            entry(150_006, "codex", command: "/home/app-server-daemon/bin/codex"),
+            entry(150_007, "node", parent: 150_006, marker: codex, ports: ["8091"]),
+            entry(150_008, "worker", parent: 150_007),
+            entry(150_009, "node", parent: 150_006, marker: missing, ports: ["8092"]),
+            entry(150_010, "mcp-server", parent: 150_006),
+            entry(150_012, "claude"),
+            entry(150_013, "chrome", marker: detachedHost),
+            background,
+            entry(150_016, "node", ports: ["8094"]),
+            entry(150_020, "chrome", parent: 150_021, marker: claude),
+            entry(150_021, "node", parent: 150_020, marker: claude, ports: ["8095"])
+        ]
+        let files: [AgentMarker: Attribution.SessionFile] = [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))]
+        let full = Attribution.build(from: processes, now: now, sessionFiles: files)
+        let compact = processes.reversed().map { source -> ProcessEntry in
+            var process = source
+            process.workingDirectory = ""
+            return process
+        }
+        let badge = Attribution.badgeSnapshot(from: compact, now: now, sessionFiles: files)
+        precondition(full.leftoverCount == 5 && badge.leftoverCount == full.leftoverCount)
+        precondition(badge.all.isEmpty && badge.leftoverSessions.isEmpty && badge.liveSessions.isEmpty && badge.otherServers.isEmpty)
+        print("PASS: badge-only count matches full grouping for idle, ended, live, host, task and cyclic branches")
+    }
+
     static func checkDeepAttributionAndGroupOrder() {
         let root: pid_t = 100_000
         let count: pid_t = 6_000

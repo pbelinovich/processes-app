@@ -27,6 +27,13 @@ enum ProcessServiceChecks {
         precondition(own.workingDirectory == FileManager.default.currentDirectoryPath)
         expectFailure { try ProcessService.terminate(own) }
 
+        let attributionEntries = ProcessService.attributionEntries()
+        let compactOwn = attributionEntries.first { $0.pid == own.pid }
+        precondition(compactOwn?.command == own.command && compactOwn?.parentPID == own.parentPID)
+        precondition(attributionEntries.allSatisfy {
+            $0.uid == getuid() && $0.residentBytes == nil && $0.workingDirectory.isEmpty && $0.owner.isEmpty
+        })
+
         let parsed = ProcessService.parseListeningPorts("p42\nn127.0.0.1:3000\nn[::1]:3000\nn*:8080\np43\nn*:9000\n")
         precondition(parsed[42] == ["3000", "8080"] && parsed[43] == ["9000"])
         let server = socket(AF_INET, SOCK_STREAM, 0)
