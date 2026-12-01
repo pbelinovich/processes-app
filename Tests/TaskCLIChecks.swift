@@ -83,6 +83,8 @@ enum TaskCLIChecks {
             (#"{"name":"x","executable":"/bin/echo","environment":{"GH_TOKEN":"1"},"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "secret"),
             (#"{"name":"x","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":25,"minute":0}}}"#, "schedule"),
             (#"{"name":"x","executable":"/bin/echo","workingDirectory":"/no/such/folder","schedule":{"daily":{"hour":1,"minute":0}}}"#, "folder"),
+            (#"{"name":"x","executable":"/bin/echo","arguments":["left\u0000right"],"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "NUL"),
+            (#"{"name":"x","executable":"/bin/echo","environment":{"MODE":"left\u0000right"},"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "NUL"),
             (#"{"name":"x","workingDirectory":"/tmp"}"#, "schedule"),
             ("not json", "Error"),
         ] {
@@ -190,6 +192,11 @@ enum TaskCLIChecks {
         try store.write(TaskStore.encoder.encode(TaskConfig(tasks: [invalid])), to: store.configURL)
         guard case .broken(let message, _) = store.loadConfig() else { fatalError("invalid persisted schedule accepted") }
         expect(message.contains("invalid schedule"), "invalid persisted weekdays are reported as damage")
+        invalid.schedule = saved.schedule
+        invalid.workingDirectory += "\0ignored"
+        try store.save(TaskConfig(tasks: [invalid]))
+        guard case .broken(let nulMessage, _) = store.loadConfig() else { fatalError("NUL persisted path accepted") }
+        expect(nulMessage.contains("NUL"), "embedded NULs in persisted definitions are rejected")
 
         // A damaged file is never overwritten by the command line.
         try store.write(Data("{broken".utf8), to: store.configURL)

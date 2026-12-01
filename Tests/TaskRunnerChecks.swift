@@ -67,6 +67,12 @@ enum TaskRunnerChecks {
         let spaced = request(["/bin/echo", "a  b", "$HOME"])
         _ = await (try start(spaced)).waitForExit()
         expect(log(spaced).contains(" out a  b $HOME"), "arguments are not interpreted by a shell")
+        do {
+            _ = try start(request(["/bin/echo", "left\0right"]))
+            expect(false, "runner must reject a command with an embedded NUL")
+        } catch {
+            expect(error.localizedDescription.contains("NUL"), "the runner reports the NUL instead of truncating the argument")
+        }
 
         // Environment: default PATH, no inherited agent markers, values never logged.
         let env = request(["/usr/bin/env"])

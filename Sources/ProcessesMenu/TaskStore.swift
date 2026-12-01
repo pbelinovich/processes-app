@@ -76,6 +76,7 @@ struct TaskStore: Sendable {
             guard ids.allSatisfy({ !$0.isEmpty }) else { throw Failure.emptyID }
             guard Set(ids).count == ids.count else { throw Failure.duplicateIDs }
             guard config.tasks.allSatisfy({ $0.schedule.isValid }) else { throw Failure.invalidSchedule }
+            guard !config.tasks.contains(where: \.hasEmbeddedNUL) else { throw Failure.embeddedNUL }
             return .loaded(config)
         } catch {
             return .broken(message: "tasks.json is damaged: \(Self.describe(error))", backup: backup(configURL))
@@ -253,13 +254,14 @@ struct TaskStore: Sendable {
     }
 
     enum Failure: LocalizedError {
-        case unsupportedVersion(Int), duplicateIDs, emptyID, invalidSchedule, damaged(String), unreadableState(String)
+        case unsupportedVersion(Int), duplicateIDs, emptyID, invalidSchedule, embeddedNUL, damaged(String), unreadableState(String)
         var errorDescription: String? {
             switch self {
             case .unsupportedVersion(let version): "unsupported version \(version)"
             case .duplicateIDs: "two tasks share an id"
             case .emptyID: "a task has an empty id"
             case .invalidSchedule: "a task has an invalid schedule"
+            case .embeddedNUL: "a task contains a NUL character"
             case .damaged(let message): message + " Fix or reset it in the app first."
             case .unreadableState(let reason): "Could not read state.json: \(reason). The file was left in place."
             }

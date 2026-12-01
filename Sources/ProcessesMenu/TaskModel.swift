@@ -117,6 +117,11 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
 
     static let defaultPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     var effectivePath: String { (path?.isEmpty == false ? path : nil) ?? Self.defaultPath }
+    var hasEmbeddedNUL: Bool {
+        [id, name, executable, script, workingDirectory, path ?? ""].contains(where: \.containsNUL) ||
+            arguments.contains(where: \.containsNUL) ||
+            environment.contains { $0.key.containsNUL || $0.value.containsNUL }
+    }
 
     /// The exact argv that will run, resolved against PATH when possible.
     func argv(resolve: (String, String) -> String? = TaskDefinition.resolveExecutable) -> [String] {
@@ -145,6 +150,7 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     var validationErrors: [String] { validationErrors(checkWorkingDirectory: true) }
 
     func validationErrors(checkWorkingDirectory: Bool) -> [String] {
+        guard !hasEmbeddedNUL else { return ["Task fields must not contain NUL characters."] }
         var errors: [String] = []
         if id.isEmpty { errors.append("Task id must not be empty.") }
         if name.trimmingCharacters(in: .whitespaces).isEmpty { errors.append("Enter a name.") }
@@ -203,6 +209,10 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         let upper = key.uppercased()
         return ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "PRIVATE_KEY", "CREDENTIAL"].contains { upper.contains($0) }
     }
+}
+
+extension String {
+    var containsNUL: Bool { utf8.contains(0) }
 }
 
 extension TaskDefinition {

@@ -288,6 +288,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     }
 
     static func previewText(_ task: TaskDefinition) -> String {
+        guard !task.hasEmbeddedNUL else { return "Task fields must not contain NUL characters." }
         let argv = task.argv()
         var lines = ["As \(NSUserName()), without administrator rights:"]
         for (index, argument) in argv.enumerated() { lines.append("  [\(index)] \(argument)") }

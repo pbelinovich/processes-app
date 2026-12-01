@@ -230,6 +230,11 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     }
 
     static func start(_ request: LaunchRequest, grace: TimeInterval) throws -> LiveTaskProcess {
+        guard !request.argv.contains(where: \.containsNUL),
+              !request.workingDirectory.containsNUL, !request.logURL.path.containsNUL,
+              !request.environment.contains(where: { $0.key.containsNUL || $0.value.containsNUL }) else {
+            throw LaunchFailure(message: "The command, paths and environment must not contain NUL characters.")
+        }
         let log: TaskLogWriter
         do { log = try TaskLogWriter(url: request.logURL, limit: request.maxLogBytes) }
         catch { throw LaunchFailure(message: "Could not create the log: \(error.localizedDescription)") }
