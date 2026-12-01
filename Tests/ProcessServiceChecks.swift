@@ -6,6 +6,15 @@ import Darwin
 enum ProcessServiceChecks {
     static func main() async throws {
         if CommandLine.arguments.contains("--marker-child") { sleep(60); return }
+        if CommandLine.arguments.dropFirst().first == "--port-probe-child" {
+            _ = signal(SIGTERM, SIG_IGN)
+            let pid = getpid()
+            try Data(String(pid).utf8).write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+            FileHandle.standardOutput.write(Data("p\(pid)\nn*:8080\n".utf8))
+            if CommandLine.arguments[3] == "closed" { close(STDOUT_FILENO) }
+            sleep(30)
+            return
+        }
         let snapshot = ProcessService.snapshot()
         guard let own = snapshot.first(where: { $0.pid == getpid() }) else {
             fatalError("Current process missing from snapshot")
@@ -38,6 +47,7 @@ enum ProcessServiceChecks {
         precondition(found == 0)
         let port = String(UInt16(bigEndian: address.sin_port))
         precondition(ProcessService.listeningPorts()[getpid()]?.contains(port) == true)
+        try await checkPortProbeDeadline()
 
         for force in [false, true] {
             let child = Process()
@@ -61,6 +71,26 @@ enum ProcessServiceChecks {
         checkIncompleteArguments()
         try await checkMarkersAndStopping()
         print("PASS: RSS, parent PID, PGID, command, cwd, TCP listener, whitelist parser, self/stale identity protection, inherited marker, child-first tree stop, TERM-to-KILL escalation")
+    }
+
+    static func checkPortProbeDeadline() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for mode in ["open", "closed"] {
+            let pidFile = directory.appendingPathComponent(mode)
+            let start = ContinuousClock.now
+            let ports = ProcessService.listeningPorts(executable: CommandLine.arguments[0],
+                arguments: ["--port-probe-child", pidFile.path, mode], timeout: .milliseconds(500))
+            precondition(ports.isEmpty && start.duration(to: .now) < .seconds(3))
+            let pid = pid_t(try String(contentsOf: pidFile, encoding: .utf8))!
+            let cleanupDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while kill(pid, 0) == 0 && ContinuousClock.now < cleanupDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            precondition(kill(pid, 0) == -1 && errno == ESRCH)
+        }
+        print("PASS: port probe timeout drops partial output and kills and reaps the child, with or without early EOF")
     }
 
     static func checkMarkersAndStopping() async throws {

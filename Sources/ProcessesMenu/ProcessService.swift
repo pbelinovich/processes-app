@@ -244,16 +244,84 @@ enum ProcessService {
     }
 
     static func listeningPorts() -> [pid_t: [String]] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        process.arguments = ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpn"]
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return [:] }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return parseListeningPorts(String(decoding: data, as: UTF8.self))
+        listeningPorts(executable: "/usr/sbin/lsof", arguments: ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpn"],
+                       timeout: .seconds(2))
+    }
+
+    static func listeningPorts(executable: String, arguments: [String], timeout: Duration) -> [pid_t: [String]] {
+        var output: [Int32] = [-1, -1]
+        guard pipe(&output) == 0 else { return [:] }
+        let readFD = output[0]
+        var writeFD = output[1]
+        defer {
+            close(readFD)
+            if writeFD >= 0 { close(writeFD) }
+        }
+        guard fcntl(readFD, F_SETFD, FD_CLOEXEC) == 0, fcntl(writeFD, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(readFD, F_SETFL, O_NONBLOCK) == 0 else { return [:] }
+
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else { return [:] }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        var attributes: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attributes) == 0 else { return [:] }
+        defer { posix_spawnattr_destroy(&attributes) }
+        guard posix_spawn_file_actions_adddup2(&actions, writeFD, STDOUT_FILENO) == 0,
+              posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
+              posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0,
+              posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0 else { return [:] }
+
+        let argv = ([executable] + arguments).map { strdup($0) }
+        defer { argv.forEach { free($0) } }
+        guard !argv.contains(nil) else { return [:] }
+        var pid: pid_t = 0
+        guard posix_spawn(&pid, executable, &actions, &attributes, argv + [nil], _NSGetEnviron().pointee) == 0 else { return [:] }
+        close(writeFD)
+        writeFD = -1
+
+        var ownsChild = true
+        defer {
+            if ownsChild {
+                // Our child stays unreaped until after signaling, so its PID cannot be recycled.
+                let child = pid
+                kill(child, SIGKILL)
+                // Never make the caller wait for a stuck kernel operation to finish after SIGKILL.
+                DispatchQueue.global(qos: .utility).async {
+                    while waitpid(child, nil, 0) < 0 && errno == EINTR {}
+                }
+            }
+        }
+
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        var descriptor = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while ContinuousClock.now < deadline {
+            if descriptor.fd < 0 {
+                let result = waitpid(pid, nil, WNOHANG)
+                if result == pid {
+                    ownsChild = false
+                    return parseListeningPorts(String(decoding: data, as: UTF8.self))
+                }
+                if result < 0 && errno != EINTR {
+                    if errno == ECHILD { ownsChild = false }
+                    return [:]
+                }
+                // EOF can arrive before the child exits; keep the same deadline.
+                usleep(1_000)
+                continue
+            }
+            let remaining = ContinuousClock.now.duration(to: deadline).components
+            let milliseconds = Double(remaining.seconds) * 1_000 + Double(remaining.attoseconds) / 1e15
+            let ready = poll(&descriptor, 1, Int32(max(1, min(100, milliseconds.rounded(.up)))))
+            if ready < 0 && errno != EINTR { return [:] }
+            guard ready > 0 else { continue }
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(readFD, $0.baseAddress, $0.count) }
+            if count > 0 { data.append(contentsOf: buffer.prefix(count)) }
+            else if count == 0 { descriptor.fd = -1 }
+            else if errno != EAGAIN && errno != EINTR { return [:] }
+        }
+        return [:]
     }
 
     static func parseListeningPorts(_ output: String) -> [pid_t: [String]] {
