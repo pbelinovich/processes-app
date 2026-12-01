@@ -332,13 +332,29 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         reader.name = "task-output-\(pid)"
         reader.start()
         let waiter = Thread { [self] in
+            // Wait for exit without reaping, so the PID stays reserved while stop() may still signal the group.
+            // Never block while holding the lock: resume() and stop() need it.
             var info = siginfo_t()
-            while waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) != 0 && errno == EINTR {}
+            var waitFailed: Int32 = 0
+            while waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) != 0 {
+                if errno == EINTR { continue }
+                waitFailed = errno
+                break
+            }
+            if waitFailed != 0 { log.note("waitid failed (\(String(cString: strerror(waitFailed)))); polling for exit") }
             var status: Int32 = 0
-            lock.lock()
-            while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-            reaped = true
-            lock.unlock()
+            while true {
+                lock.lock()
+                let result = waitpid(pid, &status, WNOHANG)
+                let error = errno
+                if result == pid || (result < 0 && error != EINTR) {
+                    reaped = true
+                    lock.unlock()
+                    break
+                }
+                lock.unlock()
+                usleep(50_000)
+            }
             // Let late output arrive, but do not wait for descendants that still hold the pipes.
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { _ = write(wake[1], "x", 1); close(wake[1]) }
             readerDone.wait()

@@ -57,6 +57,7 @@ enum TaskRunnerChecks {
         expect(okLog.contains(" out /private\(work.path)") || okLog.contains(" out \(work.path)"), "runs in the working folder:\n\(okLog)")
         expect(okLog.contains(" err to-stderr"), "stderr is captured with a marker")
         expect(okLog.range(of: #"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} out"#, options: .regularExpression) != nil, "lines carry timestamps")
+        if okLog.contains("waitid failed") { print("NOTE: waitid is unavailable in this environment; exit detection falls back to polling") }
         expect(mode(ok.logURL.path) == 0o600 && mode(ok.logURL.deletingLastPathComponent().path) == 0o700, "log 0600, folder 0700")
 
         // Non-zero exit, argument with spaces stays one argument.
