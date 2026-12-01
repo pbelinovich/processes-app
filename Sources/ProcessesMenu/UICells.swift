@@ -128,16 +128,20 @@ final class UISectionCell: NSTableCellView {
     private let label = NSTextField(labelWithString: "")
     private let button: NSButton?
     private let success: Bool
+    private let neutral: Bool
     private var handler: (() -> Void)?
     override var isFlipped: Bool { true }
-    init(title: String, success: Bool = false, buttonTitle: String? = nil, handler: (() -> Void)? = nil) {
+    /// neutral: a plain section title (secondary text, no tint) even with a button.
+    init(title: String, success: Bool = false, buttonTitle: String? = nil, neutral: Bool = false, handler: (() -> Void)? = nil) {
         self.success = success
+        self.neutral = neutral
         self.handler = handler
         button = buttonTitle.map { PointerButton(title: $0, target: nil, action: nil) }
         super.init(frame: .zero)
         label.stringValue = title
         label.font = .systemFont(ofSize: 11, weight: success ? .regular : .semibold)
-        label.textColor = success ? .systemGreen : buttonTitle != nil ? .systemOrange : .secondaryLabelColor
+        label.textColor = success ? .systemGreen : buttonTitle != nil && !neutral ? .systemOrange : .secondaryLabelColor
+        label.toolTip = title
         label.lineBreakMode = .byTruncatingTail
         addSubview(label)
         if let button {
@@ -157,7 +161,7 @@ final class UISectionCell: NSTableCellView {
         label.frame = NSRect(x: 24, y: (bounds.height - 16) / 2, width: bounds.width - 48 - (width > 0 ? width + 8 : 0), height: 16)
     }
     override func draw(_ dirtyRect: NSRect) {
-        guard success || button != nil else { return }
+        guard success || (button != nil && !neutral) else { return }
         (success ? NSColor.systemGreen : NSColor.systemOrange).withAlphaComponent(0.10).setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 12, dy: 0), xRadius: 6, yRadius: 6).fill()
     }

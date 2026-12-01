@@ -1,0 +1,310 @@
+import Foundation
+
+// Background tasks: definitions (tasks.json), runtime state (state.json) and pure schedule math.
+// Nothing here touches AppKit, processes or the real clock, so every rule is testable with fake dates.
+
+enum TaskCommandMode: String, Codable, Sendable, CaseIterable {
+    /// Executable plus an argument list, no shell involved.
+    case direct
+    /// Explicitly chosen: `/bin/zsh -c <script>`.
+    case shell
+}
+
+enum TaskSchedule: Codable, Equatable, Sendable {
+    /// Fixed absolute interval measured from the task's anchor; unaffected by DST.
+    case interval(minutes: Int)
+    /// Local wall-clock time every day.
+    case daily(hour: Int, minute: Int)
+    /// Local wall-clock time on the given weekdays (1 = Sunday … 7 = Saturday, as in Calendar).
+    case weekly(weekdays: [Int], hour: Int, minute: Int)
+
+    var isValid: Bool {
+        switch self {
+        case .interval(let minutes): minutes >= 1 && minutes <= 60 * 24 * 31
+        case .daily(let hour, let minute): (0..<24).contains(hour) && (0..<60).contains(minute)
+        case .weekly(let days, let hour, let minute):
+            !days.isEmpty && days.allSatisfy { (1...7).contains($0) } && (0..<24).contains(hour) && (0..<60).contains(minute)
+        }
+    }
+
+    /// First slot strictly after `date`. Interval slots are anchor + k·interval, k ≥ 1.
+    func nextSlot(after date: Date, anchor: Date, calendar: Calendar) -> Date? {
+        switch self {
+        case .interval(let minutes):
+            let step = Double(max(1, minutes)) * 60
+            let k = max(1, Int(floor(date.timeIntervalSince(anchor) / step)) + 1)
+            return anchor.addingTimeInterval(Double(k) * step)
+        case .daily(let hour, let minute):
+            return calendar.nextDate(after: date, matching: DateComponents(hour: hour, minute: minute, second: 0),
+                                     matchingPolicy: .nextTime, repeatedTimePolicy: .first, direction: .forward)
+        case .weekly(let days, let hour, let minute):
+            return Set(days).compactMap {
+                calendar.nextDate(after: date, matching: DateComponents(hour: hour, minute: minute, second: 0, weekday: $0),
+                                  matchingPolicy: .nextTime, repeatedTimePolicy: .first, direction: .forward)
+            }.min()
+        }
+    }
+
+    /// The most recent slot `s` with `after < s <= now`, or nil. Several missed slots collapse into this one,
+    /// which is what makes catch-up run exactly once.
+    func latestSlot(after: Date, upTo now: Date, anchor: Date, calendar: Calendar) -> Date? {
+        guard now > after else { return nil }
+        switch self {
+        case .interval(let minutes):
+            let step = Double(max(1, minutes)) * 60
+            let k = Int(floor(now.timeIntervalSince(anchor) / step))
+            guard k >= 1 else { return nil }
+            let slot = anchor.addingTimeInterval(Double(k) * step)
+            return slot > after ? slot : nil
+        case .daily, .weekly:
+            // Walk forward with the same policy as nextSlot so DST gaps and repeats resolve identically.
+            // Bound the walk: anything older than ~400 days still collapses to the latest slot.
+            var cursor = max(after, now.addingTimeInterval(-400 * 86_400))
+            var latest: Date?
+            for _ in 0..<1_000 {
+                guard let slot = nextSlot(after: cursor, anchor: anchor, calendar: calendar), slot <= now else { break }
+                latest = slot
+                cursor = slot
+            }
+            return latest.flatMap { $0 > after ? $0 : nil }
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .interval(let minutes):
+            if minutes % 1440 == 0 { return minutes == 1440 ? "Every day" : "Every \(minutes / 1440) days" }
+            if minutes % 60 == 0 { return minutes == 60 ? "Every hour" : "Every \(minutes / 60) h" }
+            return "Every \(minutes) min"
+        case .daily(let hour, let minute):
+            return String(format: "Daily at %02d:%02d", hour, minute)
+        case .weekly(let days, let hour, let minute):
+            let names = Calendar(identifier: .gregorian).shortWeekdaySymbols
+            // Monday-first order reads naturally in a schedule.
+            let ordered = days.sorted { (($0 + 5) % 7) < (($1 + 5) % 7) }
+            let list = ordered.count == 5 && Set(ordered) == [2, 3, 4, 5, 6] ? "Weekdays"
+                : ordered.map { names[($0 - 1 + 7) % 7] }.joined(separator: ", ")
+            return String(format: "%@ at %02d:%02d", list, hour, minute)
+        }
+    }
+}
+
+struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
+    var id: String = UUID().uuidString
+    var name: String
+    var mode: TaskCommandMode = .direct
+    /// Absolute path or a name looked up in `path`.
+    var executable: String = ""
+    var arguments: [String] = []
+    /// Used only in `.shell` mode.
+    var script: String = ""
+    var workingDirectory: String
+    var schedule: TaskSchedule
+    var enabled: Bool = true
+    var needsNetwork: Bool = false
+    var timeoutMinutes: Int = 15
+    /// nil: always catch up once after a miss; otherwise skip a slot that is older than this.
+    var catchUpLimitHours: Int? = nil
+    /// nil: the default PATH below.
+    var path: String? = nil
+    var environment: [String: String] = [:]
+
+    static let defaultPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    var effectivePath: String { (path?.isEmpty == false ? path : nil) ?? Self.defaultPath }
+
+    /// The exact argv that will run, resolved against PATH when possible.
+    func argv(resolve: (String, String) -> String? = TaskDefinition.resolveExecutable) -> [String] {
+        switch mode {
+        case .shell: return ["/bin/zsh", "-c", script]
+        case .direct:
+            let expanded = (executable as NSString).expandingTildeInPath
+            return [resolve(expanded, environment["PATH"] ?? effectivePath) ?? expanded] + arguments
+        }
+    }
+
+    var expandedWorkingDirectory: String { (workingDirectory as NSString).expandingTildeInPath }
+
+    static func resolveExecutable(_ name: String, path: String) -> String? {
+        if name.contains("/") { return FileManager.default.isExecutableFile(atPath: name) ? name : nil }
+        for directory in path.split(separator: ":") where !directory.isEmpty {
+            let candidate = String(directory) + "/" + name
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: candidate, isDirectory: &isDirectory), !isDirectory.boolValue,
+               FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
+        }
+        return nil
+    }
+
+    /// Problems that block saving. Secrets must not be stored in the config.
+    var validationErrors: [String] {
+        var errors: [String] = []
+        if name.trimmingCharacters(in: .whitespaces).isEmpty { errors.append("Enter a name.") }
+        switch mode {
+        case .direct where executable.trimmingCharacters(in: .whitespaces).isEmpty: errors.append("Enter an executable.")
+        case .shell where script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty: errors.append("Enter a shell command.")
+        default: break
+        }
+        let words = mode == .direct
+            ? ([executable] + arguments).map { ($0 as NSString).lastPathComponent }
+            : script.split(whereSeparator: { $0.isWhitespace || ";|&()`$".contains($0) }).map(String.init)
+        if words.contains(where: { ["sudo", "doas"].contains($0) }) {
+            errors.append("Tasks run without administrator rights; sudo is not allowed.")
+        }
+        var isDirectory: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: expandedWorkingDirectory, isDirectory: &isDirectory) || !isDirectory.boolValue {
+            errors.append("The working folder does not exist.")
+        }
+        if !schedule.isValid { errors.append("Check the schedule.") }
+        if !(1...24 * 60).contains(timeoutMinutes) { errors.append("Timeout must be 1–1440 minutes.") }
+        if let limit = catchUpLimitHours, limit < 1 { errors.append("The catch-up limit must be at least 1 hour.") }
+        for key in environment.keys {
+            if key.isEmpty || key.contains("=") || key.contains(where: \.isWhitespace) { errors.append("Invalid variable name: \(key)") }
+            if Self.looksSecret(key) {
+                errors.append("\(key) looks like a secret. Do not store passwords or tokens here; let the command read them from Keychain or a protected file.")
+            }
+        }
+        return errors
+    }
+
+    static func looksSecret(_ key: String) -> Bool {
+        let upper = key.uppercased()
+        return ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "PRIVATE_KEY", "CREDENTIAL"].contains { upper.contains($0) }
+    }
+}
+
+extension TaskDefinition {
+    enum CodingKeys: String, CodingKey {
+        case id, name, mode, executable, arguments, script, workingDirectory, schedule, enabled, needsNetwork
+        case timeoutMinutes, catchUpLimitHours, path, environment
+    }
+
+    /// Only name, workingDirectory and schedule are required; everything else has the documented default.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(name: try values.decode(String.self, forKey: .name),
+                  workingDirectory: try values.decode(String.self, forKey: .workingDirectory),
+                  schedule: try values.decode(TaskSchedule.self, forKey: .schedule))
+        id = try values.decodeIfPresent(String.self, forKey: .id) ?? id
+        mode = try values.decodeIfPresent(TaskCommandMode.self, forKey: .mode) ?? mode
+        executable = try values.decodeIfPresent(String.self, forKey: .executable) ?? ""
+        arguments = try values.decodeIfPresent([String].self, forKey: .arguments) ?? []
+        script = try values.decodeIfPresent(String.self, forKey: .script) ?? ""
+        enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        needsNetwork = try values.decodeIfPresent(Bool.self, forKey: .needsNetwork) ?? false
+        timeoutMinutes = try values.decodeIfPresent(Int.self, forKey: .timeoutMinutes) ?? 15
+        catchUpLimitHours = try values.decodeIfPresent(Int.self, forKey: .catchUpLimitHours)
+        path = try values.decodeIfPresent(String.self, forKey: .path)
+        environment = try values.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
+    }
+}
+
+struct TaskConfig: Codable, Equatable, Sendable {
+    var version = 1
+    var tasks: [TaskDefinition] = []
+}
+
+enum RunStatus: String, Codable, Sendable {
+    case succeeded, failed, timedOut, stopped, skipped, interrupted, launchFailed
+
+    var isFailure: Bool { self == .failed || self == .timedOut || self == .launchFailed || self == .interrupted }
+}
+
+enum RunTrigger: String, Codable, Sendable { case scheduled, catchUp, manual }
+
+struct RunRecord: Codable, Equatable, Sendable, Identifiable {
+    var id: String
+    var slot: Date?
+    var trigger: RunTrigger
+    var startedAt: Date
+    var duration: TimeInterval
+    var status: RunStatus
+    var exitCode: Int32? = nil
+    var signal: Int32? = nil
+    /// Text after a final `STATUS:` line, or an explanation for skipped/failed launches.
+    var summary: String? = nil
+    var logPath: String? = nil
+
+    var resultLabel: String {
+        switch status {
+        case .succeeded: "Succeeded"
+        case .failed: signal.map { "Failed: signal \($0)" } ?? "Failed: exit \(exitCode.map(String.init) ?? "?")"
+        case .timedOut: "Timed out"
+        case .stopped: "Stopped by you"
+        case .skipped: "Skipped"
+        case .interrupted: "Interrupted"
+        case .launchFailed: "Could not start"
+        }
+    }
+}
+
+/// Written before a process exists and updated once it does, so a crash at any point
+/// can be resolved without losing or repeating the run.
+struct CurrentRun: Codable, Equatable, Sendable {
+    var runID: String
+    var slot: Date?
+    var trigger: RunTrigger
+    var claimedAt: Date
+    /// lastDueAt before this claim, restored when the process never started.
+    var previousDueAt: Date? = nil
+    var startedAt: Date? = nil
+    var pid: Int32? = nil
+    var pidStartSeconds: UInt64? = nil
+    var pidStartMicroseconds: UInt64? = nil
+    var logPath: String? = nil
+}
+
+struct TaskRuntimeState: Codable, Equatable, Sendable {
+    /// Slots at or before this date never count: set on creation, enabling and schedule changes.
+    var anchor: Date
+    /// The last slot that was accounted for (run, skipped or catch-up): “when it last should have fired”.
+    var lastDueAt: Date? = nil
+    /// When a run last actually started.
+    var lastStartedAt: Date? = nil
+    var current: CurrentRun? = nil
+    /// Newest last, at most `historyLimit`.
+    var history: [RunRecord] = []
+
+    static let historyLimit = 50
+
+    mutating func append(_ record: RunRecord) {
+        history.append(record)
+        if history.count > Self.historyLimit { history.removeFirst(history.count - Self.historyLimit) }
+    }
+
+    /// The last attempt that actually tried to run (skips do not hide an earlier failure).
+    var lastAttempt: RunRecord? { history.last { $0.status != .skipped } }
+}
+
+struct TaskStateFile: Codable, Equatable, Sendable {
+    var version = 1
+    var tasks: [String: TaskRuntimeState] = [:]
+}
+
+/// What the scheduler should do for one task at `now`.
+enum ScheduleDecision: Equatable {
+    case none
+    case run(slot: Date, catchUp: Bool)
+    case skip(slot: Date, reason: String)
+}
+
+enum ScheduleRules {
+    /// Slots that pass while a run is still going are skipped rather than queued.
+    static func decide(_ task: TaskDefinition, state: TaskRuntimeState, now: Date, calendar: Calendar) -> ScheduleDecision {
+        guard task.enabled else { return .none }
+        let after = max(state.anchor, state.lastDueAt ?? state.anchor)
+        guard let slot = task.schedule.latestSlot(after: after, upTo: now, anchor: state.anchor, calendar: calendar) else { return .none }
+        if state.current != nil { return .skip(slot: slot, reason: "The previous run was still in progress.") }
+        let late = now.timeIntervalSince(slot)
+        if let limit = task.catchUpLimitHours, late > Double(limit) * 3600 {
+            return .skip(slot: slot, reason: "Overdue by \(ProcessEntry.durationLabel(seconds: Int(late))), more than the \(limit) h catch-up limit.")
+        }
+        // A slot found more than a minute late was missed (sleep, shutdown, app not running).
+        return .run(slot: slot, catchUp: late > 60)
+    }
+
+    static func nextRun(_ task: TaskDefinition, state: TaskRuntimeState, now: Date, calendar: Calendar) -> Date? {
+        guard task.enabled else { return nil }
+        let after = max(now, state.lastDueAt ?? state.anchor, state.anchor)
+        return task.schedule.nextSlot(after: after, anchor: state.anchor, calendar: calendar)
+    }
+}

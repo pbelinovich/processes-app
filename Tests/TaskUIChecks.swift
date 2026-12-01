@@ -1,0 +1,162 @@
+import AppKit
+
+// Offscreen renders of the Tasks tab and the editor in light and dark themes, plus grid and interaction checks.
+// Uses a fixture scheduler that never launches anything. No window is shown and focus never changes.
+
+@main
+enum TaskUIChecks {
+    @MainActor
+    static func main() async throws {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        let output = ProcessInfo.processInfo.environment["PROCESSES_SCREENSHOT_DIR"] ?? "/tmp/processes-ui-04"
+        try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-task-ui-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func cache(_ view: NSView, name: String) throws {
+            guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { fatalError("No bitmap") }
+            view.appearance?.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
+            try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output).appendingPathComponent(name + ".png"))
+            print("PASS: offscreen \(name) → \(output)/\(name).png")
+        }
+
+        var index = 0
+        func controller(dark: Bool, login: Bool = true) throws -> (ProcessListController, NSWindow) {
+            index += 1
+            let controller = ProcessListController()
+            controller.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("store-\(index)"))
+            controller.loginItemEnabled = { login }
+            let window = NSWindow(contentViewController: controller)
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            controller.view.appearance = window.appearance
+            controller.systemSummary.update(SystemInformation(cpuPercent: 23, memoryBytes: 10_737_418_240, freeDiskBytes: 137_438_953_472, uptime: 98_040))
+            controller.selectTab(ProcessListController.tasksTab)
+            return (controller, window)
+        }
+        func layout(_ controller: ProcessListController, _ window: NSWindow) {
+            window.setContentSize(controller.preferredContentSize)
+            controller.view.layoutSubtreeIfNeeded()
+            controller.table.layoutSubtreeIfNeeded()
+            controller.view.displayIfNeeded()
+        }
+        func taskRow(_ controller: ProcessListController, _ id: String) -> Int {
+            controller.rows.firstIndex { if case .task(let model, _) = $0 { return model.task.id == id }; return false }!
+        }
+
+        for dark in [true, false] {
+            let (list, window) = try controller(dark: dark)
+            await Task.yield()
+            layout(list, window)
+            try cache(list.view, name: dark ? "tasks-dark" : "tasks-light")
+            // Grid: chevron 12, dot 28, title 42, switch at trailing − 12.
+            for row in list.rows.indices {
+                guard let cell = list.table.view(atColumn: 0, row: row, makeIfNecessary: true) as? TaskCell else { continue }
+                cell.layoutSubtreeIfNeeded()
+                precondition(abs(cell.convert(cell.chevron.frame, to: list.view).minX - 12) < 0.1, "task chevron on the 12 pt line")
+                precondition(abs(cell.convert(cell.titleLabel.frame, to: list.view).minX - 42) < 0.1, "task title on the 42 pt line")
+                precondition(abs(cell.convert(cell.toggle.frame, to: list.view).maxX - 548) < 0.5, "switch ends at trailing − 12")
+                precondition(cell.statusLabel.frame.maxX <= cell.toggle.frame.minX - 8 + 0.1 && cell.titleLabel.frame.maxX <= cell.statusLabel.frame.minX - 8 + 0.1,
+                             "title, status and switch never overlap")
+            }
+            withExtendedLifetime(window) {}
+            // A fresh controller: resizing an already laid-out offscreen window does not move the header.
+            let (expanded, expandedWindow) = try controller(dark: dark)
+            expanded.toggleTask("report")
+            layout(expanded, expandedWindow)
+            try cache(expanded.view, name: dark ? "task-expanded-dark" : "task-expanded-light")
+            withExtendedLifetime(expandedWindow) {}
+        }
+
+        // Interactions and states.
+        let (list, window) = try controller(dark: true, login: false)
+        layout(list, window)
+        precondition(list.openAtLogin.state == .off && list.openAtLogin.title == "Open at login", "login checkbox reflects the system state")
+        precondition(!list.openAtLogin.frame.intersects(list.preventSleep.frame) && list.view.bounds.contains(list.openAtLogin.frame)
+                     && abs(list.openAtLogin.frame.maxX - 548) < 1, "login checkbox sits right of the sleep checkbox without overlap")
+        var requested: Bool?
+        list.onSetLoginItem = { requested = $0 }
+        list.openAtLogin.performClick(nil)
+        precondition(requested == true, "clicking the checkbox asks to open at login")
+        guard let scheduler = list.scheduler else { fatalError() }
+        precondition(list.rows.contains { if case .notice(let text, _, _) = $0 { return text.contains("login") }; return false },
+                     "a notice explains that missed tasks need the app to open at login")
+        precondition(list.rows.filter { if case .task = $0 { return true }; return false }.count == 5, "all five fixture tasks shown")
+        if case .running = scheduler.status("sync") {} else { preconditionFailure("adopted fixture run is shown as running") }
+        precondition(Set(scheduler.failedTaskNames) == ["Backup photos", "Long export"], "failed and timed-out tasks drive the indicator")
+        list.activateRow(taskRow(list, "sync"))
+        let detailIndex = list.rows.firstIndex { if case .taskDetails = $0 { return true }; return false }!
+        guard case .taskDetails(let syncModel, _) = list.rows[detailIndex] else { fatalError() }
+        precondition(syncModel.tail.count == 5 && syncModel.running, "live output tail for a running task")
+        let details = list.tableView(list.table, viewFor: nil, row: detailIndex) as! TaskDetailsCell
+        let titles = details.subviews.compactMap { ($0 as? NSButton)?.title }
+        precondition(titles.contains("Stop") && titles.contains("Edit…") && titles.contains("Open log") && titles.contains("Show in Finder") && titles.contains("Delete…"),
+                     "details offer stop, edit, log, Finder and delete: \(titles)")
+        layout(list, window)
+        try cache(list.view, name: "task-running-dark")
+        list.activateRow(taskRow(list, "backup"))
+        precondition(list.rows.filter { if case .taskDetails = $0 { return true }; return false }.count == 1, "only one task expands at a time")
+        guard case .taskDetails(let backupModel, _) = list.rows[taskRow(list, "backup") + 1] else { fatalError() }
+        let fields = TaskDetailsCell.fieldValues(backupModel)
+        precondition(fields.contains { $0.0 == "Last run" && $0.1.contains("Failed: exit 23") && $0.1.contains("not mounted") }, "last result with exit code and summary")
+        precondition(fields.contains { $0.0 == "Command" && $0.1.hasPrefix("/usr/bin/rsync -a") }, "command shows the exact argv")
+        list.setQuery("rsync")
+        precondition(list.rows.filter { if case .task = $0 { return true }; return false }.count == 1, "search filters tasks by command")
+        list.setQuery("")
+        let toggleRow = taskRow(list, "report")
+        let cell = list.tableView(list.table, viewFor: nil, row: toggleRow) as! TaskCell
+        cell.toggle.state = .off
+        cell.toggle.sendAction(cell.toggle.action, to: cell.toggle.target)
+        precondition(scheduler.tasks.first { $0.id == "report" }?.enabled == false && scheduler.status("report") == .disabled, "switch disables the task")
+        precondition(list.rows.contains { if case .task(let model, _) = $0 { return model.task.id == "report" && !model.task.enabled }; return false }, "row reflects it")
+        withExtendedLifetime(window) {}
+
+        // Editor: what will run is visible before saving; secrets and sudo are refused.
+        for dark in [true, false] {
+            let editor = TaskEditorController(task: scheduler.tasks.first { $0.id == "backup" })
+            let editorWindow = NSWindow(contentViewController: editor)
+            editorWindow.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            editor.view.appearance = editorWindow.appearance
+            editor.view.layoutSubtreeIfNeeded()
+            editorWindow.setContentSize(editor.view.fittingSize)
+            editor.view.layoutSubtreeIfNeeded()
+            precondition(editor.preview.stringValue.contains("[0] /usr/bin/rsync") && editor.preview.stringValue.contains("[2] ~/Pictures/")
+                         && editor.preview.stringValue.contains("without administrator rights"), "preview lists argv: \(editor.preview.stringValue)")
+            try cache(editor.view, name: dark ? "task-editor-dark" : "task-editor-light")
+            withExtendedLifetime(editorWindow) {}
+        }
+        let editor = TaskEditorController(task: nil, defaultFolder: NSTemporaryDirectory())
+        _ = editor.view
+        editor.name.stringValue = "Check"
+        editor.mode.selectedSegment = 1
+        editor.script.string = "sudo echo hi"
+        editor.changed()
+        precondition(editor.current().validationErrors.contains { $0.contains("sudo") }, "sudo refused")
+        editor.script.string = "echo hi"
+        editor.environment.string = "API_TOKEN=abc"
+        precondition(editor.current().validationErrors.contains { $0.contains("secret") }, "tokens refused")
+        editor.environment.string = "MODE=fast"
+        precondition(editor.current().validationErrors.isEmpty && editor.current().argv() == ["/bin/zsh", "-c", "echo hi"], "shell mode only when chosen")
+        precondition(editor.preview.stringValue.contains("PATH /opt/homebrew/bin"), "default PATH shown")
+
+        // Menu bar: failure dot keeps size and alignment; orange count unaffected.
+        for color in [NSColor.black, .white, .systemOrange] {
+            let plain = StatusIcon.make(color: color, sleepDisabled: false)!
+            for (sleep, failed) in [(false, true), (true, true), (true, false)] {
+                let marked = StatusIcon.make(color: color, sleepDisabled: sleep, taskFailed: failed)!
+                precondition(marked.size == plain.size && marked.alignmentRect == plain.alignmentRect, "indicators never resize the icon")
+            }
+        }
+        let icon = StatusIcon.make(color: .white, sleepDisabled: true, taskFailed: true)!
+        let view = NSImageView(frame: NSRect(origin: .zero, size: NSSize(width: icon.size.width * 4, height: icon.size.height * 4)))
+        view.image = icon
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.appearance = NSAppearance(named: .darkAqua)
+        let backdrop = UIBackgroundView(frame: view.frame)
+        backdrop.appearance = view.appearance
+        backdrop.addSubview(view)
+        try cache(backdrop, name: "status-icon-task-failed")
+        precondition(app.windows.allSatisfy { !$0.isVisible }, "Checks must never show windows")
+        print("PASS: tasks tab (grid, states, live tail, one expansion, search, switch), editor preview and validation, failure dot")
+    }
+}

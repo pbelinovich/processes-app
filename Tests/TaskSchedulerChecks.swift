@@ -1,0 +1,398 @@
+import Foundation
+import Darwin
+
+// The scheduler under a fake clock and a fake launcher: sleep, shutdown, crashes, DST, time zones, overlaps.
+// No process is started here; TaskRunnerChecks covers real runs.
+
+func expect(_ condition: Bool, _ message: String, file: StaticString = #file, line: UInt = #line) {
+    if !condition { fatalError("FAIL: \(message)", file: file, line: line) }
+}
+
+func zoned(_ zone: String) -> Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: zone)!
+    return calendar
+}
+
+func at(_ text: String, _ zone: String = "Europe/Berlin") -> Date {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(identifier: zone)!
+    formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    return formatter.date(from: text.count == 16 ? text + ":00" : text)!
+}
+
+final class FakeRun: RunningTask, @unchecked Sendable {
+    let pid: pid_t
+    let pidStartSeconds: UInt64 = 1_000
+    let pidStartMicroseconds: UInt64 = 7
+    let auto: RunOutcome?
+    private(set) var resumed = false
+    private var outcome: RunOutcome?
+    private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
+    init(pid: pid_t, auto: RunOutcome?) { self.pid = pid; self.auto = auto }
+    func tail(_ count: Int) -> [String] { ["fake output"] }
+    func resume() { resumed = true; if let auto { finish(auto) } }
+    func stop() { finish(RunOutcome(status: .stopped, signal: SIGTERM)) }
+    func finish(_ value: RunOutcome) {
+        guard outcome == nil else { return }
+        outcome = value
+        waiters.forEach { $0.resume(returning: value) }
+        waiters = []
+    }
+    func waitForExit() async -> RunOutcome {
+        if let outcome { return outcome }
+        return await withCheckedContinuation { waiters.append($0) }
+    }
+}
+
+final class FakeLauncher: TaskLauncher, @unchecked Sendable {
+    var requests: [LaunchRequest] = []
+    var runs: [FakeRun] = []
+    var auto: RunOutcome? = RunOutcome(status: .succeeded, exitCode: 0)
+    var failLaunch = false
+    var suspendedPIDs: Set<pid_t> = []
+    var unstarted: (pid: pid_t, seconds: UInt64, microseconds: UInt64)?
+    var adoptable: FakeRun?
+    var discarded: [pid_t] = []
+    var adopted: [pid_t] = []
+    var resumedBeforeLaunchSaved = false
+    var store: TaskStore?
+
+    func launch(_ request: LaunchRequest) throws -> any RunningTask {
+        if failLaunch { throw LaunchFailure(message: "“tool” was not found in PATH.") }
+        requests.append(request)
+        let run = FakeRun(pid: pid_t(40_000 + requests.count), auto: auto)
+        runs.append(run)
+        return run
+    }
+    func findUnstarted(argv: [String], claimedAt: Date) -> (pid: pid_t, seconds: UInt64, microseconds: UInt64)? { unstarted }
+    func isSuspended(pid: pid_t, seconds: UInt64, microseconds: UInt64) -> Bool { suspendedPIDs.contains(pid) }
+    func discard(pid: pid_t, seconds: UInt64, microseconds: UInt64) { discarded.append(pid) }
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? {
+        adopted.append(pid)
+        return adoptable
+    }
+}
+
+struct FakeNetwork: NetworkWaiter {
+    let online: Bool
+    func waitForNetwork(timeout: TimeInterval) async -> Bool { online }
+}
+
+final class Clock: @unchecked Sendable {
+    var now: Date
+    var calendar = zoned("Europe/Berlin")
+    init(_ now: Date) { self.now = now }
+}
+
+@MainActor
+func settle() async {
+    for _ in 0..<5 {
+        for _ in 0..<50 { await Task.yield() }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+}
+
+@MainActor
+func makeScheduler(_ store: TaskStore, _ launcher: FakeLauncher, _ clock: Clock, online: Bool = true) -> TaskScheduler {
+    let scheduler = TaskScheduler(store: store, launcher: launcher, network: FakeNetwork(online: online),
+                                  now: { clock.now }, calendar: { clock.calendar })
+    scheduler.start()
+    return scheduler
+}
+
+@main
+enum TaskSchedulerChecks {
+    @MainActor
+    static func main() async throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-scheduler-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let work = root.appendingPathComponent("work")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        var storeIndex = 0
+        func freshStore() -> TaskStore {
+            storeIndex += 1
+            return TaskStore(directory: root.appendingPathComponent("support-\(storeIndex)"))
+        }
+        func task(_ name: String, _ schedule: TaskSchedule) -> TaskDefinition {
+            TaskDefinition(name: name, executable: "/bin/echo", arguments: ["hi"], workingDirectory: work.path, schedule: schedule)
+        }
+        func history(_ scheduler: TaskScheduler, _ id: String) -> [RunRecord] { scheduler.runtime(id)?.history ?? [] }
+
+        // 1. Sleep through several slots: one catch-up on wake, then the normal schedule.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-03-01 09:00"))
+            let scheduler = makeScheduler(store, launcher, clock)
+            let daily = task("Daily", .daily(hour: 12, minute: 0))
+            try scheduler.add(daily)
+            expect(scheduler.nextWake == at("2026-03-01 12:00"), "timer armed for the first slot")
+            clock.now = at("2026-03-01 12:00:01")
+            scheduler.evaluate(); await settle()
+            expect(launcher.requests.count == 1 && history(scheduler, daily.id).last?.trigger == .scheduled, "on-time run")
+            clock.now = at("2026-03-04 08:00") // slept through 2nd and 3rd
+            scheduler.evaluate(); await settle()
+            scheduler.evaluate(); await settle()
+            expect(launcher.requests.count == 2, "several missed slots run exactly once after wake (got \(launcher.requests.count))")
+            expect(history(scheduler, daily.id).last?.trigger == .catchUp, "marked as catch-up")
+            expect(scheduler.runtime(daily.id)?.lastDueAt == at("2026-03-03 12:00"), "records when it should have fired")
+            expect(scheduler.nextWake == at("2026-03-04 12:00"), "then the normal schedule")
+            expect(launcher.runs.allSatisfy(\.resumed), "every run is resumed after its PID is saved")
+
+            // 2. Shutdown / app not running: a new instance reading the same files catches up once.
+            clock.now = at("2026-03-07 10:00")
+            let restarted = makeScheduler(store, launcher, clock)
+            await settle()
+            expect(launcher.requests.count == 3, "catch-up after the app was not running")
+            let again = makeScheduler(store, launcher, clock)
+            await settle()
+            expect(launcher.requests.count == 3, "a further restart does not repeat the run")
+            _ = restarted; _ = again
+        }
+
+        // 3. Catch-up limit.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-03-01 09:00"))
+            let scheduler = makeScheduler(store, launcher, clock)
+            var limited = task("Limited", .daily(hour: 12, minute: 0))
+            limited.catchUpLimitHours = 2
+            try scheduler.add(limited)
+            clock.now = at("2026-03-01 18:00")
+            scheduler.evaluate(); await settle()
+            expect(launcher.requests.isEmpty && history(scheduler, limited.id).last?.status == .skipped, "too late: skipped, not run")
+            expect(scheduler.status(limited.id) == .finished(history(scheduler, limited.id).last!), "skipped is shown")
+        }
+
+        // 4. DST in Berlin: exactly one run per day across spring forward and fall back.
+        for (start, days, expectedFirst) in [("2026-03-28 00:00", 3, "2026-03-29 03:00"), ("2026-10-24 00:00", 3, "2026-10-25 02:30 CEST")] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at(start))
+            let scheduler = makeScheduler(store, launcher, clock)
+            let night = task("Night", .daily(hour: 2, minute: 30))
+            try scheduler.add(night)
+            let end = clock.now.addingTimeInterval(Double(days) * 86_400)
+            while clock.now < end {
+                clock.now = clock.now.addingTimeInterval(10 * 60)
+                scheduler.evaluate()
+                for _ in 0..<40 { await Task.yield() }
+            }
+            expect(launcher.requests.count == days, "one run per day across DST from \(start), got \(launcher.requests.count)")
+            let slots = history(scheduler, night.id).compactMap(\.slot)
+            // 02:30 happens twice on 25 Oct; the first one is 00:30 UTC.
+            let expected = expectedFirst.hasSuffix("CEST") ? at("2026-10-25 00:30", "UTC") : at(expectedFirst)
+            expect(slots.contains(expected), "DST day slot \(expectedFirst) in \(slots)")
+        }
+
+        // 5. Time zone change: wall-clock time follows the new zone without an extra run.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 09:00"))
+            let scheduler = makeScheduler(store, launcher, clock)
+            let noon = task("Noon", .daily(hour: 12, minute: 0))
+            try scheduler.add(noon)
+            clock.now = at("2026-12-01 12:00:30")
+            scheduler.evaluate(); await settle()
+            clock.calendar = zoned("Asia/Tokyo")
+            clock.now = at("2026-12-01 13:00") // 21:00 in Tokyo
+            scheduler.evaluate(); await settle()
+            expect(launcher.requests.count == 1, "moving east does not repeat today's run")
+            expect(scheduler.nextWake == at("2026-12-02 12:00", "Asia/Tokyo"), "next run at 12:00 Tokyo time")
+            clock.calendar = zoned("America/New_York")
+            clock.now = at("2026-12-02 08:00", "America/New_York") // missed Tokyo noon while flying west
+            scheduler.evaluate(); await settle()
+            expect(launcher.requests.count == 2, "a slot missed during the zone change runs once")
+            expect(scheduler.nextWake == at("2026-12-02 12:00", "America/New_York"), "then local noon in the new zone")
+        }
+
+        // 6. Run longer than its interval: no overlap, passed slots are recorded as skipped.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 10:00"))
+            launcher.auto = nil
+            let scheduler = makeScheduler(store, launcher, clock)
+            let every10 = task("Every 10", .interval(minutes: 10))
+            try scheduler.add(every10)
+            clock.now = clock.now.addingTimeInterval(10 * 60 + 1)
+            scheduler.evaluate(); await settle()
+            expect(launcher.requests.count == 1, "first interval run")
+            scheduler.runNow(every10.id); await settle()
+            expect(launcher.requests.count == 1, "run now while running is ignored")
+            for minutes in [20, 30] {
+                clock.now = at("2026-12-01 10:00").addingTimeInterval(Double(minutes) * 60 + 1)
+                scheduler.evaluate(); await settle()
+            }
+            expect(launcher.requests.count == 1, "no concurrent second run")
+            expect(history(scheduler, every10.id).filter { $0.status == .skipped }.count == 2, "two slots skipped while running")
+            if case .running = scheduler.status(every10.id) {} else { expect(false, "shown as running") }
+            clock.now = at("2026-12-01 10:35")
+            launcher.runs[0].finish(RunOutcome(status: .succeeded, exitCode: 0)); await settle()
+            expect(launcher.requests.count == 1, "finishing does not trigger an immediate extra run")
+            clock.now = at("2026-12-01 10:40:01")
+            scheduler.evaluate(); await settle()
+            expect(launcher.requests.count == 2, "schedule resumes at the next slot")
+        }
+
+        // 7. Crash during a run (process gone): recorded as interrupted, never repeated.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            launcher.auto = nil
+            let crashed = makeScheduler(store, launcher, clock)
+            let job = task("Job", .daily(hour: 12, minute: 0))
+            try crashed.add(job)
+            clock.now = at("2026-12-01 12:00:01")
+            crashed.evaluate(); await settle()
+            let saved = try JSONDecoder.processes.decode(TaskStateFile.self, from: Data(contentsOf: store.stateURL))
+            expect(saved.tasks[job.id]?.current?.pid == launcher.runs[0].pid, "PID is on disk while the run is going")
+            clock.now = at("2026-12-01 12:05")
+            let recovered = makeScheduler(store, launcher, clock)
+            await settle()
+            expect(launcher.requests.count == 1, "a run that was in progress is not repeated")
+            expect(launcher.adopted == [launcher.runs[0].pid], "recovery checks the saved process")
+            expect(history(recovered, job.id).last?.status == .interrupted, "and records it as interrupted")
+            expect(recovered.failedTaskNames == ["Job"], "an interrupted run counts as a failure for the indicator")
+        }
+
+        // 8. Crash during a run (process still alive): adopted and watched to the end.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            launcher.auto = nil
+            let crashed = makeScheduler(store, launcher, clock)
+            let job = task("Job", .daily(hour: 12, minute: 0))
+            try crashed.add(job)
+            clock.now = at("2026-12-01 12:00:01")
+            crashed.evaluate(); await settle()
+            let survivor = FakeRun(pid: launcher.runs[0].pid, auto: nil)
+            launcher.adoptable = survivor
+            let recovered = makeScheduler(store, launcher, clock)
+            await settle()
+            if case .running = recovered.status(job.id) {} else { expect(false, "adopted run shown as running") }
+            recovered.runNow(job.id); await settle()
+            expect(launcher.requests.count == 1, "no second run beside an adopted one")
+            survivor.finish(RunOutcome(status: .interrupted, summary: "exit code unknown")); await settle()
+            expect(history(recovered, job.id).last?.status == .interrupted && launcher.requests.count == 1, "adopted run completes once")
+        }
+
+        // 9. Crash after claiming a slot but before saving the PID / before resuming: never ran, so it runs once now.
+        for variant in ["no process", "suspended orphan", "saved but not resumed"] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Job", .daily(hour: 12, minute: 0))
+            try store.save(TaskConfig(tasks: [job]))
+            var state = TaskRuntimeState(anchor: at("2026-12-01 10:00"))
+            state.lastDueAt = at("2026-12-01 12:00")
+            state.current = CurrentRun(runID: "lost", slot: at("2026-12-01 12:00"), trigger: .scheduled, claimedAt: at("2026-12-01 12:00:01"),
+                                       previousDueAt: nil)
+            switch variant {
+            case "suspended orphan": launcher.unstarted = (31_337, 5, 6)
+            case "saved but not resumed":
+                state.current?.pid = 31_338; state.current?.pidStartSeconds = 5; state.current?.pidStartMicroseconds = 6
+                launcher.suspendedPIDs = [31_338]
+            default: break
+            }
+            try store.save(TaskStateFile(tasks: [job.id: state]))
+            clock.now = at("2026-12-01 12:03")
+            let scheduler = makeScheduler(store, launcher, clock)
+            await settle()
+            expect(launcher.requests.count == 1, "\(variant): the claimed slot runs exactly once")
+            expect(variant == "no process" ? launcher.discarded.isEmpty : launcher.discarded.count == 1, "\(variant): a never-resumed process is discarded")
+            expect(history(scheduler, job.id).last?.slot == at("2026-12-01 12:00"), "\(variant): for the original slot")
+            let again = makeScheduler(store, launcher, clock)
+            await settle()
+            expect(launcher.requests.count == 1, "\(variant): not repeated after another restart")
+            _ = again
+        }
+
+        // 10. Disabling during a run lets it finish; nothing runs afterwards.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            launcher.auto = nil
+            let scheduler = makeScheduler(store, launcher, clock)
+            let job = task("Job", .interval(minutes: 30))
+            try scheduler.add(job)
+            clock.now = at("2026-12-01 11:30:01")
+            scheduler.evaluate(); await settle()
+            try scheduler.setEnabled(job.id, false)
+            if case .running = scheduler.status(job.id) {} else { expect(false, "still running after disable") }
+            launcher.runs[0].finish(RunOutcome(status: .succeeded, exitCode: 0)); await settle()
+            expect(scheduler.status(job.id) == .disabled && history(scheduler, job.id).last?.status == .succeeded, "finished, now disabled")
+            clock.now = at("2026-12-01 14:00")
+            scheduler.evaluate(); await settle()
+            expect(launcher.requests.count == 1 && scheduler.nextRun(job.id) == nil, "disabled task does not run")
+            // Re-enabling does not catch up the disabled period.
+            try scheduler.setEnabled(job.id, true); await settle()
+            expect(launcher.requests.count == 1, "enabling starts counting from now")
+            scheduler.runNow(job.id); await settle()
+            expect(launcher.requests.count == 2 && scheduler.runtime(job.id)?.current?.trigger == .manual, "run now works")
+            scheduler.stop(job.id); await settle()
+            expect(history(scheduler, job.id).last?.status == .stopped && history(scheduler, job.id).last?.trigger == .manual && scheduler.failedTaskNames.isEmpty, "stopped by user is not a failure")
+        }
+
+        // 11. Broken config: nothing runs, a copy is kept, editing is blocked until reset.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            try store.write(Data("{ \"version\": 1, \"tasks\": [ {\"name\": ".utf8), to: store.configURL)
+            let scheduler = makeScheduler(store, launcher, clock)
+            await settle()
+            expect(scheduler.configError != nil && launcher.requests.isEmpty && scheduler.nextWake == nil, "damaged config runs nothing")
+            expect(scheduler.configError?.backup.map { FileManager.default.fileExists(atPath: $0) } == true, "a copy of the damaged file is kept")
+            expect((try? String(contentsOf: store.configURL, encoding: .utf8))?.contains("\"name\"") == true, "the original is not overwritten")
+            do { try scheduler.add(task("New", .interval(minutes: 5))); expect(false, "editing a damaged config must fail") } catch {}
+            try scheduler.resetBrokenConfig()
+            try scheduler.add(task("New", .interval(minutes: 5)))
+            expect(scheduler.tasks.count == 1, "reset allows editing again")
+            var info = stat()
+            stat(store.configURL.path, &info)
+            expect(info.st_mode & 0o777 == 0o600, "config is 0600")
+            stat(store.directory.path, &info)
+            expect(info.st_mode & 0o777 == 0o700, "folder is 0700")
+            try store.write(Data("not json".utf8), to: store.stateURL)
+            let fresh = makeScheduler(store, launcher, clock)
+            expect(fresh.warning?.contains("damaged") == true && fresh.tasks.count == 1, "damaged state resets with a warning")
+        }
+
+        // 12. Network: waits, and starts anyway after the timeout with a note.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let scheduler = makeScheduler(store, launcher, clock, online: false)
+            var job = task("Net", .daily(hour: 12, minute: 0))
+            job.needsNetwork = true
+            try scheduler.add(job)
+            clock.now = at("2026-12-01 12:00:01")
+            scheduler.evaluate(); await settle()
+            expect(launcher.requests.count == 1 && launcher.requests[0].notes.first?.contains("no network") == true, "runs after the network wait")
+        }
+
+        // 13. Launch failure shows in the indicator; environment and argv are passed as given.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            launcher.failLaunch = true
+            let scheduler = makeScheduler(store, launcher, clock)
+            let job = task("Broken tool", .daily(hour: 12, minute: 0))
+            try scheduler.add(job)
+            clock.now = at("2026-12-01 12:00:01")
+            scheduler.evaluate(); await settle()
+            expect(history(scheduler, job.id).last?.status == .launchFailed && scheduler.failedTaskNames == ["Broken tool"], "launch failure recorded")
+            launcher.failLaunch = false
+            scheduler.runNow(job.id); await settle()
+            expect(scheduler.failedTaskNames.isEmpty, "a later success clears the indicator")
+            expect(launcher.requests[0].argv == ["/bin/echo", "hi"], "argv passed without a shell")
+            expect(launcher.requests[0].environment["PROCESSES_TASK_RUN"] == "\(job.id)/\(launcher.requests[0].runID)", "run marker set")
+            // A clock moved far back does not silence the task for days.
+            clock.now = at("2026-11-20 09:00")
+            scheduler.evaluate()
+            expect(scheduler.nextWake == at("2026-11-20 12:00"), "clock moved back: next run is today, not after the old date")
+        }
+        // 14. Task processes never count as left behind by agents, even if they carried an agent marker.
+        do {
+            let marker = AgentMarker(kind: .claude, sessionID: "gone-session")
+            var leftover = ProcessEntry(pid: 50_001, name: "node", owner: "me", uid: getuid(), startedSeconds: 1, startedMicroseconds: 0,
+                                        parentPID: 1, command: "node server.js", agentMarker: marker)
+            let plain = Attribution.build(from: [leftover], now: Date())
+            expect(plain.leftoverCount == 1, "control: an orphan with an ended agent marker is a leftover")
+            leftover.backgroundTaskRun = "task/run"
+            let tasked = Attribution.build(from: [leftover], now: Date())
+            expect(tasked.leftoverCount == 0 && tasked.liveSessions.isEmpty, "a background task process is not attributed to agents")
+        }
+        print("PASS: task scheduler (sleep catch-up once, app restart catch-up, catch-up limit, DST both ways, time zone changes, overlap skip, crash mid-run, crash before PID/resume, disable during run, damaged config/state, network wait, launch failure, clock moved back, task processes excluded from agent leftovers)")
+    }
+}
+
+extension JSONDecoder {
+    static var processes: JSONDecoder { TaskStore.decoder }
+}

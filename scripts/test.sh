@@ -3,8 +3,10 @@ set -euo pipefail
 cd "${0:A:h:h}"
 TEST_DIR=$(mktemp -d)
 trap 'rm -rf "$TEST_DIR"' EXIT
-CORE=(Sources/ProcessesMenu/Model.swift Sources/ProcessesMenu/ProcessService.swift Sources/ProcessesMenu/Attribution.swift Sources/ProcessesMenu/SleepControl.swift)
-UI=(${(f)"$(ls Sources/ProcessesMenu/*.swift | grep -v -e '/Model.swift$' -e '/ProcessService.swift$' -e '/Attribution.swift$' -e '/SleepControl.swift$')"})
+CORE=(Sources/ProcessesMenu/Model.swift Sources/ProcessesMenu/ProcessService.swift Sources/ProcessesMenu/Attribution.swift Sources/ProcessesMenu/SleepControl.swift
+      Sources/ProcessesMenu/TaskModel.swift Sources/ProcessesMenu/TaskStore.swift Sources/ProcessesMenu/TaskRunner.swift Sources/ProcessesMenu/TaskScheduler.swift
+      Sources/ProcessesMenu/TaskCLI.swift)
+UI=(${(f)"$(ls Sources/ProcessesMenu/*.swift | grep -v -e '/Model.swift$' -e '/ProcessService.swift$' -e '/Attribution.swift$' -e '/SleepControl.swift$' -e '/Task[A-Za-z]*\.swift$')"})
 # Data-layer checks: every Tests/*Checks.swift except UI ones (UI checks are named *UIChecks.swift or RefreshChecks.swift).
 for check in Tests/*Checks.swift(N); do
   case "$check" in *UIChecks.swift|*RefreshChecks.swift) continue;; esac

@@ -37,7 +37,8 @@ enum Attribution {
             if first.modifiedAt != second.modifiedAt { return first.modifiedAt > second.modifiedAt ? first : second }
             return first.projectPath < second.projectPath ? second : first
         })
-        let owned = processes.filter { $0.uid == getuid() && !isApplicationProcess($0) }
+        // Background task runs belong to this app, never to an agent session (and never count as left behind).
+        let owned = processes.filter { $0.uid == getuid() && !isApplicationProcess($0) && $0.backgroundTaskRun == nil }
         let byPID = Dictionary(owned.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         let agents = Dictionary(owned.compactMap { entry in
             agentKind(entry).map { (entry.pid, $0) }

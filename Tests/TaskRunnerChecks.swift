@@ -1,0 +1,168 @@
+import Foundation
+import Darwin
+
+// Real runs of harmless commands (echo, sleep, false, sh loops) in a private temporary folder.
+
+func expect(_ condition: Bool, _ message: String, file: StaticString = #file, line: UInt = #line) {
+    if !condition { fatalError("FAIL: \(message)", file: file, line: line) }
+}
+
+func mode(_ path: String) -> Int {
+    var info = stat()
+    return stat(path, &info) == 0 ? Int(info.st_mode & 0o777) : -1
+}
+
+func alive(_ pid: pid_t) -> Bool {
+    guard let info = ProcessService.details(pid) else { return false }
+    return info.pbi_status != UInt32(SZOMB)
+}
+
+@main
+enum TaskRunnerChecks {
+    static func main() async throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-runner-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TaskStore(directory: root.appendingPathComponent("Support"))
+        let work = root.appendingPathComponent("work")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let launcher = LiveTaskLauncher(stopGrace: 1)
+        var counter = 0
+
+        func request(_ argv: [String], timeout: TimeInterval = 30, limit: Int = 5 * 1_048_576,
+                     task: TaskDefinition? = nil) -> LaunchRequest {
+            counter += 1
+            let definition = task ?? TaskDefinition(name: "check", executable: argv[0], workingDirectory: work.path, schedule: .interval(minutes: 60))
+            let runID = "run\(counter)"
+            var request = LaunchRequest(taskID: definition.id, runID: runID, name: definition.name, argv: argv, workingDirectory: work.path,
+                                        environment: LaunchRequest.environment(for: definition, runID: runID,
+                                                                               base: ["HOME": NSHomeDirectory(), "CLAUDE_CODE_SESSION_ID": "agent-session",
+                                                                                      "CODEX_THREAD_ID": "thread", "PATH": "/usr/bin"]),
+                                        timeout: timeout, logURL: store.logDirectory(definition.id).appendingPathComponent("\(counter)-\(runID).log"))
+            request.maxLogBytes = limit
+            return request
+        }
+        func start(_ request: LaunchRequest) throws -> any RunningTask {
+            let run = try launcher.launch(request)
+            run.resume()
+            return run
+        }
+        func log(_ request: LaunchRequest) -> String { (try? String(contentsOf: request.logURL, encoding: .utf8)) ?? "" }
+
+        // Success, separate argv (no shell), timestamps, stdout/stderr tagged, working folder, STATUS line.
+        let ok = request(["/bin/sh", "-c", "pwd; echo to-stderr >&2; echo 'STATUS: 3 files synced'", "ignored-arg"])
+        var outcome = await (try start(ok)).waitForExit()
+        expect(outcome.status == .succeeded && outcome.exitCode == 0, "exit 0 succeeds: \(outcome)")
+        expect(outcome.summary == "3 files synced", "final STATUS: line becomes the summary: \(String(describing: outcome.summary))")
+        let okLog = log(ok)
+        expect(okLog.contains(" out /private\(work.path)") || okLog.contains(" out \(work.path)"), "runs in the working folder:\n\(okLog)")
+        expect(okLog.contains(" err to-stderr"), "stderr is captured with a marker")
+        expect(okLog.range(of: #"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} out"#, options: .regularExpression) != nil, "lines carry timestamps")
+        if okLog.contains("waitid failed") { print("NOTE: waitid is unavailable in this environment; exit detection falls back to polling") }
+        expect(mode(ok.logURL.path) == 0o600 && mode(ok.logURL.deletingLastPathComponent().path) == 0o700, "log 0600, folder 0700")
+
+        // Non-zero exit, argument with spaces stays one argument.
+        let fail = request(["/usr/bin/false"])
+        outcome = await (try start(fail)).waitForExit()
+        expect(outcome.status == .failed && outcome.exitCode == 1, "false fails with exit 1: \(outcome)")
+        let spaced = request(["/bin/echo", "a  b", "$HOME"])
+        _ = await (try start(spaced)).waitForExit()
+        expect(log(spaced).contains(" out a  b $HOME"), "arguments are not interpreted by a shell")
+
+        // Environment: default PATH, no inherited agent markers, values never logged.
+        let env = request(["/usr/bin/env"])
+        _ = await (try start(env)).waitForExit()
+        let envLog = log(env)
+        expect(envLog.contains("PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin"), "default PATH includes Homebrew")
+        expect(!envLog.contains("CLAUDE_CODE_SESSION_ID") && !envLog.contains("CODEX_THREAD_ID"), "agent markers are not inherited")
+        expect(envLog.contains("PROCESSES_TASK_RUN="), "runs carry their own marker")
+        let header = okLog.split(separator: "\n").filter { $0.hasPrefix("#") }.joined(separator: "\n")
+        expect(!header.contains("HOME=") && !header.contains("PATH="), "the header never prints environment values")
+
+        // Output above the limit: the file stays bounded, the process is not blocked.
+        let flood = request(["/bin/sh", "-c", "i=0; while [ $i -lt 20000 ]; do echo line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; echo 'STATUS: done'"], limit: 64 * 1024)
+        outcome = await (try start(flood)).waitForExit()
+        let size = (try FileManager.default.attributesOfItem(atPath: flood.logURL.path)[.size] as? Int) ?? 0
+        expect(outcome.status == .succeeded && size < 64 * 1024 + 4096, "log is capped near the limit (\(size) bytes)")
+        expect(log(flood).contains("output exceeded"), "truncation is noted")
+        expect(outcome.summary == "done", "STATUS still read after truncation")
+
+        // Timeout.
+        let started = Date()
+        let slow = request(["/bin/sleep", "30"], timeout: 0.5)
+        outcome = await (try start(slow)).waitForExit()
+        expect(outcome.status == .timedOut && Date().timeIntervalSince(started) < 5, "timeout stops the run: \(outcome)")
+
+        // Hung command with children that ignore SIGTERM: whole group is force-stopped after the grace period.
+        let hung = request(["/bin/sh", "-c", "trap '' TERM; /bin/sleep 60 & /bin/sleep 60 & echo $! > child.pid; wait"], timeout: 0.5)
+        let hungRun = try start(hung)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let childPID = pid_t((try String(contentsOf: work.appendingPathComponent("child.pid"), encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines))!
+        expect(alive(childPID), "child is running before the timeout")
+        let hungStart = Date()
+        outcome = await hungRun.waitForExit()
+        try await Task.sleep(nanoseconds: 1_600_000_000)
+        expect(outcome.status == .timedOut, "hung run times out")
+        expect(!alive(childPID) && !alive(hungRun.pid), "children ignoring SIGTERM are force-stopped")
+        expect(Date().timeIntervalSince(hungStart) < 6, "force stop follows the grace period")
+
+        // Stop by the user; a background child still holding the pipes does not keep the run open.
+        let stoppable = request(["/bin/sh", "-c", "/bin/sleep 60 & /bin/sleep 60"])
+        let stopRun = try start(stoppable)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        stopRun.stop()
+        outcome = await stopRun.waitForExit()
+        expect(outcome.status == .stopped, "stop by user: \(outcome)")
+        let detached = request(["/bin/sh", "-c", "(/bin/sleep 3 &) ; echo started"])
+        let detachedStart = Date()
+        outcome = await (try start(detached)).waitForExit()
+        expect(outcome.status == .succeeded && Date().timeIntervalSince(detachedStart) < 2.5, "leader exit completes the run even if a child holds stdout")
+
+        // Missing executable: a clear launch failure, no crash.
+        do {
+            _ = try start(request(["missing-command-for-check"]))
+            expect(false, "missing executable must fail")
+        } catch {
+            expect(error.localizedDescription.contains("not found"), "launch failure explains PATH: \(error)")
+        }
+
+        // Adoption after a restart: identity checked, outcome is "interrupted" with unknown code.
+        let orphan = request(["/bin/sleep", "1"])
+        let orphanRun = try start(orphan)
+        let adopted = launcher.adopt(pid: orphanRun.pid, seconds: orphanRun.pidStartSeconds, microseconds: orphanRun.pidStartMicroseconds,
+                                     timeout: 30, logURL: orphan.logURL)
+        expect(adopted != nil, "a live run can be adopted")
+        expect(launcher.adopt(pid: orphanRun.pid, seconds: orphanRun.pidStartSeconds + 1, microseconds: 0, timeout: 30, logURL: nil) == nil,
+               "a different process with the same PID is not adopted")
+        outcome = await adopted!.waitForExit()
+        expect(outcome.status == .interrupted, "adopted run ends as interrupted: \(outcome)")
+        _ = await orphanRun.waitForExit()
+
+        // Suspended start: nothing runs before resume(); a crash leftover is found by argv and discarded.
+        let marker = work.appendingPathComponent("ran-\(UUID().uuidString)").path
+        let suspendedRequest = request(["/usr/bin/touch", marker])
+        let claimed = Date()
+        let suspended = try launcher.launch(suspendedRequest)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        expect(!FileManager.default.fileExists(atPath: marker), "a suspended run has not executed")
+        expect(launcher.isSuspended(pid: suspended.pid, seconds: suspended.pidStartSeconds, microseconds: suspended.pidStartMicroseconds), "reported as suspended")
+        let found = launcher.findUnstarted(argv: suspendedRequest.argv, claimedAt: claimed)
+        expect(found?.pid == suspended.pid, "an unstarted run is found by argv and start time")
+        launcher.discard(pid: found!.pid, seconds: found!.seconds, microseconds: found!.microseconds)
+        outcome = await suspended.waitForExit()
+        expect(!FileManager.default.fileExists(atPath: marker) && outcome.signal == SIGKILL, "a discarded run never executes: \(outcome)")
+        let resumedRequest = request(["/usr/bin/touch", marker])
+        _ = await (try start(resumedRequest)).waitForExit()
+        expect(FileManager.default.fileExists(atPath: marker), "resume() lets it run")
+
+        // Log retention: at most 50 per task, newest kept.
+        let retention = TaskDefinition(name: "r", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 1))
+        try store.prepareDirectory(store.logDirectory(retention.id))
+        for index in 0..<57 {
+            try store.write(Data("x".utf8), to: store.logDirectory(retention.id).appendingPathComponent(String(format: "20261201-%06d-r.log", index)))
+        }
+        store.pruneLogs(retention.id)
+        let kept = try FileManager.default.contentsOfDirectory(atPath: store.logDirectory(retention.id).path).sorted()
+        expect(kept.count == 50 && kept.first == "20261201-000007-r.log", "keeps the newest 50 logs")
+        print("PASS: task runner (argv without shell, folder, timestamps, stderr, STATUS, env, 5 MB cap, timeout, hung group, stop, detached child, launch failure, adoption, log retention, permissions)")
+    }
+}
