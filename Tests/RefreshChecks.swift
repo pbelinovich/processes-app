@@ -16,13 +16,53 @@ enum RefreshChecks {
         }
     }
 
+    private actor SleepReads {
+        private(set) var count = 0
+
+        func read() -> SleepControl.CommandResult {
+            count += 1
+            return .init(status: 0, output: "")
+        }
+    }
+
     @MainActor
     private static func waitUntil(_ predicate: () async -> Bool) async throws {
         for _ in 0..<100 {
             if await predicate() { return }
             try await Task.sleep(for: .milliseconds(10))
         }
-        preconditionFailure("Timed out waiting for fixture snapshot")
+        preconditionFailure("Timed out waiting for fixture update")
+    }
+
+    @MainActor
+    private static func checkSleepCadence() async throws {
+        let reads = SleepReads()
+        let sleep = SleepControl(run: { executable, arguments in
+            precondition(executable == "/usr/bin/pmset" && arguments == ["-g"], "Read-only sleep fixture")
+            return await reads.read()
+        })
+        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep)
+        var snapshots = 0
+        var sleepUpdates = 0
+        controller.onSnapshot = { _ in snapshots += 1 }
+        controller.onSleepState = { _ in sleepUpdates += 1 }
+        controller.startBackgroundUpdating()
+        try await waitUntil { snapshots == 1 && sleepUpdates == 1 }
+        precondition(!controller.isViewLoaded, "Initial badge updates keep the view unloaded")
+
+        controller.refreshNow()
+        try await waitUntil { snapshots == 2 }
+        let hiddenReads = await reads.count
+        precondition(hiddenReads == 1, "A process refresh does not poll the sleep setting")
+
+        await controller.prepareSleepMenu()
+        precondition(!controller.isViewLoaded && sleepUpdates == 2, "The quick menu verifies sleep without loading the popover")
+        controller.startUpdating()
+        try await waitUntil { sleepUpdates == 3 }
+        controller.stopUpdating()
+        controller.powerSourceDidChange()
+        try await waitUntil { sleepUpdates == 4 }
+        print("PASS: sleep verification is independent of process refreshes")
     }
 
     @MainActor
@@ -55,13 +95,14 @@ enum RefreshChecks {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         try await checkCoalescing()
+        try await checkSleepCadence()
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
         child.arguments = ["30"]
         try child.run()
         defer { if child.isRunning { child.terminate() }; child.waitUntilExit() }
 
-        let controller = ProcessListController()
+        let controller = ProcessListController(sleepControl: SleepControl(run: { _, _ in .init(status: 0, output: "") }))
         let window = NSWindow(contentViewController: controller)
         controller.selectTab(1)
         controller.setQuery(String(child.processIdentifier))

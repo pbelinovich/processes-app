@@ -58,10 +58,11 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var systemTask: Task<Void, Never>?
     private var panelIsOpen = false
     let preventSleep = PointerButton(checkboxWithTitle: "Keep Mac awake with the lid closed", target: nil, action: nil)
-    private let sleepControl = SleepControl()
+    private let sleepControl: SleepControl
     private let idleSleepAssertion = IdleSleepAssertion()
     private var sleepTask: Task<Void, Never>?
     private var confirmedSleepDisabled = false
+    private var sleepSettingAvailable = false
     private var powerSourceChangePending = false
     private var snapshot: AttributedSnapshot = .empty
     private var projectByPID: [pid_t: String]?
@@ -88,8 +89,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     init(captureSnapshot: @escaping @Sendable () async -> AttributedSnapshot = {
         await Task.detached(priority: .utility) { Attribution.snapshot() }.value
-    }) {
+    }, sleepControl: SleepControl = SleepControl()) {
         self.captureSnapshot = captureSnapshot
+        self.sleepControl = sleepControl
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -120,7 +122,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         preventSleep.target = self
         preventSleep.action = #selector(togglePreventSleep)
         preventSleep.font = .systemFont(ofSize: 12)
-        preventSleep.isEnabled = false
+        refreshSleepCheckbox()
         openAtLogin.cell = AlignedCheckboxCell(textCell: openAtLogin.title)
         openAtLogin.setButtonType(.switch)
         openAtLogin.target = self
@@ -224,8 +226,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             do {
                 let disabled = try await sleepControl.read()
                 confirmedSleepDisabled = disabled
-                displaySleepSetting(disabled)
-                if !preventSleep.isEnabled { preventSleep.isEnabled = true }
+                sleepSettingAvailable = true
+                if panelIsOpen { refreshSleepCheckbox() }
                 do {
                     try idleSleepAssertion.setEnabled(disabled)
                 } catch {
@@ -233,9 +235,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
                 }
                 onSleepState?(disabled)
             } catch {
+                sleepSettingAvailable = false
+                if panelIsOpen { refreshSleepCheckbox() }
                 onSleepState?(nil)
-                displaySleepSetting(confirmedSleepDisabled)
-                if preventSleep.isEnabled { preventSleep.isEnabled = false }
                 message = "Could not read the sleep setting: \(error.localizedDescription)"
             }
             if let message {
@@ -267,10 +269,15 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         if preventSleep.state != state { preventSleep.state = state }
     }
 
+    private func refreshSleepCheckbox() {
+        displaySleepSetting(confirmedSleepDisabled)
+        if preventSleep.isEnabled != sleepSettingAvailable { preventSleep.isEnabled = sleepSettingAvailable }
+    }
+
     func prepareSleepMenu() async {
-        _ = view
         refreshSleepState()
         while let sleepTask { await sleepTask.value }
+        refreshSleepCheckbox()
     }
 
     func setPreventSleepDisabled(_ disabled: Bool, onError: ((String) -> Void)? = nil) {
@@ -281,7 +288,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     func startBackgroundUpdating() {
         backgroundUpdates = true
-        scheduleRefresh(every: 15)
+        scheduleRefresh(every: 15, tolerance: 3)
+        // Establish the sleep badge and idle assertion once at launch.
+        refreshSleepState()
         refreshNow()
     }
 
@@ -298,6 +307,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         _ = view
         panelIsOpen = true
         refreshLoginItemState()
+        refreshSleepCheckbox()
         rebuildRows()
     }
 
@@ -310,21 +320,21 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         timer = nil
         taskTicker?.invalidate()
         taskTicker = nil
-        if backgroundUpdates { scheduleRefresh(every: 15) }
+        if backgroundUpdates { scheduleRefresh(every: 15, tolerance: 3) }
         // A pending snapshot and stop continue when the popover closes.
     }
 
-    private func scheduleRefresh(every seconds: TimeInterval) {
+    private func scheduleRefresh(every seconds: TimeInterval, tolerance: TimeInterval = 0) {
         timer?.invalidate()
         let refreshTimer = Timer(timeInterval: seconds, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshIfNeeded() }
         }
+        refreshTimer.tolerance = tolerance
         RunLoop.main.add(refreshTimer, forMode: .common)
         timer = refreshTimer
     }
 
     @objc func refreshNow() {
-        refreshSleepState()
         if refreshTask != nil { refreshPending = true }
         refreshIfNeeded()
     }
@@ -332,7 +342,6 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private func refreshIfNeeded() {
         if panelIsOpen { refreshSystemInformation() }
         guard refreshTask == nil else { return }
-        refreshSleepState()
         refreshTask = Task { [weak self, captureSnapshot] in
             let result = await captureSnapshot()
             guard let self else { return }
