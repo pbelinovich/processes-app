@@ -17,10 +17,12 @@ enum AttributionChecks {
                      workingDirectory: cwd, agentMarker: marker)
     }
 
-    static func main() {
+    static func main() throws {
         checkDisplayNames()
         checkNoiseAndApplicationExclusion()
         checkDetachedHosts()
+        try checkSessionFileCache()
+        checkDeepAttributionAndGroupOrder()
         let liveClaude = Attribution.build(from: [
             entry(100, "claude"),
             entry(101, "npm exec", parent: 100, command: "npm exec @playwright/mcp --browser chrome", marker: claude),
@@ -58,12 +60,21 @@ enum AttributionChecks {
                                          sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-600.5))])
         precondition(boundary.liveSessions.isEmpty && boundary.leftoverSessions[0].state == .idle(seconds: 600))
         let missingFile = Attribution.build(from: daemonTree, now: now)
-        precondition(missingFile.liveSessions.isEmpty && missingFile.leftoverSessions.count == 1)
-        let daemonPool = Attribution.build(from: [daemonTree[0],
-            entry(302, "npm exec", parent: 300, command: "npm exec @playwright/mcp --headless")], now: now)
+        precondition(missingFile.leftoverSessions.isEmpty && missingFile.leftoverCount == 0)
+        precondition(missingFile.liveSessions.count == 1 && missingFile.liveSessions[0].state == .active)
+        precondition(missingFile.liveSessions[0].processes.map(\.id) == [301])
+        let pool = entry(302, "npm exec", parent: 300, command: "npm exec @playwright/mcp --headless")
+        let daemonPool = Attribution.build(from: [daemonTree[0], pool], now: now)
         precondition(daemonPool.leftoverSessions.isEmpty && daemonPool.leftoverCount == 0, "Daemon-owned MCP pools are not leftovers")
         precondition(daemonPool.liveSessions.count == 1 && daemonPool.liveSessions[0].state == .host)
         precondition(daemonPool.liveSessions[0].processes.map(\.entry.pid) == [302] && daemonPool.liveSessions[0].processes[0].role == .mcp)
+        let mixedDaemon = Attribution.build(from: daemonTree + [pool,
+            entry(303, "worker", parent: 302),
+            entry(304, "worker", parent: 301)],
+            now: now, sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))])
+        precondition(mixedDaemon.liveSessions.count == 1 && mixedDaemon.liveSessions[0].state == .host)
+        precondition(Set(mixedDaemon.liveSessions[0].processes.flatMap(\.tree).map(\.pid)) == [302, 303])
+        precondition(Set(mixedDaemon.leftoverSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid)) == [301, 304])
         let idleDaemon = Attribution.build(from: [daemonTree[0]], now: now)
         precondition(idleDaemon.liveSessions.isEmpty && idleDaemon.leftoverSessions.isEmpty, "A daemon without tasks is not a session row")
         let noAgent = Attribution.build(from: Array(daemonTree.dropFirst()), now: now,
@@ -140,6 +151,100 @@ enum AttributionChecks {
         precondition(cyclic.leftoverSessions[0].processes.flatMap(\.tree).count == 2)
         print("PASS: live Claude/MCP, orphan Codex/server wrappers, daemon mtime, manual server, browser helpers, CLI ancestry, session isolation, project fallback, cyclic parents")
     }
+    static func checkDeepAttributionAndGroupOrder() {
+        let root: pid_t = 100_000
+        let count: pid_t = 6_000
+        let wrappers = (1..<count).map { offset in
+            entry(root + offset, "sh", parent: root + offset - 1, marker: codex)
+        }
+        let server = entry(root + count, "node", parent: root + count - 1, ports: ["8080"])
+        let processes = [entry(root, "codex")] + wrappers + [server]
+        let snapshot = Attribution.build(from: processes, now: now)
+        precondition(snapshot.leftoverSessions.isEmpty && snapshot.liveSessions.count == 1)
+        let items = snapshot.liveSessions[0].processes
+        precondition(items.map(\.id) == [server.pid])
+        precondition(items[0].tree.map(\.pid) == Array((root + 1)...server.pid))
+
+        let ordered = Attribution.grouped([
+            entry(110_000, "node", ports: ["8080"]),
+            entry(110_001, "worker", parent: 110_000),
+            entry(110_002, "chrome", parent: 110_000),
+            entry(110_003, "sh", parent: 110_000),
+            entry(110_004, "worker", parent: 110_000)
+        ].reversed())
+        precondition(ordered.map(\.id) == [110_000, 110_002])
+        precondition(ordered[0].tree.map(\.pid) == [110_000, 110_001, 110_003, 110_004])
+        let tied = Attribution.grouped([
+            entry(120_000, "sh"),
+            entry(120_001, "worker", parent: 120_000),
+            entry(120_002, "node", parent: 120_000, ports: ["8080"]),
+            entry(120_003, "node", parent: 120_001, ports: ["8081"])
+        ])
+        precondition(tied.map(\.id) == [120_002, 120_003])
+        precondition(tied[1].tree.map(\.pid) == [120_000, 120_001, 120_003])
+        let cycle = [
+            entry(130_002, "worker", parent: 130_001, marker: codex),
+            entry(130_001, "worker", parent: 130_002, marker: codex)
+        ]
+        precondition(Attribution.grouped(cycle).first?.id == 130_002)
+        precondition(Attribution.build(from: cycle, now: now).leftoverSessions.first?.processes.first?.id == 130_001)
+        // The original cutoff compares every ancestor's birth with the process being attributed.
+        let newerAgent = entry(140_000, "codex", started: 5)
+        let olderBridge = entry(140_001, "sh", parent: newerAgent.pid, started: 2)
+        let newerWorker = entry(140_002, "worker", parent: olderBridge.pid, marker: codex, started: 6)
+        let olderWorker = entry(140_003, "worker", parent: olderBridge.pid, marker: claude, started: 4)
+        let mixedAges = [newerAgent, olderBridge, newerWorker, olderWorker]
+        let ageCutoff = Attribution.build(from: mixedAges, now: now)
+        precondition(ageCutoff.liveSessions.first?.sessionID == codex.sessionID)
+        precondition(ageCutoff.leftoverSessions.first?.sessionID == claude.sessionID)
+        let resolved = ProcessService.resolvingMarkers(mixedAges, candidates: [
+            newerWorker.pid: [claude, codex], olderWorker.pid: [claude, codex]
+        ])
+        precondition(resolved[2].agentMarker == codex && resolved[3].agentMarker == claude)
+        print("PASS: deep iterative ancestry and grouping, preserved subtree order, equal-rank wrapper choices and ancestor birth cutoffs")
+    }
+
+    static func checkSessionFileCache() throws {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: home) }
+        let cache = Attribution.SessionFileCache(home: home)
+        let start = ContinuousClock.now
+        let second = AgentMarker(kind: .codex, sessionID: "other-thread")
+        let processes = [
+            entry(40_001, "worker", marker: codex),
+            entry(40_002, "worker", marker: second),
+            entry(40_003, "worker", marker: claude, cwd: "/archive/with-hyphen")
+        ]
+        func create(_ relative: String, modified: Date) throws -> URL {
+            let url = home.appendingPathComponent(relative)
+            try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: url)
+            try manager.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+            return url
+        }
+        let first = try create(".codex/sessions/2026/rollout-2026-12-01-\(codex.sessionID).jsonl", modified: now)
+        let duplicate = try create(".codex/sessions/2025/rollout-2025-12-01-\(codex.sessionID).jsonl",
+                                   modified: now.addingTimeInterval(-10))
+        _ = try create(".claude/projects/-archive-with-hyphen/\(claude.sessionID).jsonl", modified: now)
+        let initial = cache.files(for: processes, now: start)
+        precondition(initial[codex]?.modifiedAt == now && initial[second] == nil)
+        precondition(initial[claude]?.projectPath == "/archive/with-hyphen")
+        _ = try create(".codex/sessions/2026/rollout-2026-12-01-\(second.sessionID).jsonl", modified: now)
+        let updated = now.addingTimeInterval(10)
+        try manager.setAttributes([.modificationDate: updated], ofItemAtPath: duplicate.path)
+        let cached = cache.files(for: processes, now: start.advanced(by: .seconds(5)))
+        precondition(cached[codex]?.modifiedAt == updated && cached[second] == nil)
+        try manager.removeItem(at: duplicate)
+        try manager.removeItem(at: first)
+        _ = try create(".codex/sessions/2026/rollout-next-\(codex.sessionID).jsonl", modified: updated)
+        let removed = cache.files(for: processes, now: start.advanced(by: .seconds(10)))
+        precondition(removed[codex] == nil && removed[second] == nil && removed[claude] != nil)
+        let rediscovered = cache.files(for: processes, now: start.advanced(by: .seconds(60)))
+        precondition(rediscovered[codex]?.modifiedAt == updated && rediscovered[second]?.modifiedAt == now)
+        print("PASS: session archive discovery cooldown, fresh matched-file metadata, duplicate paths, deletion and rediscovery, Claude project decode")
+    }
+
     static func checkDisplayNames() {
         let cases: [(String, String, String)] = [
             ("node", "node --env-file=.env ./node_modules/.bin/vite --host 127.0.0.1 --port 8000", "vite"),
