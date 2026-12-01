@@ -6,6 +6,7 @@ import Foundation
 enum TaskCLI {
     static let changedNotification = "local.processes.tasks.changed"
     static let runNotification = "local.processes.tasks.run"
+    static let notificationTaskID = "taskID"
 
     static let commands: Set<String> = ["--tasks-help", "--list-tasks", "--add-task", "--update-task", "--remove-task",
                                         "--enable-task", "--disable-task", "--run-task"]
@@ -18,8 +19,12 @@ enum TaskCLI {
             argument == "-" ? FileHandle.standardInput.readDataToEndOfFile() : try Data(contentsOf: URL(fileURLWithPath: argument))
         }
         var isAppRunning: () -> Bool = { false }
-        /// Distributed notification (name, task id) to the running app.
-        var post: (String, String?) -> Void = { _, _ in }
+        /// Distributed notification (name, support directory, task id) to the running app.
+        var post: (String, String, String?) -> Void = { _, _, _ in }
+
+        func notify(_ name: String, id: String? = nil) {
+            post(name, store.notificationScope, id)
+        }
     }
 
     struct Result: Equatable {
@@ -55,7 +60,7 @@ enum TaskCLI {
                     }
                     saved = task
                 }
-                environment.post(changedNotification, nil)
+                environment.notify(changedNotification)
                 return Result(output: try json(summary(saved!, environment: environment, includeState: false)) + appliesNote(environment), code: 0)
             case "--remove-task", "--enable-task", "--disable-task":
                 guard let id = value else { throw Failure.usage("\(command) needs a task id.") }
@@ -74,7 +79,7 @@ enum TaskCLI {
                 }
                 // The app removes logs itself when it reloads; without the app, do it here.
                 if removeOffline { store.removeLogs(id) }
-                environment.post(changedNotification, nil)
+                environment.notify(changedNotification)
                 return Result(output: "OK" + appliesNote(environment), code: 0)
             case "--run-task":
                 guard let id = value else { throw Failure.usage("--run-task needs a task id.") }
@@ -82,7 +87,7 @@ enum TaskCLI {
                     throw Failure.usage("No task with id \(id).")
                 }
                 guard environment.isAppRunning() else { throw Failure.usage("Processes is not running; open it first.") }
-                environment.post(runNotification, id)
+                environment.notify(runNotification, id: id)
                 return Result(output: "Requested. Check the result with --list-tasks.", code: 0)
             default:
                 return Result(output: guide, code: 2)

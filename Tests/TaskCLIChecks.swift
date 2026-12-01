@@ -17,7 +17,7 @@ struct NoLauncher: TaskLauncher {
 
 struct Online: NetworkWaiter { func waitForNetwork(timeout: TimeInterval) async -> Bool { true } }
 
-final class Posted: @unchecked Sendable { var items: [(String, String?)] = [] }
+final class Posted: @unchecked Sendable { var items: [(name: String, scope: String, id: String?)] = [] }
 
 @main
 enum TaskCLIChecks {
@@ -46,7 +46,7 @@ enum TaskCLIChecks {
             var environment = TaskCLI.Environment(store: store)
             environment.readInput = { _ in input }
             environment.isAppRunning = { running }
-            environment.post = { posted.items.append(($0, $1)) }
+            environment.post = { posted.items.append(($0, $1, $2)) }
             return TaskCLI.run(["ProcessesMenu"] + arguments, environment: environment)
         }
 
@@ -64,7 +64,8 @@ enum TaskCLIChecks {
          "schedule": {"interval": {"minutes": 60}}}
         """)
         expect(added.code == 0 && added.output.contains("\"/bin/echo\"") && added.output.contains("\"a b\""), "added: \(added.output)")
-        expect(posted.items.last?.0 == TaskCLI.changedNotification, "the app is told to reload")
+        expect(posted.items.last?.name == TaskCLI.changedNotification && posted.items.last?.scope == store.notificationScope
+               && posted.items.last?.scope != otherStore.notificationScope, "only the matching store is told to reload")
         scheduler.reloadFromDisk()
         expect(scheduler.tasks.map(\.id) == ["hello"] && scheduler.runtime("hello") != nil && scheduler.nextRun("hello") != nil,
                "the running app picks up the new task with a schedule")
@@ -110,7 +111,8 @@ enum TaskCLIChecks {
         let listed = cli("--list-tasks")
         let array = try JSONSerialization.jsonObject(with: Data(listed.output.utf8)) as! [[String: Any]]
         expect(array.count == 3 && array.contains { $0["id"] as? String == "hello" && $0["nextRun"] != nil }, "list has next runs: \(listed.output)")
-        expect(cli("--run-task", "hello").code == 0 && posted.items.last! == (TaskCLI.runNotification, "hello"), "run request posted")
+        expect(cli("--run-task", "hello").code == 0 && posted.items.last?.name == TaskCLI.runNotification
+               && posted.items.last?.scope == store.notificationScope && posted.items.last?.id == "hello", "scoped run request posted")
         running = false
         expect(cli("--run-task", "hello").code == 1, "run needs the app")
         try store.prepareDirectory(store.logDirectory("cli"))
@@ -161,5 +163,3 @@ enum TaskCLIChecks {
         print("PASS: task CLI (help, minimal JSON with defaults, refusals, partial update, locked merge with app edits, enable/disable/remove, list, run request, damaged file untouched, live reload)")
     }
 }
-
-func == (left: (String, String?), right: (String, String?)) -> Bool { left.0 == right.0 && left.1 == right.1 }

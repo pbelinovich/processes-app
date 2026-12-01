@@ -18,6 +18,7 @@ struct TaskStore: Sendable {
 
     var configURL: URL { directory.appendingPathComponent("tasks.json") }
     var stateURL: URL { directory.appendingPathComponent("state.json") }
+    var notificationScope: String { directory.resolvingSymlinksInPath().standardizedFileURL.path }
     private var schedulerLockURL: URL { directory.appendingPathComponent(".scheduler.lock") }
 
     /// The caller keeps the descriptor open for the scheduler's entire lifetime.

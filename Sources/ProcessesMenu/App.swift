@@ -11,8 +11,9 @@ enum ProcessesMenuApp {
             let result = TaskCLI.run(CommandLine.arguments, environment: TaskCLI.Environment(
                 store: store,
                 isAppRunning: { store.hasScheduler },
-                post: { name, id in
-                    DistributedNotificationCenter.default().postNotificationName(.init(name), object: id, userInfo: nil, deliverImmediately: true)
+                post: { name, scope, id in
+                    DistributedNotificationCenter.default().postNotificationName(
+                        .init(name), object: scope, userInfo: id.map { [TaskCLI.notificationTaskID: $0] }, deliverImmediately: true)
                 }))
             if result.code == 0 { print(result.output) } else { fputs(result.output + "\n", stderr) }
             exit(result.code)
@@ -210,11 +211,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         // The command line (and agents using it) edit tasks.json under a lock, then ask the app to reload or run.
         let distributed = DistributedNotificationCenter.default()
-        systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.changedNotification), object: nil, queue: .main) { [weak self] _ in
+        let scope = scheduler.store.notificationScope
+        systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.changedNotification), object: scope, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.scheduler.reloadFromDisk() }
         })
-        systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.runNotification), object: nil, queue: .main) { [weak self] note in
-            let id = note.object as? String
+        systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.runNotification), object: scope, queue: .main) { [weak self] note in
+            let id = note.userInfo?[TaskCLI.notificationTaskID] as? String
             MainActor.assumeIsolated {
                 guard let self, let id else { return }
                 self.scheduler.reloadFromDisk()
