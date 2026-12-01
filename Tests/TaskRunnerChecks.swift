@@ -105,6 +105,25 @@ enum TaskRunnerChecks {
         expect(!alive(childPID) && !alive(hungRun.pid), "children ignoring SIGTERM are force-stopped")
         expect(Date().timeIntervalSince(hungStart) < 6, "force stop follows the grace period")
 
+        // A TERM handler can fork after the stop snapshot and let its leader exit.
+        let lateChild = request(["/bin/sh", "-c", """
+            trap 'trap "" TERM; /bin/sleep 8 >/dev/null 2>&1 & echo $! > late-child.pid; exit 0' TERM
+            echo ready > stop-ready
+            while :; do /bin/sleep 0.05; done
+            """])
+        let lateRun = try start(lateChild)
+        let ready = work.appendingPathComponent("stop-ready")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: ready.path) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        expect(FileManager.default.fileExists(atPath: ready.path), "TERM handler is installed")
+        lateRun.stop()
+        outcome = await lateRun.waitForExit()
+        let latePID = pid_t((try String(contentsOf: work.appendingPathComponent("late-child.pid"), encoding: .utf8))
+            .trimmingCharacters(in: .whitespacesAndNewlines))!
+        for _ in 0..<30 where alive(latePID) { try await Task.sleep(nanoseconds: 10_000_000) }
+        expect(outcome.status == .stopped && !alive(latePID), "a child forked during TERM is killed in the original group")
+
         // Stop by the user; a background child still holding the pipes does not keep the run open.
         let stoppable = request(["/bin/sh", "-c", "/bin/sleep 60 & /bin/sleep 60"])
         let stopRun = try start(stoppable)

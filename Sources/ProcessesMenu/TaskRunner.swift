@@ -201,12 +201,14 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     private let started = Date()
     private let lock = NSLock()
     private let leaderReaped = DispatchGroup()
+    private let escalation = DispatchGroup()
     private var reason: RunStatus?
     /// While false the leader is at most a zombie, so its PID (and group ID) cannot be reused.
     private var reaped = false
     private var outcome: RunOutcome?
     private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
     private var stopping = false
+    private var escalated = false
     private var resumed = false
 
     private init(pid: pid_t, log: TaskLogWriter, grace: TimeInterval, timeout: TimeInterval) {
@@ -323,8 +325,27 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
             if waitFailed != 0 { log.note("waitid failed (\(String(cString: strerror(waitFailed)))); polling for exit") }
             var status: Int32 = 0
             var exitKnown = false
+            var wakeWriter = wake[1]
+            func wakeReader() {
+                guard wakeWriter >= 0 else { return }
+                _ = write(wakeWriter, "x", 1)
+                close(wakeWriter)
+                wakeWriter = -1
+            }
             while true {
                 lock.lock()
+                if stopping && !escalated {
+                    // Keep the leader's PID reserved so escalation can still signal the old group.
+                    let exited = waitFailed == 0 || ProcessService.details(pid)?.pbi_status == UInt32(SZOMB)
+                    lock.unlock()
+                    if exited {
+                        wakeReader()
+                        escalation.wait()
+                    } else {
+                        usleep(50_000)
+                    }
+                    continue
+                }
                 let result = waitpid(pid, &status, WNOHANG)
                 let error = errno
                 if result == pid || (result < 0 && error != EINTR) {
@@ -338,8 +359,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
                 usleep(50_000)
             }
             // Drain available output, with a deadline even if descendants keep both pipes busy.
-            _ = write(wake[1], "x", 1)
-            close(wake[1])
+            wakeReader()
             readerDone.wait()
             finish(status: exitKnown ? status : nil)
         }
@@ -448,25 +468,28 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         }
         stopping = true
         self.reason = reason
+        escalation.enter()
         let tree = TaskTermination.tree(leader: pid)
-        // Safe only while the leader is unreaped: its PID still names our group.
-        if !reaped {
-            killpg(pid, SIGTERM)
-            // A stopped (never resumed) group receives SIGTERM only once continued.
-            killpg(pid, SIGCONT)
-        }
+        killpg(pid, SIGTERM)
+        // A stopped group can handle SIGTERM once continued.
+        killpg(pid, SIGCONT)
         lock.unlock()
-        log.note(reason == .timedOut ? "timeout reached; stopping the process group" : "stop requested; stopping the process group")
-        let grace = self.grace
-        Task.detached { [weak self] in
-            _ = await ProcessService.stop(tree, grace: grace)
-            self?.forceGroup()
+        let deadline = DispatchTime.now() + grace
+        for entry in tree where entry.processGroup != pid {
+            try? ProcessService.terminate(entry)
         }
-    }
-
-    private func forceGroup() {
-        lock.lock(); defer { lock.unlock() }
-        if !reaped { killpg(pid, SIGKILL) }
+        DispatchQueue.global().asyncAfter(deadline: deadline) { [self] in
+            lock.lock()
+            killpg(pid, SIGKILL)
+            // Keep identity checks for descendants outside the original group.
+            for entry in tree where entry.processGroup != pid || ProcessService.details(entry.pid)?.pbi_pgid != UInt32(pid) {
+                try? ProcessService.terminate(entry, force: true)
+            }
+            escalated = true
+            lock.unlock()
+            escalation.leave()
+        }
+        log.note(reason == .timedOut ? "timeout reached; stopping the process group" : "stop requested; stopping the process group")
     }
 
     func waitForExit() async -> RunOutcome {
