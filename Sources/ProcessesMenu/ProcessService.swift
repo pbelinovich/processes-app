@@ -246,14 +246,21 @@ enum ProcessService {
                                                      count: end - start), as: UTF8.self)
             }
             let pathStart = MemoryLayout<Int32>.size
-            var offset = endOfString(pathStart)
-            guard offset > pathStart, offset < buffer.count else { return .empty }
-            while offset < buffer.count && buffer[offset] == 0 { offset += 1 }
+            let pathEnd = endOfString(pathStart)
+            guard pathEnd > pathStart, pathEnd < buffer.count else { return .empty }
+            // exec aligns the saved path field to the target's pointer size. PROCARGS2 strips
+            // its executable_path= prefix; it is 16 bytes, so 64-bit alignment stays the same.
+            let alignment = MemoryLayout<UInt>.size
+            let pathLength = pathEnd - pathStart + 1
+            let padding = (alignment - pathLength % alignment) % alignment
+            var offset = pathEnd + 1 + padding
+            guard offset <= buffer.count, (pathEnd + 1..<offset).allSatisfy({ buffer[$0] == 0 }) else { return .empty }
             var arguments: [String] = []
-            for _ in 0..<argc {
+            for index in 0..<argc {
                 let end = endOfString(offset)
                 guard end < buffer.count else { return .empty }
-                let argument = decode(offset, end)
+                // An empty argv[0] still consumes one argument. Use the saved executable name for display.
+                let argument = index == 0 && end == offset ? decode(pathStart, pathEnd) : decode(offset, end)
                 arguments.append(argument.contains(where: { $0.isWhitespace }) ? "\"\(argument)\"" : argument)
                 offset = end + 1
             }

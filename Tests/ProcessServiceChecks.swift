@@ -5,7 +5,8 @@ import Darwin
 @main
 enum ProcessServiceChecks {
     static func main() async throws {
-        if CommandLine.arguments.contains("--marker-child") { sleep(60); return }
+        if CommandLine.arguments.contains("--marker-child") ||
+            ProcessInfo.processInfo.environment["PROCESSES_EMPTY_ARGV_FIXTURE"] == "hold" { sleep(60); return }
         if CommandLine.arguments.dropFirst().first == "--port-probe-child" {
             _ = signal(SIGTERM, SIG_IGN)
             let pid = getpid()
@@ -76,6 +77,7 @@ enum ProcessServiceChecks {
         }
         checkMessagingSocketParser()
         checkIncompleteArguments()
+        checkEmptyArgvZero()
         try await checkMarkersAndStopping()
         print("PASS: RSS, parent PID, PGID, command, cwd, TCP listener, whitelist parser, self/stale identity protection, inherited marker, child-first tree stop, TERM-to-KILL escalation")
     }
@@ -102,14 +104,11 @@ enum ProcessServiceChecks {
 
     static func checkMarkersAndStopping() async throws {
         // A synthetic byte buffer proves that only the whitelist's values reach the result.
-        var bytes = withUnsafeBytes(of: Int32(2)) { Array($0) }
-        bytes += Array("/bin/sleep\0\0/bin/sleep\060\0UNRELATED_SECRET=not-an-argument\0CODEX_SESSION_ID=fallback\0CODEX_THREAD_ID=preferred\0\0".utf8)
-        let parsed = ProcessService.parseArguments(bytes[...])
+        let parsed = parseFixture(2, contents: "/bin/sleep\060\0UNRELATED_SECRET=not-an-argument\0CODEX_SESSION_ID=fallback\0CODEX_THREAD_ID=preferred\0\0")
         precondition(parsed.command == "/bin/sleep 60")
         precondition(parsed.marker == AgentMarker(kind: .codex, sessionID: "preferred"))
-        var claudeBytes = withUnsafeBytes(of: Int32(1)) { Array($0) }
-        claudeBytes += Array("/bin/sleep\0\0/bin/sleep\0CLAUDECODE=1\0CLAUDE_CODE_SESSION_ID=synthetic\0UNRELATED_SECRET=ignored\0".utf8)
-        precondition(ProcessService.parseArguments(claudeBytes[...]).marker == AgentMarker(kind: .claude, sessionID: "synthetic"))
+        let claude = parseFixture(1, contents: "/bin/sleep\0CLAUDECODE=1\0CLAUDE_CODE_SESSION_ID=synthetic\0UNRELATED_SECRET=ignored\0")
+        precondition(claude.marker == AgentMarker(kind: .claude, sessionID: "synthetic"))
 
         let markerChild = Process()
         markerChild.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -211,34 +210,60 @@ enum ProcessServiceChecks {
         precondition(protected.failed[getpid()] != nil && protected.stopped.isEmpty && protected.killed.isEmpty)
     }
 
+    static func parseFixture(_ argc: Int32, path: String = "/bin/sleep", contents: String) -> ProcessService.Arguments {
+        var bytes = withUnsafeBytes(of: argc) { Array($0) }
+        bytes += path.utf8
+        bytes.append(0)
+        while (bytes.count - MemoryLayout<Int32>.size) % 8 != 0 { bytes.append(0) }
+        bytes += contents.utf8
+        return ProcessService.parseArguments(bytes[...])
+    }
+
     static func checkIncompleteArguments() {
-        func parse(_ argc: Int32, _ body: String) -> ProcessService.Arguments {
-            let bytes = withUnsafeBytes(of: argc) { Array($0) } + Array(body.utf8)
-            return ProcessService.parseArguments(bytes[...])
-        }
-        let argv = "/bin/sleep\0\0/bin/sleep\0"
+        let unterminatedPath = withUnsafeBytes(of: Int32(1)) { Array($0) } + Array("/bin/sleep".utf8)
+        let argv = "/bin/sleep\0"
         for incomplete in [
-            parse(1, "/bin/sleep"),
-            parse(2, argv + "60"),
-            parse(2, argv),
-            parse(1, argv + "CODEX_THREAD_ID=synthetic"),
-            parse(1, argv + "CODEX_THREAD_ID=synthetic\0CLAUDE_CODE_MESSAGING_SOCKET=/tmp/123.sock"),
-            parse(1, argv + "PROCESSES_TASK_RUN=task/run")
+            ProcessService.parseArguments(unterminatedPath[...]),
+            parseFixture(2, contents: argv + "60"),
+            parseFixture(2, contents: argv),
+            parseFixture(1, contents: argv + "CODEX_THREAD_ID=synthetic"),
+            parseFixture(1, contents: argv + "CODEX_THREAD_ID=synthetic\0CLAUDE_CODE_MESSAGING_SOCKET=/tmp/123.sock"),
+            parseFixture(1, contents: argv + "PROCESSES_TASK_RUN=task/run")
         ] {
             precondition(incomplete.command.isEmpty && incomplete.markers.isEmpty && incomplete.taskRun == nil)
         }
-        let complete = parse(1, argv + "CODEX_THREAD_ID=synthetic\0PROCESSES_TASK_RUN=task/run\0")
+        let complete = parseFixture(1, contents: argv + "CODEX_THREAD_ID=synthetic\0PROCESSES_TASK_RUN=task/run\0")
         precondition(complete.command == "/bin/sleep" && complete.marker?.sessionID == "synthetic" && complete.taskRun == "task/run")
         print("PASS: incomplete PROCARGS2 path, arguments, and environment fail closed")
     }
 
+    static func checkEmptyArgvZero() {
+        for path in ["/bin/sh", "/bin/sleep", "/tmp/seven-args", "/synthetic path/test"] {
+            let parsed = parseFixture(2, path: path, contents: "\0argument\0UNRELATED=fixture\0CODEX_THREAD_ID=synthetic\0")
+            let quoted = path.contains(" ") ? "\"\(path)\"" : path
+            precondition(parsed.command == quoted + " argument" && parsed.marker?.sessionID == "synthetic")
+        }
+        let executable = CommandLine.arguments[0]
+        let argv = [strdup(""), nil]
+        let settings = ["UNRELATED=synthetic", "PROCESSES_EMPTY_ARGV_FIXTURE=hold", "CODEX_THREAD_ID=empty-argv-fixture"]
+        let environment = settings.map { setting in strdup(setting) } + [nil]
+        defer {
+            argv.forEach { free($0) }
+            environment.forEach { free($0) }
+        }
+        var child: pid_t = 0
+        precondition(posix_spawn(&child, executable, nil, nil, argv, environment) == 0)
+        let parsed = ProcessService.processArguments(child, capacity: ProcessService.argumentBufferCapacity())
+        kill(child, SIGTERM)
+        while waitpid(child, nil, 0) < 0 && errno == EINTR {}
+        precondition((Attribution.executable(parsed.command) as NSString).lastPathComponent == (executable as NSString).lastPathComponent)
+        precondition(!parsed.command.contains("UNRELATED") && parsed.marker?.sessionID == "empty-argv-fixture")
+        print("PASS: empty argv[0] uses the saved executable path and keeps environment entries out of the command")
+    }
+
     static func checkMessagingSocketParser() {
         func parse(_ environment: [String]) -> ProcessService.Arguments {
-            var bytes = withUnsafeBytes(of: Int32(1)) { Array($0) }
-            bytes += Array("/bin/sleep\0\0/bin/sleep\0".utf8)
-            for entry in environment { bytes += entry.utf8; bytes.append(0) }
-            bytes.append(0)
-            return ProcessService.parseArguments(bytes[...])
+            parseFixture(1, contents: "/bin/sleep\0" + environment.joined(separator: "\0") + "\0\0")
         }
         let key = "CLAUDE_CODE_MESSAGING_SOCKET="
         for environment in [
