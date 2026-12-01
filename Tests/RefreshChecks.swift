@@ -25,6 +25,41 @@ enum RefreshChecks {
         }
     }
 
+    private actor HeldSleepRead {
+        private var disabled = false
+        private var holdNextRead = false
+        private var continuation: CheckedContinuation<SleepControl.CommandResult, Never>?
+        private(set) var writes: [Bool] = []
+        var isHoldingRead: Bool { continuation != nil }
+
+        func holdRead() { holdNextRead = true }
+
+        func releaseRead() {
+            let pending = continuation
+            continuation = nil
+            pending?.resume(returning: readResult)
+        }
+
+        private var readResult: SleepControl.CommandResult {
+            .init(status: 0, output: "SleepDisabled \(disabled ? 1 : 0)")
+        }
+
+        func run(_ executable: String, _ arguments: [String]) async -> SleepControl.CommandResult {
+            if executable == "/usr/bin/pmset" {
+                precondition(arguments == ["-g"])
+                if holdNextRead {
+                    holdNextRead = false
+                    return await withCheckedContinuation { continuation = $0 }
+                }
+                return readResult
+            }
+            precondition(executable == "/usr/bin/sudo" && Array(arguments.dropLast()) == ["-k", "-n", "--", "/usr/bin/pmset", "-a", "disablesleep"])
+            disabled = arguments.last == "1"
+            writes.append(disabled)
+            return .init(status: 0, output: "")
+        }
+    }
+
     @MainActor
     private static func waitUntil(_ predicate: () async -> Bool) async throws {
         for _ in 0..<100 {
@@ -66,6 +101,33 @@ enum RefreshChecks {
     }
 
     @MainActor
+    private static func checkSleepToggleDuringRead() async throws {
+        let fixture = HeldSleepRead()
+        let sleep = SleepControl(run: { await fixture.run($0, $1) })
+        var idleAssertion: Bool?
+        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep, setIdleSleepAssertion: { idleAssertion = $0 })
+        var confirmed: Bool?
+        controller.onSleepState = { confirmed = $0 }
+        controller.startUpdating()
+        defer { controller.stopUpdating() }
+        try await waitUntil { confirmed == false && controller.preventSleep.isEnabled }
+
+        await fixture.holdRead()
+        controller.powerSourceDidChange()
+        try await waitUntil { await fixture.isHoldingRead }
+        controller.preventSleep.performClick(nil)
+        precondition(controller.preventSleep.state == .on, "The checkbox reflects the queued click immediately")
+        let writesWhileReading = await fixture.writes
+        precondition(writesWhileReading.isEmpty, "The setting must not change until the read finishes")
+        await fixture.releaseRead()
+        try await waitUntil { confirmed == true }
+        let writes = await fixture.writes
+        precondition(writes == [true] && idleAssertion == true && controller.preventSleep.state == .on,
+                     "The queued click applies and verifies exactly once")
+        print("PASS: sleep checkbox queues clicks behind an in-flight read")
+    }
+
+    @MainActor
     private static func checkCoalescing() async throws {
         let scans = HeldScans()
         let controller = ProcessListController(captureSnapshot: { await scans.capture() })
@@ -96,6 +158,7 @@ enum RefreshChecks {
         app.setActivationPolicy(.prohibited)
         try await checkCoalescing()
         try await checkSleepCadence()
+        try await checkSleepToggleDuringRead()
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
         child.arguments = ["30"]

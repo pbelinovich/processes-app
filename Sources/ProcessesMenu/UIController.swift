@@ -59,8 +59,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var panelIsOpen = false
     let preventSleep = PointerButton(checkboxWithTitle: "Keep Mac awake with the lid closed", target: nil, action: nil)
     private let sleepControl: SleepControl
-    private let idleSleepAssertion = IdleSleepAssertion()
+    private let setIdleSleepAssertion: (Bool) throws -> Void
     private var sleepTask: Task<Void, Never>?
+    private var sleepSettingInFlight: Bool?
+    private var pendingSleepChange: (disabled: Bool, onError: ((String) -> Void)?)?
     private var confirmedSleepDisabled = false
     private var sleepSettingAvailable = false
     private var powerSourceChangePending = false
@@ -89,9 +91,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     init(captureSnapshot: @escaping @Sendable () async -> AttributedSnapshot = {
         await Task.detached(priority: .utility) { Attribution.snapshot() }.value
-    }, sleepControl: SleepControl = SleepControl()) {
+    }, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil) {
         self.captureSnapshot = captureSnapshot
         self.sleepControl = sleepControl
+        self.setIdleSleepAssertion = setIdleSleepAssertion ?? IdleSleepAssertion().setEnabled
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -213,6 +216,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         allowAuthorization: Bool,
         onError: ((String) -> Void)? = nil
     ) {
+        sleepSettingInFlight = setting
         sleepTask = Task { [weak self, sleepControl] in
             var message: String?
             if let setting {
@@ -227,16 +231,14 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
                 let disabled = try await sleepControl.read()
                 confirmedSleepDisabled = disabled
                 sleepSettingAvailable = true
-                if panelIsOpen { refreshSleepCheckbox() }
                 do {
-                    try idleSleepAssertion.setEnabled(disabled)
+                    try setIdleSleepAssertion(disabled)
                 } catch {
                     message = error.localizedDescription
                 }
                 onSleepState?(disabled)
             } catch {
                 sleepSettingAvailable = false
-                if panelIsOpen { refreshSleepCheckbox() }
                 onSleepState?(nil)
                 message = "Could not read the sleep setting: \(error.localizedDescription)"
             }
@@ -244,8 +246,16 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
                 statusMessage = message
                 rebuildRows()
             }
+            sleepSettingInFlight = nil
             sleepTask = nil
+            if let change = pendingSleepChange {
+                pendingSleepChange = nil
+                if !sleepSettingAvailable || change.disabled != confirmedSleepDisabled {
+                    updateSleepState(setting: change.disabled, allowAuthorization: true, onError: change.onError)
+                }
+            }
             if powerSourceChangePending { refreshSleepState() }
+            if panelIsOpen { refreshSleepCheckbox() }
             if let message { onError?(message) }
         }
     }
@@ -270,7 +280,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private func refreshSleepCheckbox() {
-        displaySleepSetting(confirmedSleepDisabled)
+        displaySleepSetting(pendingSleepChange?.disabled ?? sleepSettingInFlight ?? confirmedSleepDisabled)
         if preventSleep.isEnabled != sleepSettingAvailable { preventSleep.isEnabled = sleepSettingAvailable }
     }
 
@@ -281,9 +291,12 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func setPreventSleepDisabled(_ disabled: Bool, onError: ((String) -> Void)? = nil) {
-        guard sleepTask == nil else { return }
         displaySleepSetting(disabled)
-        updateSleepState(setting: disabled, allowAuthorization: true, onError: onError)
+        if sleepTask == nil {
+            updateSleepState(setting: disabled, allowAuthorization: true, onError: onError)
+        } else {
+            pendingSleepChange = (disabled, onError)
+        }
     }
 
     func startBackgroundUpdating() {
