@@ -116,6 +116,17 @@ enum TaskRunnerChecks {
         let detachedStart = Date()
         outcome = await (try start(detached)).waitForExit()
         expect(outcome.status == .succeeded && Date().timeIntervalSince(detachedStart) < 2.5, "leader exit completes the run even if a child holds stdout")
+        let busy = request(["/bin/sh", "-c", """
+            /usr/bin/yes spill &
+            writer=$!
+            (/bin/sleep 3; kill "$writer" 2>/dev/null) >/dev/null 2>&1 &
+            /bin/sleep 0.1
+            exit 0
+            """], timeout: 0.8, limit: 8192)
+        let busyStart = Date()
+        outcome = await (try start(busy)).waitForExit()
+        expect(outcome.status == .succeeded && outcome.exitCode == 0 && Date().timeIntervalSince(busyStart) < 1.8,
+               "continuous descendant output is bounded and the leader's exit determines the result")
 
         // Missing executable: a clear launch failure, no crash.
         do {

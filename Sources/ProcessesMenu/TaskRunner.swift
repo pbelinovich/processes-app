@@ -274,13 +274,20 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: request.workingDirectory, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw fail("The working folder \(request.workingDirectory) does not exist.")
         }
-        var outPipe: [Int32] = [-1, -1], errPipe: [Int32] = [-1, -1]
+        var outPipe: [Int32] = [-1, -1], errPipe: [Int32] = [-1, -1], wakePipe: [Int32] = [-1, -1]
         guard pipe(&outPipe) == 0 else { throw fail(String(cString: strerror(errno))) }
         guard pipe(&errPipe) == 0 else {
             outPipe.forEach { close($0) }
             throw fail(String(cString: strerror(errno)))
         }
-        for fd in [outPipe[0], errPipe[0]] { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+        guard pipe(&wakePipe) == 0 else {
+            let message = String(cString: strerror(errno))
+            (outPipe + errPipe).forEach { close($0) }
+            throw fail(message)
+        }
+        for fd in [outPipe[0], errPipe[0]] + wakePipe { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+        // The reader may already be gone when the wake byte is written.
+        _ = fcntl(wakePipe[1], F_SETNOSIGPIPE, 1)
 
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
@@ -314,25 +321,22 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         guard result == 0 else {
             close(outPipe[0])
             close(errPipe[0])
+            wakePipe.forEach { close($0) }
             throw fail("\(executable): \(String(cString: strerror(result)))")
         }
         log.note("pid \(pid)")
         let process = LiveTaskProcess(pid: pid, log: log, grace: grace, timeout: request.timeout)
-        process.run(out: outPipe[0], err: errPipe[0])
+        process.run(out: outPipe[0], err: errPipe[0], wake: wakePipe)
         return process
     }
 
-    private func run(out: Int32, err: Int32) {
+    private func run(out: Int32, err: Int32, wake: [Int32]) {
         leaderReaped.enter()
-        var wakePipe: [Int32] = [-1, -1]
-        _ = pipe(&wakePipe)
-        let wake = wakePipe
-        // The reader may already be gone when the wake byte is written.
-        _ = fcntl(wake[1], F_SETNOSIGPIPE, 1)
         let readerDone = DispatchSemaphore(value: 0)
         let log = self.log
+        let drainTime = min(0.2, max(0, grace))
         let reader = Thread {
-            Self.read(out: out, err: err, wake: wake[0], log: log)
+            Self.read(out: out, err: err, wake: wake[0], drainTime: drainTime, log: log)
             close(out); close(err); close(wake[0])
             readerDone.signal()
         }
@@ -350,11 +354,13 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
             }
             if waitFailed != 0 { log.note("waitid failed (\(String(cString: strerror(waitFailed)))); polling for exit") }
             var status: Int32 = 0
+            var exitKnown = false
             while true {
                 lock.lock()
                 let result = waitpid(pid, &status, WNOHANG)
                 let error = errno
                 if result == pid || (result < 0 && error != EINTR) {
+                    exitKnown = result == pid
                     reaped = true
                     lock.unlock()
                     leaderReaped.leave()
@@ -363,39 +369,44 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
                 lock.unlock()
                 usleep(50_000)
             }
-            // Let late output arrive, but do not wait for descendants that still hold the pipes.
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { _ = write(wake[1], "x", 1); close(wake[1]) }
+            // Drain available output, with a deadline even if descendants keep both pipes busy.
+            _ = write(wake[1], "x", 1)
+            close(wake[1])
             readerDone.wait()
-            finish(status: status)
+            finish(status: exitKnown ? status : nil)
         }
         waiter.name = "task-wait-\(pid)"
         waiter.start()
     }
 
-    private static func read(out: Int32, err: Int32, wake: Int32, log: TaskLogWriter) {
+    private static func read(out: Int32, err: Int32, wake: Int32, drainTime: TimeInterval, log: TaskLogWriter) {
         var fds = [pollfd(fd: out, events: Int16(POLLIN), revents: 0), pollfd(fd: err, events: Int16(POLLIN), revents: 0),
                    pollfd(fd: wake, events: Int16(POLLIN), revents: 0)]
         var pending: [[UInt8]] = [[], []]
         var open = [true, true]
         var buffer = [UInt8](repeating: 0, count: 65_536)
         func flush(_ index: Int, all: Bool) {
-            while let newline = pending[index].firstIndex(of: 10) {
-                log.line(String(decoding: pending[index][..<newline], as: UTF8.self), stream: index == 0 ? "out" : "err")
-                pending[index].removeSubrange(...newline)
+            let stream = index == 0 ? "out" : "err"
+            var start = pending[index].startIndex
+            while let newline = pending[index][start...].firstIndex(of: 10) {
+                log.line(String(decoding: pending[index][start..<newline], as: UTF8.self), stream: stream)
+                start = newline + 1
             }
+            if start > 0 { pending[index].removeFirst(start) }
             // Very long lines are split instead of buffered without bound.
             if all || pending[index].count > 16_384, !pending[index].isEmpty {
-                log.line(String(decoding: pending[index], as: UTF8.self), stream: index == 0 ? "out" : "err")
+                log.line(String(decoding: pending[index], as: UTF8.self), stream: stream)
                 pending[index].removeAll()
             }
         }
-        var stopAfterDrain = false
+        var drainDeadline: DispatchTime?
         while open[0] || open[1] {
+            if let drainDeadline, DispatchTime.now() >= drainDeadline { break }
             for index in fds.indices { fds[index].fd = index < 2 && !open[index] ? -1 : fds[index].fd; fds[index].revents = 0 }
-            let ready = poll(&fds, nfds_t(fds.count), stopAfterDrain ? 0 : -1)
+            let ready = poll(&fds, nfds_t(fds.count), drainDeadline == nil ? -1 : 0)
             if ready < 0 { if errno == EINTR { continue }; break }
             if ready == 0 { break } // drained after wake
-            if fds[2].revents != 0 { stopAfterDrain = true; fds[2].fd = -1 }
+            if fds[2].revents != 0 { drainDeadline = .now() + drainTime; fds[2].fd = -1 }
             for index in 0..<2 where open[index] && fds[index].revents != 0 {
                 let count = buffer.withUnsafeMutableBytes { Darwin.read(fds[index].fd, $0.baseAddress, $0.count) }
                 if count > 0 {
@@ -410,24 +421,26 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         flush(1, all: true)
     }
 
-    private func finish(status: Int32) {
+    private func finish(status: Int32?) {
         lock.lock()
         let reason = self.reason
         lock.unlock()
         var result: RunOutcome
-        let exited = status & 0x7f == 0
-        let code = (status >> 8) & 0xff
-        let signal = status & 0x7f
+        let exited = status.map { $0 & 0x7f == 0 } == true
+        let code = status.map { ($0 >> 8) & 0xff }
+        let signal = status.map { $0 & 0x7f }
         switch reason {
         case .some(let reason): result = RunOutcome(status: reason)
         case .none where exited && code == 0: result = RunOutcome(status: .succeeded)
+        case .none where status == nil: result = RunOutcome(status: .interrupted)
         case .none: result = RunOutcome(status: .failed)
         }
         if exited { result.exitCode = code } else { result.signal = signal }
         result.summary = log.statusLine
         let duration = Date().timeIntervalSince(started)
+        let detail = result.exitCode.map { ", exit \($0)" } ?? result.signal.map { ", signal \($0)" } ?? ", exit code unknown"
         log.note("finished \(TaskLogWriter.timestamp()) after \(String(format: "%.1f", duration)) s: \(result.status.rawValue)"
-                 + (exited ? ", exit \(code)" : ", signal \(signal)"))
+                 + detail)
         log.close()
         lock.lock()
         outcome = result
@@ -461,7 +474,10 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
 
     private func terminate(reason: RunStatus) {
         lock.lock()
-        guard resumed, outcome == nil, !stopping else { lock.unlock(); return }
+        guard resumed, !reaped, !stopping, ProcessService.details(pid)?.pbi_status != UInt32(SZOMB) else {
+            lock.unlock()
+            return
+        }
         stopping = true
         self.reason = reason
         let tree = TaskTermination.tree(leader: pid)
