@@ -183,6 +183,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         errors.textColor = .systemRed
         errors.font = .systemFont(ofSize: 11)
         errors.preferredMaxLayoutWidth = 380
+        errors.maximumNumberOfLines = 4
+        errors.lineBreakMode = .byTruncatingTail
 
         let intervalStack = NSStackView(views: [every, unit])
         let timeoutStack = NSStackView(views: [timeout, note("minutes")])
@@ -405,7 +407,12 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     @objc func saveTask() {
         let value = current()
         let problems = value.validationErrors
-        guard problems.isEmpty else { errors.stringValue = problems.joined(separator: "\n"); return }
+        guard problems.isEmpty else {
+            let examples = Array(problems.prefix(3))
+            let heading = problems.count > examples.count ? ["\(problems.count) problems. First \(examples.count) shown."] : []
+            errors.stringValue = (heading + examples).joined(separator: "\n")
+            return
+        }
         do {
             try onSave?(value, isNew ? nil : task)
             onClose?()

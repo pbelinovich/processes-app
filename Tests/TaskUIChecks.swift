@@ -242,6 +242,12 @@ enum TaskUIChecks {
         precondition(editor.preview.enclosingScrollView?.hasVerticalScroller == true, "the preview has a vertical scroller")
         precondition(previewHeight != nil && editor.preview.enclosingScrollView?.frame.height == previewHeight, "the preview viewport stays fixed")
         precondition(editor.preview.string.contains("echo preview-end"), "the preview includes the end of the script")
+        editor.environment.string = (1...85).map { "export FIELD\($0)=example" }.joined(separator: "\n")
+        editor.saveTask()
+        editor.view.layoutSubtreeIfNeeded()
+        precondition(editor.errors.stringValue.hasPrefix("85 problems")
+                     && editor.errors.stringValue.split(separator: "\n").count == 4
+                     && editor.view.fittingSize.height < longHeight + 100, "a large error list fits above the action buttons")
         withExtendedLifetime(previewWindow) {}
         editor.kind.selectItem(at: 0)
         editor.unit.selectItem(at: 1)
