@@ -61,11 +61,10 @@ final class SessionHeaderCell: HoverCell {
     private let expanded: Bool
     override var isClickable: Bool { !chevron.isHidden }
 
-    init(session: AgentSession, expanded: Bool, leftover: Bool = false) {
+    init(session: AgentSession, expanded: Bool, leftover: Bool, age: String) {
         self.expanded = expanded
         dotColor = leftover ? .systemOrange : session.state == .active ? .systemGreen : .systemGray
         super.init(frame: .zero)
-        let age = ProcessEntry.durationLabel(seconds: max(0, Int(Date().timeIntervalSince1970) - Int(session.startedSeconds)))
         let text = NSMutableAttributedString(string: session.kind.displayName, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.labelColor])
         text.append(NSAttributedString(string: " " + session.uiProjectName, attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor]))
         text.append(NSAttributedString(string: " · " + age + session.state.uiSuffix, attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
@@ -176,7 +175,6 @@ final class ProcessCell: HoverCell {
     let memoryLabel = NSTextField(labelWithString: "")
     let stop = PointerButton(title: "Stop", target: nil, action: nil)
     private var ports: [NSButton] = []
-    private var leftover = false
     var onStop: (() -> Void)?
     var onDetails: (() -> Void)?
 
@@ -195,9 +193,8 @@ final class ProcessCell: HoverCell {
         for child in [icon, nameLabel, memoryLabel, stop] { addSubview(child) }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    func configure(_ item: AttributedProcess, session: AgentSession?, stopping: Bool) {
+    func configure(_ item: AttributedProcess, leftover: Bool, stopping: Bool) {
         let entry = item.entry
-        switch session?.state { case .ended, .idle: leftover = true; default: leftover = false }
         nameLabel.stringValue = entry.displayName
         nameLabel.textColor = item.role == .mcp && !leftover ? .secondaryLabelColor : .labelColor
         memoryLabel.stringValue = entry.memoryLabel

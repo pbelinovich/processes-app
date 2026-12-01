@@ -67,7 +67,7 @@ enum ScreenshotUIChecks {
             window.setContentSize(controller.preferredContentSize)
             controller.view.layoutSubtreeIfNeeded()
             controller.table.layoutSubtreeIfNeeded()
-            if let hoverPID, let row = controller.rows.firstIndex(where: { if case .process(let item, _) = $0 { return item.id == hoverPID }; return false }) {
+            if let hoverPID, let row = controller.rows.firstIndex(where: { if case .process(let item, _, _) = $0 { return item.id == hoverPID }; return false }) {
                 let cell = controller.table.view(atColumn: 0, row: row, makeIfNecessary: true) as! ProcessCell
                 cell.setHoveredForCheck(true)
                 precondition(cell.memoryLabel.isHidden && !cell.stop.isHidden, "Hover must replace memory with Stop")
@@ -200,10 +200,10 @@ enum ScreenshotUIChecks {
                      "A hidden loaded view publishes the badge without building table rows")
         controller.showCachedRows()
         func sessionRow(_ id: String) -> Int {
-            controller.rows.firstIndex { if case .session(let session, _, _) = $0 { return session.id == id }; return false }!
+            controller.rows.firstIndex { if case .session(let session, _, _, _) = $0 { return session.id == id }; return false }!
         }
         func processIDs() -> Set<pid_t> {
-            Set(controller.rows.compactMap { if case .process(let item, _) = $0 { return item.id }; return nil })
+            Set(controller.rows.compactMap { if case .process(let item, _, _) = $0 { return item.id }; return nil })
         }
         precondition(processIDs().contains(91_011), "Expanded significant sessions include MCP")
         precondition(!processIDs().contains(91_004), "MCP-only session is collapsed by default")
@@ -214,14 +214,14 @@ enum ScreenshotUIChecks {
         let original = fixture.liveSessions.first { $0.id == "live-vite" }!
         let nowEmpty = AgentSession(id: original.id, kind: original.kind, sessionID: original.sessionID, agentPID: original.agentPID, projectPath: original.projectPath, startedSeconds: original.startedSeconds, state: original.state, processes: [])
         defaults.receive(AttributedSnapshot(liveSessions: [nowEmpty], leftoverSessions: [], otherServers: [], all: []))
-        precondition(defaults.rows.contains { if case .session(let session, let expanded, _) = $0 { return session.id == original.id && !expanded }; return false },
+        precondition(defaults.rows.contains { if case .session(let session, let expanded, _, _) = $0 { return session.id == original.id && !expanded }; return false },
                      "Automatic disclosure follows the current session when the user has made no choice")
         let quiet = fixture.liveSessions.first { $0.id == "live-codex" }!
         let nowLeftover = AgentSession(id: quiet.id, kind: quiet.kind, sessionID: quiet.sessionID, agentPID: nil, projectPath: quiet.projectPath,
                                        startedSeconds: quiet.startedSeconds, state: .ended, processes: quiet.processes)
         defaults.receive(AttributedSnapshot(liveSessions: [quiet], leftoverSessions: [], otherServers: [], all: []))
         defaults.receive(AttributedSnapshot(liveSessions: [], leftoverSessions: [nowLeftover], otherServers: [], all: []))
-        precondition(defaults.rows.contains { if case .session(let session, true, true) = $0 { return session.id == quiet.id }; return false },
+        precondition(defaults.rows.contains { if case .session(let session, true, true, _) = $0 { return session.id == quiet.id }; return false },
                      "A previously auto-collapsed session expands when it becomes a leftover")
         controller.activateRow(sessionRow("live-codex"))
         precondition(processIDs().contains(91_004))

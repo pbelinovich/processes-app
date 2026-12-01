@@ -4,8 +4,8 @@ import AppKit
 @MainActor
 enum ProcessRow {
     case leftovers(Int)
-    case session(AgentSession, Bool, Bool)
-    case process(AttributedProcess, AgentSession?)
+    case session(AgentSession, Bool, Bool, age: String)
+    case process(AttributedProcess, leftover: Bool, stopping: Bool)
     case details(AttributedProcess, Bool)
     case message(String)
     case other(Int, Bool)
@@ -14,6 +14,72 @@ enum ProcessRow {
     case taskSection(Int)
     case task(TaskRowModel, Bool)
     case taskDetails(TaskRowModel, Bool)
+
+    enum Identity: Equatable {
+        case leftovers, session(String), process(pid_t), details(pid_t), message, other, gap
+        case notice(String, String?), taskSection, task(String), taskDetails(String)
+    }
+
+    var identity: Identity {
+        switch self {
+        case .leftovers: .leftovers
+        case .session(let session, _, _, _): .session(session.id)
+        case .process(let item, _, _): .process(item.id)
+        case .details(let item, _): .details(item.id)
+        case .message: .message
+        case .other: .other
+        case .gap: .gap
+        case .notice(let text, let button, _): .notice(text, button)
+        case .taskSection: .taskSection
+        case .task(let model, _): .task(model.task.id)
+        case .taskDetails(let model, _): .taskDetails(model.task.id)
+        }
+    }
+
+    /// Identities have already been matched. Preserve rows whose presentation and actions are unchanged.
+    func hasSameContent(as other: Self) -> Bool {
+        switch (self, other) {
+        case (.leftovers(let lhs), .leftovers(let rhs)), (.taskSection(let lhs), .taskSection(let rhs)):
+            lhs == rhs
+        case (.message(let lhs), .message(let rhs)):
+            lhs == rhs
+        case (.other(let lhsCount, let lhsExpanded), .other(let rhsCount, let rhsExpanded)):
+            lhsCount == rhsCount && lhsExpanded == rhsExpanded
+        case (.gap, .gap), (.notice, .notice):
+            true
+        case (.session(let lhs, let lhsExpanded, let lhsLeftover, let lhsAge),
+              .session(let rhs, let rhsExpanded, let rhsLeftover, let rhsAge)):
+            lhsExpanded == rhsExpanded && lhsLeftover == rhsLeftover && lhsAge == rhsAge &&
+                lhs.kind == rhs.kind && lhs.uiProjectName == rhs.uiProjectName &&
+                (lhs.state == .active) == (rhs.state == .active) && lhs.state.uiSuffix == rhs.state.uiSuffix &&
+                lhs.processes.contains { $0.depth == 0 } == rhs.processes.contains { $0.depth == 0 } &&
+                Self.sameEntries(lhs.uiMCPProcesses.map(\.entry), rhs.uiMCPProcesses.map(\.entry), descriptions: true)
+        case (.process(let lhs, let lhsLeftover, let lhsStopping), .process(let rhs, let rhsLeftover, let rhsStopping)):
+            lhsLeftover == rhsLeftover && lhsStopping == rhsStopping && lhs.role == rhs.role &&
+                lhs.entry.name == rhs.entry.name && lhs.entry.command == rhs.entry.command &&
+                lhs.entry.listeningPorts == rhs.entry.listeningPorts &&
+                (lhs.entry.residentBytes == rhs.entry.residentBytes || lhs.entry.memoryLabel == rhs.entry.memoryLabel) &&
+                Self.sameEntries(lhs.tree, rhs.tree)
+        case (.details(let lhs, let lhsFull), .details(let rhs, let rhsFull)):
+            lhsFull == rhsFull && lhs.entry.command == rhs.entry.command &&
+                lhs.entry.workingDirectory == rhs.entry.workingDirectory &&
+                lhs.entry.listeningPorts == rhs.entry.listeningPorts &&
+                Self.sameEntries(lhs.tree, rhs.tree, descriptions: true)
+        case (.task(let lhs, let lhsExpanded), .task(let rhs, let rhsExpanded)):
+            lhsExpanded == rhsExpanded && lhs.task == rhs.task && lhs.status == rhs.status &&
+                lhs.nextRun == rhs.nextRun && lhs.lastAttempt?.summary == rhs.lastAttempt?.summary
+        case (.taskDetails(let lhs, let lhsFull), .taskDetails(let rhs, let rhsFull)):
+            lhsFull == rhsFull && lhs == rhs
+        default: false
+        }
+    }
+
+    private static func sameEntries(_ lhs: [ProcessEntry], _ rhs: [ProcessEntry], descriptions: Bool = false) -> Bool {
+        lhs.count == rhs.count && zip(lhs, rhs).allSatisfy { old, new in
+            ProcessBirth(old) == ProcessBirth(new) && old.parentPID == new.parentPID &&
+                (!descriptions || (old.name == new.name && old.command == new.command))
+        }
+    }
 
     var height: CGFloat {
         switch self {
@@ -30,6 +96,20 @@ enum ProcessRow {
         }
     }
 
+}
+
+private struct ProcessBirth: Hashable {
+    let pid: pid_t
+    let uid: uid_t
+    let seconds: UInt64
+    let microseconds: UInt64
+
+    init(_ entry: ProcessEntry) {
+        pid = entry.pid
+        uid = entry.uid
+        seconds = entry.startedSeconds
+        microseconds = entry.startedMicroseconds
+    }
 }
 
 @MainActor
@@ -456,85 +536,124 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         search.placeholderString = tabs.selectedSegment == Self.tasksTab ? "Name, command, or folder" : "Name, port, project, or PID"
     }
 
-    private func matches(_ entry: ProcessEntry, project: String = "") -> Bool {
-        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func matches(_ entry: ProcessEntry, query: String, project: String = "") -> Bool {
         return query.isEmpty || [entry.displayName, entry.name, entry.command, entry.workingDirectory, String(entry.pid), project, projectByPID?[entry.pid] ?? ""]
             .contains { $0.localizedCaseInsensitiveContains(query) }
             || entry.listeningPorts.contains { $0.localizedCaseInsensitiveContains(query) }
     }
 
-    private func matchingProcesses(_ session: AgentSession) -> [AttributedProcess] {
-        session.processes.filter { $0.depth == 0 && matches($0.entry, project: session.projectPath + " " + session.kind.displayName) }
+    private func matchingProcesses(_ session: AgentSession, query: String) -> [AttributedProcess] {
+        session.processes.filter { $0.depth == 0 && matches($0.entry, query: query, project: session.projectPath + " " + session.kind.displayName) }
     }
 
     private func rebuildRows() {
         guard panelIsOpen else { return }
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if !query.isEmpty, tabs.selectedSegment != Self.tasksTab, projectByPID == nil { indexProjects() }
-        rows = []
-        func appendProcess(_ item: AttributedProcess, session: AgentSession?) {
-            rows.append(.process(item, session))
-            if expandedProcess == item.id { rows.append(.details(item, fullCommand)) }
+        var nextRows: [ProcessRow] = []
+        var processCount = 0
+        let now = Int(Date().timeIntervalSince1970)
+        func appendProcess(_ item: AttributedProcess, leftover: Bool = false) {
+            nextRows.append(.process(item, leftover: leftover, stopping: stoppingPIDs.contains(item.id)))
+            if expandedProcess == item.id { nextRows.append(.details(item, fullCommand)) }
         }
-        func appendSession(_ session: AgentSession, leftover: Bool) {
-            let items = matchingProcesses(session)
-            let projectMatches = (session.projectPath + " " + session.kind.displayName).localizedCaseInsensitiveContains(query)
-            guard query.isEmpty || !items.isEmpty || projectMatches else { return }
-            if let last = rows.last {
+        func appendSession(_ session: AgentSession, items: [AttributedProcess], leftover: Bool) {
+            guard query.isEmpty || !items.isEmpty ||
+                (session.projectPath + " " + session.kind.displayName).localizedCaseInsensitiveContains(query) else { return }
+            if let last = nextRows.last {
                 switch last {
                 case .leftovers, .message: break
-                default: rows.append(.gap)
+                default: nextRows.append(.gap)
                 }
             }
             let expanded = query.isEmpty ? (expandedSessions[session.id] ?? (leftover || session.uiPriority == 2)) : (searchDisclosure[session.id] ?? true)
-            rows.append(.session(session, expanded, leftover))
+            let age = ProcessEntry.durationLabel(seconds: max(0, now - Int(session.startedSeconds)))
+            nextRows.append(.session(session, expanded, leftover, age: age))
             if expanded {
                 let ordered = items.enumerated().sorted {
                     let l = $0.element.role == .mcp, r = $1.element.role == .mcp
                     return l == r ? $0.offset < $1.offset : !l
                 }.map(\.element)
-                for item in ordered { appendProcess(item, session: session) }
+                for item in ordered { appendProcess(item, leftover: leftover) }
             }
         }
         if tabs.selectedSegment == Self.tasksTab {
-            appendTaskRows(query: query)
+            appendTaskRows(query: query, rows: &nextRows)
         } else if tabs.selectedSegment == 1 {
-            for entry in snapshot.all.filter({ matches($0) }).sorted(by: {
+            let matching = snapshot.all.filter { matches($0, query: query) }
+            processCount = matching.count
+            for entry in matching.sorted(by: {
                 let l = $0.residentBytes ?? 0, r = $1.residentBytes ?? 0
                 return l == r ? $0.pid < $1.pid : l > r
             }) {
-                appendProcess(AttributedProcess(entry: entry, role: entry.listeningPorts.isEmpty ? .other : .server, depth: 0, tree: [entry]), session: nil)
+                appendProcess(AttributedProcess(entry: entry, role: entry.listeningPorts.isEmpty ? .other : .server, depth: 0, tree: [entry]))
             }
         } else {
-            let count = snapshot.leftoverSessions.reduce(0) { $0 + matchingProcesses($1).count }
+            let leftovers = snapshot.leftoverSessions.map { ($0, matchingProcesses($0, query: query)) }
+            let count = leftovers.reduce(0) { $0 + $1.1.count }
             if count > 0 {
-                rows.append(.leftovers(count))
-                for session in snapshot.leftoverSessions where !matchingProcesses(session).isEmpty { appendSession(session, leftover: true) }
+                nextRows.append(.leftovers(count))
+                for (session, items) in leftovers where !items.isEmpty { appendSession(session, items: items, leftover: true) }
             } else if query.isEmpty && snapshot.leftoverCount == 0 {
-                rows.append(.message("No processes left behind by agents ✓"))
+                nextRows.append(.message("No processes left behind by agents ✓"))
             }
             let ordered = snapshot.liveSessions.enumerated().sorted {
                 let l = $0.element.uiPriority, r = $1.element.uiPriority
                 return l == r ? $0.offset < $1.offset : l > r
             }.map(\.element)
-            for session in ordered { appendSession(session, leftover: false) }
-            let other = snapshot.otherServers.filter { matches($0.entry) }
+            for session in ordered { appendSession(session, items: matchingProcesses(session, query: query), leftover: false) }
+            let other = snapshot.otherServers.filter { matches($0.entry, query: query) }
             if !other.isEmpty {
-                if !rows.isEmpty { rows.append(.gap) }
+                if !nextRows.isEmpty { nextRows.append(.gap) }
                 let expanded = query.isEmpty ? otherExpanded : (searchOtherExpanded ?? true)
-                rows.append(.other(other.count, expanded))
-                if expanded { for item in other { appendProcess(item, session: nil) } }
+                nextRows.append(.other(other.count, expanded))
+                if expanded { for item in other { appendProcess(item) } }
             }
         }
-        if rows.isEmpty { rows = [.message("No results found")] }
-        status.stringValue = statusMessage ?? (tabs.selectedSegment == Self.tasksTab ? taskStatusLine
+        if nextRows.isEmpty { nextRows = [.message("No results found")] }
+        let text = statusMessage ?? (tabs.selectedSegment == Self.tasksTab ? taskStatusLine
             : tabs.selectedSegment == 1
-            ? "Processes: \(snapshot.all.filter { matches($0) }.count) · RSS · every 3 s"
+            ? "Processes: \(processCount) · RSS · every 3 s"
             : "Sessions: \(snapshot.liveSessions.count) · left behind: \(snapshot.leftoverCount) · every 3 s")
-        status.toolTip = stopErrors ?? status.stringValue
-        table.reloadData()
+        if status.stringValue != text { status.stringValue = text }
+        let tooltip = stopErrors ?? text
+        if status.toolTip != tooltip { status.toolTip = tooltip }
+        applyRows(nextRows)
         updateTaskTicker()
-        resizeForRows()
+    }
+
+    private func applyRows(_ nextRows: [ProcessRow]) {
+        let changes = nextRows.map(\.identity).difference(from: rows.map(\.identity))
+        var removed = IndexSet()
+        var inserted = IndexSet()
+        for change in changes {
+            switch change {
+            case .remove(let index, _, _): removed.insert(index)
+            case .insert(let index, _, _): inserted.insert(index)
+            }
+        }
+        var changed = IndexSet()
+        var changedHeights = IndexSet()
+        let previousIndices = rows.indices.lazy.filter { !removed.contains($0) }
+        let nextIndices = nextRows.indices.lazy.filter { !inserted.contains($0) }
+        for (oldIndex, newIndex) in zip(previousIndices, nextIndices) {
+            let old = rows[oldIndex], new = nextRows[newIndex]
+            guard !old.hasSameContent(as: new) else { continue }
+            changed.insert(newIndex)
+            if old.height != new.height { changedHeights.insert(newIndex) }
+        }
+        guard !changes.isEmpty || !changed.isEmpty else { return }
+
+        rows = nextRows
+        if !changes.isEmpty {
+            table.beginUpdates()
+            if !removed.isEmpty { table.removeRows(at: removed, withAnimation: []) }
+            if !inserted.isEmpty { table.insertRows(at: inserted, withAnimation: []) }
+            table.endUpdates()
+        }
+        if !changedHeights.isEmpty { table.noteHeightOfRows(withIndexesChanged: changedHeights) }
+        if !changed.isEmpty { table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0)) }
+        if !changes.isEmpty || !changedHeights.isEmpty { resizeForRows() }
     }
 
     private func resizeForRows() {
@@ -552,10 +671,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         switch rows[row] {
-        case .process(let item, let session):
+        case .process(let item, let leftover, let stopping):
             let cell = tableView.makeView(withIdentifier: .init("process"), owner: self) as? ProcessCell ?? ProcessCell()
             cell.identifier = .init("process")
-            cell.configure(item, session: session, stopping: stoppingPIDs.contains(item.id))
+            cell.configure(item, leftover: leftover, stopping: stopping)
             cell.onStop = { [weak self] in self?.stopItems([item]) }
             cell.onDetails = { [weak self] in self?.toggleProcess(item.id) }
             return cell
@@ -566,8 +685,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             return cell
         case .leftovers(let count):
             return UISectionCell(title: "⚠ Left behind by agents (\(count))", buttonTitle: "Stop all") { [weak self] in self?.confirmStopAll() }
-        case .session(let session, let expanded, let leftover):
-            return SessionHeaderCell(session: session, expanded: expanded, leftover: leftover)
+        case .session(let session, let expanded, let leftover, let age):
+            return SessionHeaderCell(session: session, expanded: expanded, leftover: leftover, age: age)
         case .message(let text):
             return UISectionCell(title: text, success: text.contains("✓"))
         case .other(let count, let expanded):
@@ -603,12 +722,12 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             if search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { otherExpanded = !expanded }
             else { searchOtherExpanded = !expanded }
             rebuildRows()
-        case .session(let session, let expanded, _):
+        case .session(let session, let expanded, _, _):
             guard session.processes.contains(where: { $0.depth == 0 }) else { return }
             if search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { expandedSessions[session.id] = !expanded }
             else { searchDisclosure[session.id] = !expanded }
             rebuildRows()
-        case .process(let item, _): toggleProcess(item.id)
+        case .process(let item, _, _): toggleProcess(item.id)
         case .task(let model, _): toggleTask(model.task.id)
         default: break
         }
@@ -666,20 +785,6 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         statusMessage = "Checking confirmed leftovers…"
         stopErrors = nil
         rebuildRows()
-    }
-
-    private struct ProcessBirth: Hashable {
-        let pid: pid_t
-        let uid: uid_t
-        let seconds: UInt64
-        let microseconds: UInt64
-
-        init(_ entry: ProcessEntry) {
-            pid = entry.pid
-            uid = entry.uid
-            seconds = entry.startedSeconds
-            microseconds = entry.startedMicroseconds
-        }
     }
 
     func stopItems(_ items: [AttributedProcess]) {
@@ -767,7 +872,7 @@ func uiProcessCount(_ count: Int) -> String {
 // MARK: Background tasks tab
 
 extension ProcessListController {
-    func appendTaskRows(query: String) {
+    private func appendTaskRows(query: String, rows: inout [ProcessRow]) {
         guard let scheduler else { rows.append(.message("Background tasks are not available")); return }
         if let error = scheduler.configError {
             let copy = error.backup.map { " A copy is at \(($0 as NSString).abbreviatingWithTildeInPath)." } ?? ""

@@ -244,11 +244,52 @@ enum RefreshChecks {
     }
 
     @MainActor
+    private static func checkRowUpdates() {
+        let first = UIFixtures.entry(91_110, "unchanged", memory: 64)
+        var second = UIFixtures.entry(91_111, "changes", memory: 8)
+        func snapshot(_ entries: [ProcessEntry]) -> AttributedSnapshot {
+            AttributedSnapshot(liveSessions: [], leftoverSessions: [], otherServers: [], all: entries)
+        }
+        let controller = ProcessListController()
+        controller.selectTab(1)
+        controller.receive(snapshot([first, second]))
+        controller.showCachedRows()
+        let window = NSWindow(contentViewController: controller)
+        window.setContentSize(controller.preferredContentSize)
+        controller.view.layoutSubtreeIfNeeded()
+        controller.table.layoutSubtreeIfNeeded()
+        let table = controller.table
+        let stable = table.view(atColumn: 0, row: 0, makeIfNecessary: true) as! ProcessCell
+        controller.receive(snapshot([first, second]))
+        precondition(table.view(atColumn: 0, row: 0, makeIfNecessary: true) === stable, "An identical snapshot keeps the displayed cell")
+
+        second.residentBytes = 16 * 1_048_576
+        controller.receive(snapshot([first, second]))
+        let updated = table.view(atColumn: 0, row: 1, makeIfNecessary: true) as! ProcessCell
+        precondition(updated.memoryLabel.stringValue == "16 MB", "A changed row receives its new value")
+        precondition(table.view(atColumn: 0, row: 0, makeIfNecessary: true) === stable, "Updating one row must preserve its unchanged neighbor")
+
+        let inserted = UIFixtures.entry(91_112, "new-high-rss", memory: 96)
+        controller.receive(snapshot([first, second, inserted]))
+        precondition(table.numberOfRows == 3 && table.view(atColumn: 0, row: 1, makeIfNecessary: true) === stable,
+                     "An insertion keeps existing rows even when their indexes move")
+
+        controller.setQuery("fixture-no-matches")
+        let message = table.view(atColumn: 0, row: 0, makeIfNecessary: true)
+        controller.receive(snapshot([second]))
+        precondition(message != nil && table.view(atColumn: 0, row: 0, makeIfNecessary: true) === message,
+                     "Changes outside the search results leave the visible message in place")
+        precondition(!window.isVisible)
+        print("PASS: identical and filtered snapshots preserve cells; changed and inserted rows update locally")
+    }
+
+    @MainActor
     static func main() async throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         try await checkCoalescing()
         try await checkConfirmedStops()
+        checkRowUpdates()
         try await checkSleepCadence()
         try await checkSleepToggleDuringRead()
         try await checkExternalSleepChanges()
@@ -267,7 +308,7 @@ enum RefreshChecks {
 
         func representedChild() -> AttributedProcess? {
             controller.rows.compactMap { row -> AttributedProcess? in
-                if case .process(let item, _) = row, item.id == child.processIdentifier { return item }
+                if case .process(let item, _, _) = row, item.id == child.processIdentifier { return item }
                 return nil
             }.first
         }

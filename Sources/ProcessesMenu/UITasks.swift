@@ -1,7 +1,7 @@
 import AppKit
 
 /// What one task row shows, captured from the scheduler at rebuild time.
-struct TaskRowModel {
+struct TaskRowModel: Equatable {
     let task: TaskDefinition
     let status: TaskDisplayStatus
     let nextRun: Date?
@@ -13,6 +13,7 @@ struct TaskRowModel {
     let hasLiveOutput: Bool
     /// Log for the output shown in the expanded details.
     let logPath: String?
+    let logAvailable: Bool
 
     @MainActor
     init(_ task: TaskDefinition, scheduler: TaskScheduler, expanded: Bool, completedTail: (RunRecord) -> [String]) {
@@ -26,7 +27,9 @@ struct TaskRowModel {
         let liveTail = expanded ? scheduler.tail(task.id, lines: TaskDetailsCell.tailLines) : nil
         let completedRun = expanded && liveTail == nil ? history.last { $0.logPath != nil } : nil
         hasLiveOutput = liveTail != nil
-        logPath = hasLiveOutput ? runtime?.current?.logPath : completedRun?.logPath
+        let path = hasLiveOutput ? runtime?.current?.logPath : completedRun?.logPath
+        logPath = path
+        logAvailable = path.map { FileManager.default.fileExists(atPath: $0) } ?? false
         commandText = expanded ? TaskDetailsCell.commandText(task) : ""
         tail = liveTail ?? completedRun.map(completedTail) ?? []
     }
@@ -276,7 +279,7 @@ final class TaskDetailsCell: NSTableCellView {
             primary.attributedTitle = NSAttributedString(string: "Stop", attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.systemRed])
         }
         let log = PointerButton(title: "Open log", target: self, action: #selector(openLog))
-        log.isEnabled = model.logPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        log.isEnabled = model.logAvailable
         let finder = PointerButton(title: "Show in Finder", target: self, action: #selector(revealLog))
         finder.isEnabled = log.isEnabled
         let edit = PointerButton(title: "Edit…", target: self, action: #selector(edit))
