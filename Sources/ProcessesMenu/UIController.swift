@@ -304,10 +304,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             return
         }
         guard sleepVerificationTimer == nil else { return }
-        let timer = Timer(timeInterval: sleepVerificationInterval, repeats: true) { [weak self] timer in
-            MainActor.assumeIsolated {
-                if let self { self.refreshSleepState() } else { timer.invalidate() }
-            }
+        let timer = Timer(timeInterval: sleepVerificationInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshSleepState() }
         }
         timer.tolerance = sleepVerificationInterval / 6
         RunLoop.main.add(timer, forMode: .common)
