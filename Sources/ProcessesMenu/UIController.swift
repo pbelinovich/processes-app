@@ -51,6 +51,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var expandedTask: String?
     private var fullTaskHistory = false
     private var taskTicker: Timer?
+    private var completedTaskTails: [String: (runID: String, path: String, lines: [String])] = [:]
     private let status = NSTextField(labelWithString: "Loading…")
     private let scroll = NSScrollView()
     let systemSummary = SystemSummaryView()
@@ -472,6 +473,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         status.toolTip = stopErrors ?? status.stringValue
         table.reloadData()
         updateTaskTicker()
+        resizeForRows()
+    }
+
+    private func resizeForRows() {
         let height = min(688, max(368, 152 + rows.reduce(CGFloat.zero) { $0 + $1.height }))
         let size = NSSize(width: 560, height: height)
         if preferredContentSize != size {
@@ -667,6 +672,10 @@ extension ProcessListController {
                 self?.rebuildRows()
             })
         }
+        if !completedTaskTails.isEmpty {
+            let taskIDs = Set(scheduler.tasks.map(\.id))
+            completedTaskTails = completedTaskTails.filter { taskIDs.contains($0.key) }
+        }
         let tasks = scheduler.tasks.filter { task in
             query.isEmpty || [task.name, task.executable, task.script, task.workingDirectory, task.arguments.joined(separator: " ")]
                 .contains { $0.localizedCaseInsensitiveContains(query) }
@@ -679,10 +688,20 @@ extension ProcessListController {
         }
         for task in tasks {
             let expanded = expandedTask == task.id
-            let model = TaskRowModel(task, scheduler: scheduler, withTail: expanded)
+            let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded) { run in
+                completedTail(for: task.id, run: run)
+            }
             rows.append(.task(model, expanded))
             if expanded { rows.append(.taskDetails(model, fullTaskHistory)) }
         }
+    }
+
+    private func completedTail(for taskID: String, run: RunRecord) -> [String] {
+        guard let path = run.logPath else { return [] }
+        if let cached = completedTaskTails[taskID], cached.runID == run.id, cached.path == path { return cached.lines }
+        guard let lines = TaskFormat.tail(of: path, lines: TaskDetailsCell.tailLines) else { return [] }
+        completedTaskTails[taskID] = (run.id, path, lines)
+        return lines
     }
 
     var panelIsOpenForTasks: Bool { panelIsOpen && tabs.selectedSegment == Self.tasksTab }
@@ -707,18 +726,49 @@ extension ProcessListController {
         rebuildRows()
     }
 
-    /// Elapsed time and live output tick once a second while the tab is visible and something runs.
+    /// Elapsed time and live output tick once a second while the tab shows a running task.
     func updateTaskTicker() {
-        let needed = panelIsOpenForTasks && (scheduler.map { s in s.tasks.contains { s.isActive($0.id) } } ?? false)
+        let needed = panelIsOpenForTasks && rows.contains {
+            guard case .task(let model, _) = $0, case .running = model.status else { return false }
+            return true
+        }
         if needed, taskTicker == nil {
             let ticker = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.rebuildRows() }
+                Task { @MainActor in self?.tickTasks() }
             }
             RunLoop.main.add(ticker, forMode: .common)
             taskTicker = ticker
         } else if !needed {
             taskTicker?.invalidate()
             taskTicker = nil
+        }
+    }
+
+    func tickTasks(now: Date = Date()) {
+        guard panelIsOpenForTasks, let scheduler else { return }
+        let visible = table.rows(in: table.visibleRect)
+        guard visible.location != NSNotFound else { return }
+        var changedHeights = IndexSet()
+        for row in visible.location..<NSMaxRange(visible) where rows.indices.contains(row) {
+            switch rows[row] {
+            case .task(let model, _):
+                let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? TaskCell
+                cell?.updateElapsedTime(model, now: now)
+            case .taskDetails(var model, let full):
+                guard case .running = model.status,
+                      let tail = scheduler.tail(model.task.id, lines: TaskDetailsCell.tailLines),
+                      tail != model.tail else { continue }
+                if tail.count != model.tail.count { changedHeights.insert(row) }
+                model.tail = tail
+                rows[row] = .taskDetails(model, full)
+                let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? TaskDetailsCell
+                cell?.updateTail(tail)
+            default: break
+            }
+        }
+        if !changedHeights.isEmpty {
+            table.noteHeightOfRows(withIndexesChanged: changedHeights)
+            resizeForRows()
         }
     }
 

@@ -22,10 +22,10 @@ enum TaskUIChecks {
         }
 
         var index = 0
-        func controller(dark: Bool, login: Bool = true) throws -> (ProcessListController, NSWindow) {
+        func controller(dark: Bool, login: Bool = true, run: FixtureRun = FixtureRun()) throws -> (ProcessListController, NSWindow) {
             index += 1
             let controller = ProcessListController()
-            controller.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("store-\(index)"))
+            controller.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("store-\(index)"), run: run)
             controller.loginItemEnabled = { login }
             let window = NSWindow(contentViewController: controller)
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -70,7 +70,8 @@ enum TaskUIChecks {
         }
 
         // Interactions and states.
-        let (list, window) = try controller(dark: true, login: false)
+        let run = FixtureRun()
+        let (list, window) = try controller(dark: true, login: false, run: run)
         layout(list, window)
         precondition(list.openAtLogin.state == .off && list.openAtLogin.title == "Open at login", "login checkbox reflects the system state")
         precondition(!list.openAtLogin.frame.intersects(list.preventSleep.frame) && list.view.bounds.contains(list.openAtLogin.frame)
@@ -105,6 +106,40 @@ enum TaskUIChecks {
                      "details offer stop, edit, log, Finder and delete: \(titles)")
         layout(list, window)
         try cache(list.view, name: "task-running-dark")
+
+        let runningRow = taskRow(list, "sync")
+        list.table.scrollRowToVisible(runningRow)
+        let runningCell = list.table.view(atColumn: 0, row: runningRow, makeIfNecessary: true) as! TaskCell
+        guard case .running(let startedAt) = syncModel.status else { fatalError() }
+        list.tickTasks(now: startedAt.addingTimeInterval(61))
+        precondition(runningCell.statusLabel.stringValue == "Running · 1:01"
+                     && list.table.view(atColumn: 0, row: runningRow, makeIfNecessary: false) === runningCell,
+                     "The elapsed label changes on the existing row")
+
+        list.table.scrollRowToVisible(detailIndex)
+        let liveCell = list.table.view(atColumn: 0, row: detailIndex, makeIfNecessary: true) as! TaskDetailsCell
+        let newTail = Array(repeating: "new fixture output", count: syncModel.tail.count)
+        run.replaceTail(newTail)
+        list.tickTasks()
+        precondition(liveCell.subviews.contains { ($0 as? NSTextField)?.stringValue == newTail.joined(separator: "\n") }
+                     && list.table.view(atColumn: 0, row: detailIndex, makeIfNecessary: false) === liveCell,
+                     "Live output updates the existing details cell when the tail changes")
+        let previousHeight = list.rows[detailIndex].height
+        run.replaceTail(newTail + ["One more line"])
+        list.tickTasks()
+        precondition(list.rows[detailIndex].height == previousHeight + 14, "A new output line grows only its details row")
+
+        list.activateRow(taskRow(list, "report"))
+        let completedDetail = taskRow(list, "report") + 1
+        guard case .taskDetails(let originalReport, _) = list.rows[completedDetail],
+              let reportLog = originalReport.logPath else { fatalError() }
+        precondition(!originalReport.tail.isEmpty)
+        try Data("Changed fixture log contents\n".utf8).write(to: URL(fileURLWithPath: reportLog))
+        list.tasksDidChange()
+        list.tickTasks()
+        guard case .taskDetails(let cachedReport, _) = list.rows[completedDetail] else { fatalError() }
+        precondition(cachedReport.tail == originalReport.tail, "A finished run's immutable log tail is cached across redraws")
+
         list.activateRow(taskRow(list, "backup"))
         precondition(list.rows.filter { if case .taskDetails = $0 { return true }; return false }.count == 1, "only one task expands at a time")
         guard case .taskDetails(let backupModel, _) = list.rows[taskRow(list, "backup") + 1] else { fatalError() }

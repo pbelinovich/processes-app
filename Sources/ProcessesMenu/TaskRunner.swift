@@ -142,6 +142,8 @@ enum TaskTermination {
 /// Appends timestamped lines; stops writing (but keeps draining) at the size limit.
 final class TaskLogWriter: @unchecked Sendable {
     private let lock = NSLock()
+    /// UI tail reads need only the in-memory buffer, even if a file write stalls.
+    private let tailLock = NSLock()
     private var fd: Int32
     private var written = 0
     private let limit: Int
@@ -176,8 +178,10 @@ final class TaskLogWriter: @unchecked Sendable {
     func line(_ text: String, stream: String) {
         lock.lock(); defer { lock.unlock() }
         let clean = text.hasSuffix("\r") ? String(text.dropLast()) : text
-        tailLines.append(clean)
-        if tailLines.count > 200 { tailLines.removeFirst(tailLines.count - 200) }
+        tailLock.withLock {
+            tailLines.append(clean)
+            if tailLines.count > 200 { tailLines.removeFirst(tailLines.count - 200) }
+        }
         if !clean.trimmingCharacters(in: .whitespaces).isEmpty { lastLines[stream] = clean }
         guard !truncated else { return }
         let entry = "\(Self.timestamp()) \(stream) \(clean)\n"
@@ -191,8 +195,7 @@ final class TaskLogWriter: @unchecked Sendable {
     }
 
     func tail(_ count: Int) -> [String] {
-        lock.lock(); defer { lock.unlock() }
-        return Array(tailLines.suffix(count))
+        tailLock.withLock { Array(tailLines.suffix(count)) }
     }
 
     var statusLine: String? {

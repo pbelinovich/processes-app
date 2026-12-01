@@ -7,13 +7,14 @@ struct TaskRowModel {
     let nextRun: Date?
     let lastAttempt: RunRecord?
     let history: [RunRecord]
-    let tail: [String]
+    var tail: [String]
+    let commandText: String
     let running: Bool
     /// The running run's log, else the newest one that exists.
     let logPath: String?
 
     @MainActor
-    init(_ task: TaskDefinition, scheduler: TaskScheduler, withTail: Bool) {
+    init(_ task: TaskDefinition, scheduler: TaskScheduler, expanded: Bool, completedTail: (RunRecord) -> [String]) {
         self.task = task
         status = scheduler.status(task.id)
         nextRun = scheduler.nextRun(task.id)
@@ -21,10 +22,14 @@ struct TaskRowModel {
         history = runtime?.history ?? []
         lastAttempt = runtime?.lastAttempt
         running = scheduler.isActive(task.id)
-        logPath = (running ? runtime?.current?.logPath : nil) ?? runtime?.history.last(where: { $0.logPath != nil })?.logPath
-        if !withTail { tail = [] }
-        else if let live = scheduler.tail(task.id, lines: TaskDetailsCell.tailLines) { tail = live }
-        else { tail = history.last(where: { $0.logPath != nil }).flatMap { TaskFormat.tail(of: $0.logPath!, lines: TaskDetailsCell.tailLines) } ?? [] }
+        let completedRun = expanded ? history.last { $0.logPath != nil } : nil
+        logPath = expanded ? ((running ? runtime?.current?.logPath : nil) ?? completedRun?.logPath) : nil
+        commandText = expanded ? TaskDetailsCell.commandText(task) : ""
+        if expanded {
+            tail = scheduler.tail(task.id, lines: TaskDetailsCell.tailLines) ?? completedRun.map(completedTail) ?? []
+        } else {
+            tail = []
+        }
     }
 }
 
@@ -133,7 +138,7 @@ final class TaskCell: HoverCell {
         if let next = model.nextRun { detail += " · next " + TaskFormat.when(next, now: now) }
         text.append(NSAttributedString(string: detail, attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
         titleLabel.attributedStringValue = text
-        statusLabel.stringValue = TaskFormat.label(model.status, now: now)
+        setStatusText(TaskFormat.label(model.status, now: now), for: model)
         statusLabel.textColor = {
             if case .finished(let record) = model.status, record.status.isFailure { return .systemRed }
             if case .running = model.status { return .systemBlue }
@@ -142,11 +147,23 @@ final class TaskCell: HoverCell {
         toggle.state = task.enabled ? .on : .off
         toggle.toolTip = task.enabled ? "Enabled: runs on schedule. Click to disable." : "Disabled. Click to enable."
         toggle.setAccessibilityLabel("Enable \(task.name)")
-        let summary = model.lastAttempt?.summary.map { "\n" + $0 } ?? ""
-        toolTip = text.string + "\n" + statusLabel.stringValue + summary + "\nClick to " + (expanded ? "collapse" : "show details")
-        setAccessibilityLabel(task.name + ", " + statusLabel.stringValue + (expanded ? ", expanded" : ", collapsed"))
         needsLayout = true
         needsDisplay = true
+    }
+
+    func updateElapsedTime(_ model: TaskRowModel, now: Date) {
+        guard case .running = model.status else { return }
+        let text = TaskFormat.label(model.status, now: now)
+        guard statusLabel.stringValue != text else { return }
+        setStatusText(text, for: model)
+        needsLayout = true
+    }
+
+    private func setStatusText(_ text: String, for model: TaskRowModel) {
+        statusLabel.stringValue = text
+        let summary = model.lastAttempt?.summary.map { "\n" + $0 } ?? ""
+        toolTip = titleLabel.stringValue + "\n" + text + summary + "\nClick to " + (expanded ? "collapse" : "show details")
+        setAccessibilityLabel(model.task.name + ", " + text + (expanded ? ", expanded" : ", collapsed"))
     }
 
     override func layout() {
@@ -184,6 +201,7 @@ final class TaskDetailsCell: NSTableCellView {
     private let delete = PointerButton(title: "Delete…", target: nil, action: nil)
     private let output = NSTextField(wrappingLabelWithString: "")
     private let outputTitle = NSTextField(labelWithString: "")
+    private var tail: [String] = []
     private let historyTitle = NSTextField(labelWithString: "")
     private let historyMore = PointerButton(title: "", target: nil, action: nil)
     private var historyRows: [NSTextField] = []
@@ -203,7 +221,7 @@ final class TaskDetailsCell: NSTableCellView {
     static func fieldValues(_ model: TaskRowModel, now: Date = Date()) -> [(String, String, Bool)] {
         let task = model.task
         var values: [(String, String, Bool)] = [
-            ("Command", commandText(task) + (task.mode == .shell ? "   (via zsh)" : ""), true),
+            ("Command", model.commandText + (task.mode == .shell ? "   (via zsh)" : ""), true),
             ("Folder", task.workingDirectory, false),
             ("Schedule", task.schedule.summary + (task.needsNetwork ? " · needs network" : "") + " · timeout \(task.timeoutMinutes) min"
                 + (task.catchUpLimitHours.map { " · catch up within \($0) h" } ?? ""), false),
@@ -271,20 +289,20 @@ final class TaskDetailsCell: NSTableCellView {
             button.font = .systemFont(ofSize: 11)
             addSubview(button)
         }
-        if !model.tail.isEmpty {
-            outputTitle.stringValue = model.running ? "Output (live)" : "Output of the last run"
-            outputTitle.font = .systemFont(ofSize: 11)
-            outputTitle.textColor = .secondaryLabelColor
-            output.font = Self.mono
-            output.textColor = .secondaryLabelColor
-            output.stringValue = model.tail.joined(separator: "\n")
-            output.maximumNumberOfLines = Self.tailLines
-            output.lineBreakMode = .byTruncatingTail
-            output.cell?.wraps = false
-            output.isSelectable = true
-            addSubview(outputTitle)
-            addSubview(output)
-        }
+        outputTitle.stringValue = model.running ? "Output (live)" : "Output of the last run"
+        outputTitle.font = .systemFont(ofSize: 11)
+        outputTitle.textColor = .secondaryLabelColor
+        output.font = Self.mono
+        output.textColor = .secondaryLabelColor
+        output.maximumNumberOfLines = Self.tailLines
+        output.lineBreakMode = .byTruncatingTail
+        output.cell?.wraps = false
+        output.isSelectable = true
+        outputTitle.isHidden = true
+        output.isHidden = true
+        addSubview(outputTitle)
+        addSubview(output)
+        updateTail(model.tail)
         let visible = Self.visibleHistory(model, full: fullHistory)
         if !visible.isEmpty {
             historyTitle.stringValue = "History (\(model.history.count))"
@@ -318,6 +336,19 @@ final class TaskDetailsCell: NSTableCellView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    func updateTail(_ lines: [String]) {
+        guard tail != lines else { return }
+        let heightChanged = tail.count != lines.count
+        let visibilityChanged = tail.isEmpty != lines.isEmpty
+        tail = lines
+        output.stringValue = lines.joined(separator: "\n")
+        if visibilityChanged {
+            outputTitle.isHidden = lines.isEmpty
+            output.isHidden = lines.isEmpty
+        }
+        if heightChanged { needsLayout = true }
+    }
+
     override func layout() {
         super.layout()
         var y: CGFloat = 6
@@ -336,10 +367,10 @@ final class TaskDetailsCell: NSTableCellView {
         let deleteWidth = max(82, ceil(delete.fittingSize.width))
         delete.frame = NSRect(x: bounds.width - 12 - deleteWidth, y: y, width: deleteWidth, height: 24)
         y += 24 + 8
-        if output.superview != nil {
+        if !tail.isEmpty {
             outputTitle.frame = NSRect(x: 62, y: y, width: 300, height: 16)
             y += 18
-            let height = CGFloat(model.tail.count) * 14
+            let height = CGFloat(tail.count) * 14
             output.frame = NSRect(x: 62, y: y, width: max(0, bounds.width - 74), height: height)
             y += height + 8
         }
