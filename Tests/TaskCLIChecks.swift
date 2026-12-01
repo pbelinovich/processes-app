@@ -241,6 +241,24 @@ enum TaskCLIChecks {
         let secondBytes = try Data(contentsOf: URL(fileURLWithPath: secondBackup))
         expect(repeatedBackup == firstBackup && firstBackup != secondBackup && firstBytes == Data("{broken".utf8)
                && secondBytes == Data("{different damage".utf8), "each distinct damaged snapshot is backed up once, including rapid edits")
+        func refuseReset(_ backup: String?, bytes: Data) throws {
+            do {
+                try store.resetBrokenConfig(backup: backup)
+                fatalError("unsafe reset succeeded")
+            } catch {}
+            if chmod(store.configURL.path, 0o600) != 0 { fatalError("restore readability") }
+            let kept = try Data(contentsOf: store.configURL)
+            expect(kept == bytes, "reset must leave the current file intact")
+        }
+        try refuseReset(secondBackup, bytes: firstBytes)
+        expect(chmod(store.configURL.path, 0) == 0, "make config unreadable")
+        try refuseReset(firstBackup, bytes: firstBytes)
+        try store.write(secondBytes, to: URL(fileURLWithPath: firstBackup!))
+        try refuseReset(firstBackup, bytes: firstBytes)
+        guard case .broken(_, nil) = store.loadConfig() else { fatalError("mismatched backup advertised") }
+        let repaired = try TaskStore.encoder.encode(TaskConfig(tasks: [saved]))
+        try store.write(repaired, to: store.configURL)
+        try refuseReset(firstBackup, bytes: repaired)
         print("PASS: task CLI (help, minimal JSON with defaults, refusals, partial update, locked merge with app edits, enable/disable/remove, list, run request, damaged file untouched, live reload)")
     }
 }

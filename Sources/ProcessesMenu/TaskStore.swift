@@ -73,16 +73,30 @@ struct TaskStore: Sendable {
             return .broken(message: "Could not read tasks.json: \(error.localizedDescription)", backup: nil)
         }
         do {
-            let config = try Self.decoder.decode(TaskConfig.self, from: data)
-            guard config.version == 1 else { throw Failure.unsupportedVersion(config.version) }
-            let ids = config.tasks.map(\.id)
-            guard ids.allSatisfy({ !$0.isEmpty }) else { throw Failure.emptyID }
-            guard Set(ids).count == ids.count else { throw Failure.duplicateIDs }
-            guard config.tasks.allSatisfy({ $0.schedule.isValid }) else { throw Failure.invalidSchedule }
-            guard !config.tasks.contains(where: \.hasEmbeddedNUL) else { throw Failure.embeddedNUL }
-            return .loaded(config)
+            return .loaded(try decodeConfig(data))
         } catch {
             return .broken(message: "tasks.json is damaged: \(Self.describe(error))", backup: backup(data, of: configURL))
+        }
+    }
+
+    private func decodeConfig(_ data: Data) throws -> TaskConfig {
+        let config = try Self.decoder.decode(TaskConfig.self, from: data)
+        guard config.version == 1 else { throw Failure.unsupportedVersion(config.version) }
+        let ids = config.tasks.map(\.id)
+        guard ids.allSatisfy({ !$0.isEmpty }) else { throw Failure.emptyID }
+        guard Set(ids).count == ids.count else { throw Failure.duplicateIDs }
+        guard config.tasks.allSatisfy({ $0.schedule.isValid }) else { throw Failure.invalidSchedule }
+        guard !config.tasks.contains(where: \.hasEmbeddedNUL) else { throw Failure.embeddedNUL }
+        return config
+    }
+
+    func resetBrokenConfig(backup expectedBackup: String?) throws {
+        try withConfigLock {
+            guard let data = try read(configURL),
+                  (try? decodeConfig(data)) == nil else { throw Failure.unsafeReset }
+            let copy = backupURL(for: data, of: configURL)
+            guard copy.path == expectedBackup, (try? read(copy)) == data else { throw Failure.unsafeReset }
+            try save(TaskConfig())
         }
     }
 
@@ -118,14 +132,21 @@ struct TaskStore: Sendable {
 
     func save(_ config: TaskConfig) throws { try write(Self.encoder.encode(config), to: configURL) }
 
-    /// Read-modify-write of tasks.json under an exclusive lock shared by the app and the command line,
-    /// so concurrent edits never overwrite each other. Refuses to touch a damaged file.
-    func modify(now: Date = Date(), _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
+    private func withConfigLock<T>(_ action: () throws -> T) throws -> T {
         try prepareDirectory(directory)
         let fd = open(directory.appendingPathComponent(".tasks.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { flock(fd, LOCK_UN); close(fd) }
         while flock(fd, LOCK_EX) != 0 { guard errno == EINTR else { throw POSIXError(.init(rawValue: errno) ?? .EIO) } }
+        return try action()
+    }
+
+    /// Read-modify-write of tasks.json under the same lock used for reset.
+    func modify(now: Date = Date(), _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
+        try withConfigLock { try modifyLocked(now: now, change) }
+    }
+
+    private func modifyLocked(now: Date, _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
         var config: TaskConfig
         switch loadConfig() {
         case .loaded(let loaded): config = loaded
@@ -257,15 +278,20 @@ struct TaskStore: Sendable {
         }
     }
 
+    private func backupURL(for data: Data, of url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).damaged-\(Self.digest(data))")
+    }
+
     private func backup(_ data: Data, of url: URL) -> String? {
-        let hash = Self.digest(data)
-        let copy = url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).damaged-\(hash)")
-        if FileManager.default.fileExists(atPath: copy.path) { return copy.path }
+        let copy = backupURL(for: data, of: url)
+        if FileManager.default.fileExists(atPath: copy.path) {
+            return (try? read(copy)) == data ? copy.path : nil
+        }
         do {
             try write(data, to: copy, replaceExisting: false)
             return copy.path
         } catch let error as POSIXError where error.code == .EEXIST {
-            return copy.path // Another reader already backed up the same bytes.
+            return (try? read(copy)) == data ? copy.path : nil
         } catch {
             return nil
         }
@@ -297,6 +323,7 @@ struct TaskStore: Sendable {
 
     enum Failure: LocalizedError {
         case unsupportedVersion(Int), duplicateIDs, emptyID, invalidSchedule, embeddedNUL, notRegularFile, damaged(String), unreadableState(String)
+        case unsafeReset
         var errorDescription: String? {
             switch self {
             case .unsupportedVersion(let version): "unsupported version \(version)"
@@ -307,6 +334,7 @@ struct TaskStore: Sendable {
             case .notRegularFile: "expected a regular file"
             case .damaged(let message): message + " Fix or reset it in the app first."
             case .unreadableState(let reason): "Could not read state.json: \(reason). The file was left in place."
+            case .unsafeReset: "Reset requires the same damaged tasks.json and a verified backup. Review the current task list and try again."
             }
         }
     }

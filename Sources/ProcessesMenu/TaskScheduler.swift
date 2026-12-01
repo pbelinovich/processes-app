@@ -438,9 +438,9 @@ final class TaskScheduler {
     }
 
     /// Starts over after a damaged tasks.json; the damaged file was already copied aside.
-    func resetBrokenConfig() throws {
-        guard configError != nil else { return }
-        try store.save(TaskConfig())
+    func resetBrokenConfig(backup: String?) throws {
+        do { try store.resetBrokenConfig(backup: backup) }
+        catch { reloadFromDisk(); throw error }
         configError = nil
         apply(TaskConfig())
     }

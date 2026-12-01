@@ -423,7 +423,7 @@ enum TaskSchedulerChecks {
             expect(scheduler.configError?.backup.map { FileManager.default.fileExists(atPath: $0) } == true, "a copy of the damaged file is kept")
             expect((try? String(contentsOf: store.configURL, encoding: .utf8))?.contains("\"name\"") == true, "the original is not overwritten")
             do { try scheduler.add(task("New", .interval(minutes: 5))); expect(false, "editing a damaged config must fail") } catch {}
-            try scheduler.resetBrokenConfig()
+            try scheduler.resetBrokenConfig(backup: scheduler.configError?.backup)
             try scheduler.add(task("New", .interval(minutes: 5)))
             expect(scheduler.tasks.count == 1, "reset allows editing again")
             var info = stat()
