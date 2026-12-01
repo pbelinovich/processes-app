@@ -120,8 +120,8 @@ enum TaskUIChecks {
             editor.view.layoutSubtreeIfNeeded()
             editorWindow.setContentSize(editor.view.fittingSize)
             editor.view.layoutSubtreeIfNeeded()
-            precondition(editor.preview.stringValue.contains("[0] /usr/bin/rsync") && editor.preview.stringValue.contains("[2] ~/Pictures/")
-                         && editor.preview.stringValue.contains("without administrator rights"), "preview lists argv: \(editor.preview.stringValue)")
+            precondition(editor.preview.string.contains("[0] /usr/bin/rsync") && editor.preview.string.contains("[2] ~/Pictures/")
+                         && editor.preview.string.contains("without administrator rights"), "preview lists argv: \(editor.preview.string)")
             try cache(editor.view, name: dark ? "task-editor-dark" : "task-editor-light")
             withExtendedLifetime(editorWindow) {}
         }
@@ -137,7 +137,22 @@ enum TaskUIChecks {
         precondition(editor.current().validationErrors.contains { $0.contains("secret") }, "tokens refused")
         editor.environment.string = "MODE=fast"
         precondition(editor.current().validationErrors.isEmpty && editor.current().argv() == ["/bin/zsh", "-c", "echo hi"], "shell mode only when chosen")
-        precondition(editor.preview.stringValue.contains("PATH /opt/homebrew/bin"), "default PATH shown")
+        precondition(editor.preview.string.contains("PATH /opt/homebrew/bin"), "default PATH shown")
+        let previewWindow = NSWindow(contentViewController: editor)
+        previewWindow.setContentSize(editor.view.fittingSize)
+        editor.view.layoutSubtreeIfNeeded()
+        let shortHeight = editor.view.fittingSize.height
+        let previewHeight = editor.preview.enclosingScrollView?.frame.height
+        editor.script.string = String(repeating: "echo preview line\n", count: 150) + "echo preview-end"
+        editor.changed()
+        editor.view.layoutSubtreeIfNeeded()
+        let longHeight = editor.view.fittingSize.height
+        precondition(abs(longHeight - shortHeight) < 1, "the form grows from \(shortHeight) to \(longHeight) pt with a long preview")
+        precondition(editor.preview.enclosingScrollView?.hasVerticalScroller == true, "the preview has a vertical scroller")
+        precondition(previewHeight != nil && editor.preview.enclosingScrollView?.frame.height == previewHeight, "the preview viewport stays fixed")
+        precondition(editor.preview.string.contains("echo preview-end"), "the preview includes the end of the script")
+        withExtendedLifetime(previewWindow) {}
+        editor.kind.selectItem(at: 0)
         editor.unit.selectItem(at: 1)
         editor.every.stringValue = String(Int.max)
         editor.changed()

@@ -28,7 +28,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     let limit = NSTextField()
     let path = NSTextField()
     let environment = TaskEditorController.textView()
-    let preview = NSTextField(wrappingLabelWithString: "")
+    let preview = TaskEditorController.textView()
     let errors = NSTextField(wrappingLabelWithString: "")
     private var executableRow: NSGridRow!
     private var argumentsRow: NSGridRow!
@@ -134,8 +134,11 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         name.widthAnchor.constraint(equalToConstant: 380).isActive = true
         path.widthAnchor.constraint(equalToConstant: 380).isActive = true
         preview.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        preview.isEditable = false
         preview.isSelectable = true
-        preview.preferredMaxLayoutWidth = 380
+        preview.drawsBackground = false
+        preview.textContainerInset = .zero
+        preview.textContainer?.lineFragmentPadding = 0
         errors.textColor = .systemRed
         errors.font = .systemFont(ofSize: 11)
         errors.preferredMaxLayoutWidth = 380
@@ -148,6 +151,10 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         let argumentsScroll = scrolled(arguments, height: 54)
         let scriptScroll = scrolled(script, height: 54)
         let environmentScroll = scrolled(environment, height: 40)
+        let previewScroll = scrolled(preview, height: 112)
+        previewScroll.borderType = .noBorder
+        previewScroll.drawsBackground = false
+        preview.delegate = nil
 
         let grid = NSGridView(views: [
             [label("Name"), name],
@@ -166,7 +173,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             [label("PATH"), path],
             [label("Environment"), environmentScroll],
             [NSGridCell.emptyContentView, note("One KEY=value per line. Never put passwords or tokens here: let the command read them from Keychain or a protected file.")],
-            [label("Will run"), preview],
+            [label("Will run"), previewScroll],
             [NSGridCell.emptyContentView, errors]
         ])
         grid.rowSpacing = 8
@@ -179,7 +186,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         intervalRow = grid.row(at: 7)
         timeRow = grid.row(at: 8)
         weekdayRow = grid.row(at: 9)
-        for index in [3, 4, 14] { grid.row(at: index).yPlacement = .top }
+        for index in [3, 4, 14, 16] { grid.row(at: index).yPlacement = .top }
         argumentsRow.cell(at: 0).yPlacement = .top
 
         let cancel = PointerButton(title: "Cancel", target: self, action: #selector(cancel))
@@ -312,7 +319,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         weekdayRow.isHidden = schedule != 2
         limit.isEnabled = limitEnabled.state == .on
         let value = current()
-        preview.stringValue = Self.previewText(value)
+        preview.string = Self.previewText(value)
         errors.stringValue = ""
     }
 
