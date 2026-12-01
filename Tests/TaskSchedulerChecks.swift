@@ -470,7 +470,8 @@ enum TaskSchedulerChecks {
             expect(TaskCLI.run(["ProcessesMenu", "--remove-task", job.id], environment: environment).code == 0, "old task removed")
             expect(TaskCLI.run(["ProcessesMenu", "--add-task", "-"], environment: environment).code == 0, "same id recreated")
             let listing = TaskCLI.run(["ProcessesMenu", "--list-tasks"], environment: environment)
-            expect(listing.code == 0 && !listing.output.contains("lastRun") && !listing.output.contains("\"running\" : true"),
+            let rows = try JSONSerialization.jsonObject(with: Data(listing.output.utf8)) as? [[String: Any]]
+            expect(listing.code == 0 && rows?.first?["lastRun"] == nil && rows?.first?["running"] as? Bool == false,
                    "CLI hides runtime for the former task before scheduler startup")
             let scheduler = makeScheduler(store, launcher, clock)
             expect(launcher.adopted.isEmpty && scheduler.runtime(job.id)?.current == nil && history(scheduler, job.id).isEmpty,

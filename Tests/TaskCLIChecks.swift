@@ -174,11 +174,13 @@ enum TaskCLIChecks {
         scheduler.reloadFromDisk()
         expect(Set(scheduler.tasks.map(\.id)) == ["hello", "app"] && scheduler.runtime("cli") == nil, "removal applied")
 
-        var migration = saved
+        var legacy = saved
+        legacy.creationID = nil
+        var migration = legacy
         migration.id = "legacy"
-        var dot = saved
+        var dot = legacy
         dot.id = "a.b"
-        var underscore = saved
+        var underscore = legacy
         underscore.id = "a_b"
         expect(store.logDirectory(dot.id) != store.logDirectory(underscore.id), "legacy aliases have distinct log directories")
         let legacyLog = store.logsURL.appendingPathComponent("legacy/old.log")
@@ -195,9 +197,9 @@ enum TaskCLIChecks {
         expect(FileManager.default.fileExists(atPath: sharedLog.path) && FileManager.default.fileExists(atPath: migrated.path),
                "removing task ids cannot delete ambiguous or unrelated logs")
 
-        var upper = saved
+        var upper = legacy
         upper.id = "LegacyCase"
-        var lower = saved
+        var lower = legacy
         lower.id = upper.id.lowercased()
         let caseLog = store.logsURL.appendingPathComponent("LegacyCase/case.log")
         try store.write(Data("case".utf8), to: caseLog)
