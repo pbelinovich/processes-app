@@ -440,27 +440,33 @@ enum Attribution {
     }
 }
 
-/// A single validated parent edge per process. Values propagate from the nearest anchor toward its descendants.
+/// The parent graph has one same-owner edge per process. An ancestry match is usable only
+/// if every process on the path to it is no newer than the process being attributed.
 struct ProcessAncestry {
     private let children: [pid_t: [pid_t]]
+    private let births: [pid_t: UInt64]
 
-    init(_ entries: [pid_t: ProcessEntry]) {
+    init(_ entries: [pid_t: ProcessEntry], includeSystemRoot: Bool = false) {
         var children: [pid_t: [pid_t]] = [:]
         for entry in entries.values {
-            guard entry.parentPID > 1, let parent = entries[entry.parentPID],
-                  parent.uid == entry.uid, parent.startedSeconds <= entry.startedSeconds else { continue }
+            guard includeSystemRoot || entry.parentPID > 1,
+                  let parent = entries[entry.parentPID], parent.uid == entry.uid else { continue }
             children[parent.pid, default: []].append(entry.pid)
         }
         self.children = children
+        births = entries.mapValues(\.startedSeconds)
     }
 
     func nearest<Value>(_ anchors: [pid_t: Value]) -> [pid_t: Value] {
         var matches = anchors
-        var pending = Array(anchors.keys)
-        while let parent = pending.popLast(), let match = matches[parent] {
-            for child in children[parent] ?? [] where matches[child] == nil {
-                matches[child] = match
-                pending.append(child)
+        var visited = Set(anchors.keys)
+        var pending = anchors.map { (pid: $0.key, newest: births[$0.key]!, value: $0.value) }
+        while let (parent, newest, value) = pending.popLast() {
+            for child in children[parent] ?? [] where visited.insert(child).inserted {
+                let birth = births[child]!
+                if newest <= birth { matches[child] = value }
+                // Preserve the whole path's cutoff so a younger descendant can still match.
+                pending.append((child, max(newest, birth), value))
             }
         }
         return matches

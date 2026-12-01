@@ -188,7 +188,20 @@ enum AttributionChecks {
         ]
         precondition(Attribution.grouped(cycle).first?.id == 130_002)
         precondition(Attribution.build(from: cycle, now: now).leftoverSessions.first?.processes.first?.id == 130_001)
-        print("PASS: deep iterative ancestry and grouping, preserved subtree and equal-rank wrapper order")
+        // The original cutoff compares every ancestor's birth with the process being attributed.
+        let newerAgent = entry(140_000, "codex", started: 5)
+        let olderBridge = entry(140_001, "sh", parent: newerAgent.pid, started: 2)
+        let newerWorker = entry(140_002, "worker", parent: olderBridge.pid, marker: codex, started: 6)
+        let olderWorker = entry(140_003, "worker", parent: olderBridge.pid, marker: claude, started: 4)
+        let mixedAges = [newerAgent, olderBridge, newerWorker, olderWorker]
+        let ageCutoff = Attribution.build(from: mixedAges, now: now)
+        precondition(ageCutoff.liveSessions.first?.sessionID == codex.sessionID)
+        precondition(ageCutoff.leftoverSessions.first?.sessionID == claude.sessionID)
+        let resolved = ProcessService.resolvingMarkers(mixedAges, candidates: [
+            newerWorker.pid: [claude, codex], olderWorker.pid: [claude, codex]
+        ])
+        precondition(resolved[2].agentMarker == codex && resolved[3].agentMarker == claude)
+        print("PASS: deep iterative ancestry and grouping, preserved subtree order, equal-rank wrapper choices and ancestor birth cutoffs")
     }
 
     static func checkSessionFileCache() throws {

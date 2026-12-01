@@ -101,7 +101,7 @@ enum ProcessService {
         }
         guard !mixedKinds.isEmpty else { return entries }
         let byPID = Dictionary(entries.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
-        let ancestry = ProcessAncestry(byPID)
+        let ancestry = ProcessAncestry(byPID, includeSystemRoot: true)
         let agents = byPID.compactMapValues { entry in
             Attribution.isAgentHelper(entry) ? nil : Attribution.agentKind(entry)
         }
