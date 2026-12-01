@@ -115,6 +115,8 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     var environment: [String: String] = [:]
     /// Persisted by config edits so a later scheduler can pick up the same schedule anchor.
     var scheduleRevision: TaskScheduleRevision? = nil
+    /// Stable across edits to a task. Legacy definitions and their runtime have no creation ID.
+    var creationID: UUID? = nil
 
     static let defaultPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     var effectivePath: String { (path?.isEmpty == false ? path : nil) ?? Self.defaultPath }
@@ -226,7 +228,7 @@ extension Date {
 extension TaskDefinition {
     enum CodingKeys: String, CodingKey {
         case id, name, mode, executable, arguments, script, workingDirectory, schedule, enabled, needsNetwork
-        case timeoutMinutes, catchUpLimitHours, path, environment, scheduleRevision
+        case timeoutMinutes, catchUpLimitHours, path, environment, scheduleRevision, creationID
     }
 
     /// Only name, workingDirectory and schedule are required; everything else has the documented default.
@@ -247,6 +249,7 @@ extension TaskDefinition {
         path = try values.decodeIfPresent(String.self, forKey: .path)
         environment = try values.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
         scheduleRevision = try values.decodeIfPresent(TaskScheduleRevision.self, forKey: .scheduleRevision)
+        creationID = try values.decodeIfPresent(UUID.self, forKey: .creationID)
     }
 }
 
@@ -333,6 +336,7 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
     /// Newest last, at most `historyLimit`.
     var history: [RunRecord] = []
     var scheduleRevisionID: UUID? = nil
+    var creationID: UUID? = nil
 
     static let historyLimit = 50
 

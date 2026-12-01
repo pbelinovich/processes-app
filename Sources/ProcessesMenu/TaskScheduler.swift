@@ -106,11 +106,12 @@ final class TaskScheduler {
     private func activateLoadedState() {
         stateActivated = true
         let ids = Set(config.tasks.map(\.id))
-        store.migrateLogs(for: ids, state: &state)
+        let legacyIDs = Set(config.tasks.filter { $0.creationID == nil }.map(\.id))
+        store.migrateLogs(for: legacyIDs, otherIDs: ids, state: &state)
         let anchor = wholeSecond(now())
         for task in config.tasks {
-            if state.tasks[task.id] == nil {
-                state.tasks[task.id] = TaskRuntimeState(anchor: anchor, scheduleRevisionID: task.scheduleRevision?.id)
+            if state.tasks[task.id] == nil || state.tasks[task.id]?.creationID != task.creationID {
+                state.tasks[task.id] = newRuntime(for: task, anchor: anchor)
             } else {
                 state.tasks[task.id]?.applyScheduleRevision(of: task)
             }
@@ -390,12 +391,15 @@ final class TaskScheduler {
         }
         let old = config
         let ids = Set(updated.tasks.map(\.id))
-        store.migrateLogs(for: ids.union(old.tasks.map(\.id)), state: &state)
+        let legacyIDs = Set((updated.tasks + old.tasks.filter { !ids.contains($0.id) })
+            .filter { $0.creationID == nil }.map(\.id))
+        store.migrateLogs(for: legacyIDs, otherIDs: ids.union(old.tasks.map(\.id)), state: &state)
         config = updated
         let anchor = wholeSecond(now())
         for task in updated.tasks {
-            guard var runtime = state.tasks[task.id] else {
-                state.tasks[task.id] = TaskRuntimeState(anchor: anchor, scheduleRevisionID: task.scheduleRevision?.id)
+            guard var runtime = state.tasks[task.id], runtime.creationID == task.creationID else {
+                detachRun(task.id)
+                state.tasks[task.id] = newRuntime(for: task, anchor: anchor)
                 continue
             }
             let previous = old.tasks.first { $0.id == task.id }
@@ -414,16 +418,23 @@ final class TaskScheduler {
             }
         }
         for id in Set(old.tasks.map(\.id)).subtracting(ids) {
-            pending[id]?.cancel()
-            pending[id] = nil
-            waitingForNetwork.remove(id)
-            running[id]?.stop()
-            running[id] = nil
+            detachRun(id)
             state.tasks[id] = nil
             store.removeLogs(id)
         }
         persist()
         evaluate()
+    }
+
+    private func newRuntime(for task: TaskDefinition, anchor: Date) -> TaskRuntimeState {
+        TaskRuntimeState(anchor: anchor, scheduleRevisionID: task.scheduleRevision?.id, creationID: task.creationID)
+    }
+
+    private func detachRun(_ id: String) {
+        pending[id]?.cancel()
+        pending[id] = nil
+        waitingForNetwork.remove(id)
+        running.removeValue(forKey: id)?.stop()
     }
 
     func runNow(_ id: String) {

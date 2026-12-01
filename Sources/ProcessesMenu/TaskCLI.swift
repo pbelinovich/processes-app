@@ -65,7 +65,7 @@ enum TaskCLI {
                 let removeOffline = command == "--remove-task" && !environment.isAppRunning()
                 _ = try store.modify(now: environment.now) { config in
                     guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw Failure.usage("No task with id \(id).") }
-                    if removeOffline {
+                    if removeOffline, config.tasks[index].creationID == nil {
                         if let (snapshot, warning) = try? store.loadState(), warning == nil {
                             var runtime = snapshot
                             store.migrateLogs(for: [id], otherIDs: Set(config.tasks.map(\.id)), state: &runtime)
@@ -174,6 +174,7 @@ enum TaskCLI {
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
         guard let snapshot else { return result }
         var state = snapshot.tasks[task.id]
+        if state?.creationID != task.creationID { state = nil }
         state?.applyScheduleRevision(of: task)
         if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now(), calendar: environment.calendar) {
             result["nextRun"] = localISO.string(from: next)

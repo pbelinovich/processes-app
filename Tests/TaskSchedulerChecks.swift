@@ -452,6 +452,31 @@ enum TaskSchedulerChecks {
                    "an old revision's slot does not delay the new schedule after a clock change")
         }
 
+        // Recreating a CLI id while the app is offline does not inherit its prior state.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Old task", .interval(minutes: 30))
+            try store.save(TaskConfig(tasks: [job])) // existing definition predates creation IDs
+            var runtime = TaskRuntimeState(anchor: clock.now)
+            runtime.append(RunRecord(id: "old", slot: nil, trigger: .manual, startedAt: clock.now, duration: 2, status: .failed))
+            runtime.current = CurrentRun(runID: "survivor", slot: nil, trigger: .manual, claimedAt: clock.now,
+                                         pid: 31_338, pidStartSeconds: 5, pidStartMicroseconds: 6)
+            try store.save(TaskStateFile(tasks: [job.id: runtime]))
+            var environment = TaskCLI.Environment(store: store, now: { clock.now })
+            var replacement = job
+            replacement.name = "New task"
+            let data = try TaskStore.encoder.encode(replacement)
+            environment.readInput = { _ in data }
+            expect(TaskCLI.run(["ProcessesMenu", "--remove-task", job.id], environment: environment).code == 0, "old task removed")
+            expect(TaskCLI.run(["ProcessesMenu", "--add-task", "-"], environment: environment).code == 0, "same id recreated")
+            let listing = TaskCLI.run(["ProcessesMenu", "--list-tasks"], environment: environment)
+            expect(listing.code == 0 && !listing.output.contains("lastRun") && !listing.output.contains("\"running\" : true"),
+                   "CLI hides runtime for the former task before scheduler startup")
+            let scheduler = makeScheduler(store, launcher, clock)
+            expect(launcher.adopted.isEmpty && scheduler.runtime(job.id)?.current == nil && history(scheduler, job.id).isEmpty,
+                   "the replacement has fresh runtime and never adopts the old run")
+        }
+
         // Decodable but unreasonable runtime values never reach the timer or formatters.
         for damagedAnchor in [true, false] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))

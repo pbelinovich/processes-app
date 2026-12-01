@@ -160,7 +160,9 @@ struct TaskStore: Sendable {
         let effectiveAt = Date(timeIntervalSince1970: floor(now().timeIntervalSince1970))
         for index in config.tasks.indices {
             let task = config.tasks[index]
-            if let old = previous[task.id], old.schedule == task.schedule, old.enabled || !task.enabled {
+            let old = previous[task.id]
+            config.tasks[index].creationID = old == nil ? UUID() : old?.creationID
+            if let old, old.schedule == task.schedule, old.enabled || !task.enabled {
                 config.tasks[index].scheduleRevision = old.scheduleRevision
             } else {
                 config.tasks[index].scheduleRevision = TaskScheduleRevision(effectiveAt: effectiveAt)
