@@ -33,10 +33,20 @@ enum TaskCLI {
         var code: Int32
     }
 
+    static func isInvocation(_ arguments: [String]) -> Bool {
+        arguments.dropFirst().contains { $0.hasPrefix("--") && $0.lowercased().contains("task") }
+    }
+
     static func run(_ arguments: [String], environment: Environment) -> Result {
-        guard let command = arguments.first(where: commands.contains) else { return Result(output: guide, code: 2) }
-        let index = arguments.firstIndex(of: command)!
-        let value = arguments.count > index + 1 ? arguments[index + 1] : nil
+        let options = arguments.dropFirst()
+        guard let command = options.first, commands.contains(command) else {
+            return Result(output: "Unknown task option. See --tasks-help.\n\n" + guide, code: 2)
+        }
+        let needsValue = command != "--tasks-help" && command != "--list-tasks"
+        guard options.count <= (needsValue ? 2 : 1) else {
+            return Result(output: "Unexpected arguments for \(command). See --tasks-help.", code: 2)
+        }
+        let value = options.dropFirst().first
         let store = environment.store
         do {
             switch command {

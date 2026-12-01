@@ -7,7 +7,7 @@ import ServiceManagement
 enum ProcessesMenuApp {
     static func main() {
         let store = TaskStore.standard
-        if CommandLine.arguments.contains(where: TaskCLI.commands.contains) {
+        if TaskCLI.isInvocation(CommandLine.arguments) {
             let result = TaskCLI.run(CommandLine.arguments, environment: TaskCLI.Environment(
                 store: store,
                 isAppRunning: { store.hasScheduler },
