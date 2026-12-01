@@ -436,6 +436,22 @@ enum TaskSchedulerChecks {
             expect(fresh.warning?.contains("damaged") == true && fresh.tasks.count == 1, "damaged state resets with a warning")
         }
 
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let scheduler = makeScheduler(store, launcher, clock)
+            let job = task("New schedule", .interval(minutes: 5))
+            try scheduler.add(job)
+            clock.now = at("2026-12-01 11:05")
+            scheduler.evaluate(); await settle()
+            expect(scheduler.runtime(job.id)?.lastDueAt == clock.now, "old revision consumed its slot")
+            clock.now = at("2026-12-01 10:05")
+            var edited = job
+            edited.schedule = .interval(minutes: 2)
+            try scheduler.update(edited, original: job)
+            expect(scheduler.runtime(job.id)?.lastDueAt == nil && scheduler.nextWake == at("2026-12-01 10:07"),
+                   "an old revision's slot does not delay the new schedule after a clock change")
+        }
+
         // Decodable but unreasonable runtime values never reach the timer or formatters.
         for damagedAnchor in [true, false] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))

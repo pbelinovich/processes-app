@@ -353,6 +353,7 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
     mutating func applyScheduleRevision(of task: TaskDefinition) -> Bool {
         guard let revision = task.scheduleRevision, scheduleRevisionID != revision.id else { return false }
         anchor = revision.effectiveAt
+        lastDueAt = nil
         scheduleRevisionID = revision.id
         return true
     }

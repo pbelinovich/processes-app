@@ -397,7 +397,10 @@ final class TaskScheduler {
             let previous = old.tasks.first { $0.id == task.id }
             // Legacy definitions edited on disk may lack a revision.
             if !runtime.applyScheduleRevision(of: task), let previous,
-               previous.schedule != task.schedule || (!previous.enabled && task.enabled) { runtime.anchor = anchor }
+               previous.schedule != task.schedule || (!previous.enabled && task.enabled) {
+                runtime.anchor = anchor
+                runtime.lastDueAt = nil
+            }
             state.tasks[task.id] = runtime
             guard pending[task.id] != nil, let current = runtime.current, current.trigger != .manual else { continue }
             if !task.enabled {
