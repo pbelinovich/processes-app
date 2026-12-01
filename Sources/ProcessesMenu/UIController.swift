@@ -72,7 +72,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var otherExpanded = false
     private var timer: Timer?
     private var backgroundUpdates = false
-    private let captureSnapshot: @Sendable () async -> AttributedSnapshot
+    private let captureSnapshot: (@Sendable () async -> AttributedSnapshot)?
     private var refreshTask: Task<Void, Never>?
     private var refreshPending = false
     private var stopTask: Task<Void, Never>?
@@ -89,9 +89,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     var onSnapshot: ((AttributedSnapshot) -> Void)?
     var onSleepState: ((Bool?) -> Void)?
 
-    init(captureSnapshot: @escaping @Sendable () async -> AttributedSnapshot = {
-        await Task.detached(priority: .utility) { Attribution.snapshot() }.value
-    }, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil) {
+    init(captureSnapshot: (@Sendable () async -> AttributedSnapshot)? = nil, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil) {
         self.captureSnapshot = captureSnapshot
         self.sleepControl = sleepControl
         self.setIdleSleepAssertion = setIdleSleepAssertion ?? IdleSleepAssertion().setEnabled
@@ -355,10 +353,19 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private func refreshIfNeeded() {
         if panelIsOpen { refreshSystemInformation() }
         guard refreshTask == nil else { return }
+        let badgeOnly = !panelIsOpen && captureSnapshot == nil
         refreshTask = Task { [weak self, captureSnapshot] in
-            let result = await captureSnapshot()
+            let result: AttributedSnapshot
+            if let captureSnapshot {
+                result = await captureSnapshot()
+            } else {
+                result = await Task.detached(priority: .utility) {
+                    badgeOnly ? Attribution.badgeSnapshot() : Attribution.snapshot()
+                }.value
+            }
             guard let self else { return }
-            receive(result)
+            if badgeOnly { onSnapshot?(result) }
+            else { receive(result) }
             refreshTask = nil
             if refreshPending {
                 refreshPending = false

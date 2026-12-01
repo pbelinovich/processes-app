@@ -22,7 +22,10 @@ enum AttributionChecks {
         checkNoiseAndApplicationExclusion()
         checkDetachedHosts()
         try checkSessionFileCache()
+        try checkCachedRolloutReplacement()
+        try checkArchiveMissBackoff()
         checkDeepAttributionAndGroupOrder()
+        checkBadgeCaptureParity()
         let liveClaude = Attribution.build(from: [
             entry(100, "claude"),
             entry(101, "npm exec", parent: 100, command: "npm exec @playwright/mcp --browser chrome", marker: claude),
@@ -75,6 +78,20 @@ enum AttributionChecks {
         precondition(mixedDaemon.liveSessions.count == 1 && mixedDaemon.liveSessions[0].state == .host)
         precondition(Set(mixedDaemon.liveSessions[0].processes.flatMap(\.tree).map(\.pid)) == [302, 303])
         precondition(Set(mixedDaemon.leftoverSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid)) == [301, 304])
+        var ambientDaemon = daemonTree[0]
+        ambientDaemon.agentMarker = codex
+        ambientDaemon.parentPID = 305
+        let ambientPool = Attribution.build(from: [entry(305, "codex", marker: codex), ambientDaemon, pool,
+            entry(303, "worker", parent: 302)],
+            now: now, sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))])
+        precondition(ambientPool.leftoverCount == 0)
+        let shared = ambientPool.liveSessions.first { $0.state == .host }
+        precondition(shared?.agentPID == ambientDaemon.pid && shared?.sessionID == nil)
+        precondition(Set(shared?.processes.flatMap(\.tree).map(\.pid) ?? []) == [302, 303])
+        let ambientWithThread = Attribution.build(from: [ambientDaemon, daemonTree[1], pool],
+            now: now, sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))])
+        precondition(ambientWithThread.leftoverSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid) == [301])
+        precondition(ambientWithThread.liveSessions.first?.processes.map(\.id) == [302])
         let idleDaemon = Attribution.build(from: [daemonTree[0]], now: now)
         precondition(idleDaemon.liveSessions.isEmpty && idleDaemon.leftoverSessions.isEmpty, "A daemon without tasks is not a session row")
         let noAgent = Attribution.build(from: Array(daemonTree.dropFirst()), now: now,
@@ -151,6 +168,40 @@ enum AttributionChecks {
         precondition(cyclic.leftoverSessions[0].processes.flatMap(\.tree).count == 2)
         print("PASS: live Claude/MCP, orphan Codex/server wrappers, daemon mtime, manual server, browser helpers, CLI ancestry, session isolation, project fallback, cyclic parents")
     }
+    static func checkBadgeCaptureParity() {
+        let missing = AgentMarker(kind: .codex, sessionID: "missing-rollout")
+        let detachedHost = AgentMarker(kind: .claude, sessionID: "known-live", hostPID: 150_012)
+        var background = entry(150_015, "node", marker: claude, ports: ["8093"])
+        background.backgroundTaskRun = "synthetic-task/run"
+        let processes = [
+            entry(150_001, "zsh", marker: claude),
+            entry(150_002, "chrome", parent: 150_001),
+            entry(150_003, "node", parent: 150_001, ports: ["8090"]),
+            entry(150_006, "codex", command: "/home/app-server-daemon/bin/codex"),
+            entry(150_007, "node", parent: 150_006, marker: codex, ports: ["8091"]),
+            entry(150_008, "worker", parent: 150_007),
+            entry(150_009, "node", parent: 150_006, marker: missing, ports: ["8092"]),
+            entry(150_010, "mcp-server", parent: 150_006),
+            entry(150_012, "claude"),
+            entry(150_013, "chrome", marker: detachedHost),
+            background,
+            entry(150_016, "node", ports: ["8094"]),
+            entry(150_020, "chrome", parent: 150_021, marker: claude),
+            entry(150_021, "node", parent: 150_020, marker: claude, ports: ["8095"])
+        ]
+        let files: [AgentMarker: Attribution.SessionFile] = [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))]
+        let full = Attribution.build(from: processes, now: now, sessionFiles: files)
+        let compact = processes.reversed().map { source -> ProcessEntry in
+            var process = source
+            process.workingDirectory = ""
+            return process
+        }
+        let badge = Attribution.badgeSnapshot(from: compact, now: now, sessionFiles: files)
+        precondition(full.leftoverCount == 5 && badge.leftoverCount == full.leftoverCount)
+        precondition(badge.all.isEmpty && badge.leftoverSessions.isEmpty && badge.liveSessions.isEmpty && badge.otherServers.isEmpty)
+        print("PASS: badge-only count matches full grouping for idle, ended, live, host, task and cyclic branches")
+    }
+
     static func checkDeepAttributionAndGroupOrder() {
         let root: pid_t = 100_000
         let count: pid_t = 6_000
@@ -227,22 +278,93 @@ enum AttributionChecks {
         let duplicate = try create(".codex/sessions/2025/rollout-2025-12-01-\(codex.sessionID).jsonl",
                                    modified: now.addingTimeInterval(-10))
         _ = try create(".claude/projects/-archive-with-hyphen/\(claude.sessionID).jsonl", modified: now)
-        let initial = cache.files(for: processes, now: start)
+        let initial = cache.files(for: processes, now: start, wallTime: now)
         precondition(initial[codex]?.modifiedAt == now && initial[second] == nil)
         precondition(initial[claude]?.projectPath == "/archive/with-hyphen")
         _ = try create(".codex/sessions/2026/rollout-2026-12-01-\(second.sessionID).jsonl", modified: now)
         let updated = now.addingTimeInterval(10)
         try manager.setAttributes([.modificationDate: updated], ofItemAtPath: duplicate.path)
-        let cached = cache.files(for: processes, now: start.advanced(by: .seconds(5)))
+        let cached = cache.files(for: processes, now: start.advanced(by: .seconds(5)), wallTime: now)
         precondition(cached[codex]?.modifiedAt == updated && cached[second] == nil)
         try manager.removeItem(at: duplicate)
         try manager.removeItem(at: first)
         _ = try create(".codex/sessions/2026/rollout-next-\(codex.sessionID).jsonl", modified: updated)
-        let removed = cache.files(for: processes, now: start.advanced(by: .seconds(10)))
+        let removed = cache.files(for: processes, now: start.advanced(by: .seconds(10)), wallTime: now)
         precondition(removed[codex] == nil && removed[second] == nil && removed[claude] != nil)
-        let rediscovered = cache.files(for: processes, now: start.advanced(by: .seconds(60)))
+        let rediscovered = cache.files(for: processes, now: start.advanced(by: .seconds(60)), wallTime: now)
         precondition(rediscovered[codex]?.modifiedAt == updated && rediscovered[second]?.modifiedAt == now)
         print("PASS: session archive discovery cooldown, fresh matched-file metadata, duplicate paths, deletion and rediscovery, Claude project decode")
+    }
+
+    static func checkCachedRolloutReplacement() throws {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: home) }
+        let archive = home.appendingPathComponent(".codex/sessions/2026/12", isDirectory: true)
+        let firstDay = archive.appendingPathComponent("01", isDirectory: true)
+        let secondDay = archive.appendingPathComponent("02", isDirectory: true)
+        for day in [firstDay, secondDay] {
+            try manager.createDirectory(at: day, withIntermediateDirectories: true)
+        }
+        let old = firstDay.appendingPathComponent("rollout-old-\(codex.sessionID).jsonl")
+        try Data().write(to: old)
+        let oldTime = now.addingTimeInterval(-1_200)
+        try manager.setAttributes([.modificationDate: oldTime], ofItemAtPath: old.path)
+
+        let processes = [
+            entry(140_010, "codex", command: "/home/app-server-daemon/bin/codex"),
+            entry(140_011, "node", parent: 140_010, marker: codex, ports: ["8080"])
+        ]
+        let cache = Attribution.SessionFileCache(home: home)
+        let start = ContinuousClock.now
+        func files(after seconds: Int) -> [AgentMarker: Attribution.SessionFile] {
+            cache.files(for: processes, now: start.advanced(by: .seconds(seconds)), wallTime: now)
+        }
+        let initial = files(after: 0)
+        precondition(initial[codex]?.modifiedAt == oldTime)
+        precondition(Attribution.build(from: processes, now: now, sessionFiles: initial).leftoverCount == 1)
+
+        let fresh = secondDay.appendingPathComponent("rollout-new-\(codex.sessionID).jsonl")
+        try Data().write(to: fresh)
+        try manager.setAttributes([.modificationDate: now], ofItemAtPath: fresh.path)
+        precondition(manager.fileExists(atPath: old.path))
+        let uncertain = files(after: 5)
+        precondition(Attribution.build(from: processes, now: now, sessionFiles: uncertain).leftoverCount == 0)
+        precondition(files(after: 60)[codex]?.modifiedAt == now,
+                     "Periodic rediscovery must include markers with an existing cached file")
+        print("PASS: a warmed rollout cache excludes uncertain threads and discovers a newer file for a positive hit")
+    }
+
+    static func checkArchiveMissBackoff() throws {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: home) }
+        let archive = home.appendingPathComponent(".codex/sessions/2026/12/01", isDirectory: true)
+        try manager.createDirectory(at: archive, withIntermediateDirectories: true)
+        let cache = Attribution.SessionFileCache(home: home)
+        let start = ContinuousClock.now
+        let missing = entry(151_001, "worker", marker: codex)
+        func files(after seconds: Int, for processes: [ProcessEntry] = [missing]) -> [AgentMarker: Attribution.SessionFile] {
+            cache.files(for: processes, now: start.advanced(by: .seconds(seconds)), wallTime: now)
+        }
+        precondition(files(after: 0).isEmpty)
+        precondition(files(after: 120).isEmpty)
+        let path = archive.appendingPathComponent("rollout-ready-\(codex.sessionID).jsonl")
+        try Data().write(to: path)
+        precondition(files(after: 180).isEmpty && files(after: 359).isEmpty,
+                     "An unchanged set of missing IDs must back off after each unsuccessful attempt")
+        precondition(files(after: 360)[codex] != nil)
+
+        let other = AgentMarker(kind: .codex, sessionID: "new-wanted-thread")
+        let secondCache = Attribution.SessionFileCache(home: home)
+        try manager.removeItem(at: path)
+        precondition(secondCache.files(for: [missing], now: start, wallTime: now).isEmpty)
+        precondition(secondCache.files(for: [missing], now: start.advanced(by: .seconds(120)), wallTime: now).isEmpty)
+        try Data().write(to: archive.appendingPathComponent("rollout-ready-\(other.sessionID).jsonl"))
+        let newlyWanted = [missing, entry(151_002, "worker", marker: other)]
+        let discovered = secondCache.files(for: newlyWanted, now: start.advanced(by: .seconds(180)), wallTime: now)
+        precondition(discovered[other] != nil && discovered[codex] == nil)
+        print("PASS: archive misses back off and rediscover; new markers keep the normal interval")
     }
 
     static func checkDisplayNames() {

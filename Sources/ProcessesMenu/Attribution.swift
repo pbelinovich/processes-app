@@ -4,6 +4,7 @@ import Darwin
 enum Attribution {
     /// Active-session transient commands become visible only after this age.
     static let activeProcessMinimumAge: TimeInterval = 20
+    private static let codexIdleAge: TimeInterval = 600
 
     static func isApplicationProcess(_ entry: ProcessEntry) -> Bool {
         entry.pid == getpid() || (executable(entry.command) as NSString).lastPathComponent == "ProcessesMenu" ||
@@ -23,7 +24,19 @@ enum Attribution {
     static func snapshot() -> AttributedSnapshot {
         let processes = ProcessService.snapshot()
         let now = Date()
-        return build(from: processes, now: now, sessionFiles: sessionFiles(for: processes))
+        return build(from: processes, now: now, sessionFiles: sessionFiles(for: processes, wallTime: now))
+    }
+
+    static func badgeSnapshot() -> AttributedSnapshot {
+        let processes = ProcessService.attributionEntries()
+        let now = Date()
+        let files = sessionFileCache.files(for: processes, wallTime: now, includeProjects: false)
+        return badgeSnapshot(from: processes, now: now, sessionFiles: files)
+    }
+
+    static func badgeSnapshot(from processes: [ProcessEntry], now: Date,
+                              sessionFiles: [AgentMarker: SessionFile]) -> AttributedSnapshot {
+        build(from: processes, now: now, sessionFiles: sessionFiles, badgeOnly: true)
     }
 
     /// The two-argument contract stays pure; disk metadata is injected only by snapshot().
@@ -33,6 +46,11 @@ enum Attribution {
 
     static func build(from processes: [ProcessEntry], now: Date,
                       sessionFiles: [AgentMarker: SessionFile]) -> AttributedSnapshot {
+        build(from: processes, now: now, sessionFiles: sessionFiles, badgeOnly: false)
+    }
+
+    private static func build(from processes: [ProcessEntry], now: Date,
+                              sessionFiles: [AgentMarker: SessionFile], badgeOnly: Bool) -> AttributedSnapshot {
         let filesBySession = Dictionary(sessionFiles.map { (sessionIdentity($0.key), $0.value) }, uniquingKeysWith: { first, second in
             if first.modifiedAt != second.modifiedAt { return first.modifiedAt > second.modifiedAt ? first : second }
             return first.projectPath < second.projectPath ? second : first
@@ -46,10 +64,12 @@ enum Attribution {
 
         let ancestry = ProcessAncestry(byPID)
         let liveAgents = agents.filter { !isAgentHelper(byPID[$0.key]!) }
+        let daemonPIDs = Set(liveAgents.keys.filter { isCodexDaemon(byPID[$0]!) })
         let liveAgentPIDs = Dictionary(uniqueKeysWithValues: liveAgents.keys.map { ($0, $0) })
         let nearestAgent = ancestry.nearest(liveAgentPIDs)
-        let explicitMarkers = byPID.compactMapValues(\.agentMarker)
-        let nearestMarker = ancestry.nearest(explicitMarkers)
+        // A daemon is shared infrastructure. Only markers below it can name its threads.
+        let explicitMarkers = byPID.compactMapValues(\.agentMarker).filter { !daemonPIDs.contains($0.key) }
+        let nearestMarker = ancestry.nearest(explicitMarkers, stoppingAt: daemonPIDs)
         let markerKinds = Set(explicitMarkers.values.map(\.kind))
         var nearestAgentOfKind: [AgentKind: [pid_t: pid_t]] = [:]
         for kind in markerKinds {
@@ -63,7 +83,7 @@ enum Attribution {
         var markerAgents: [AgentMarker: ProcessEntry] = [:]
         var hostAgents: [AgentMarker: ProcessEntry] = [:]
         for entry in owned {
-            guard let rawMarker = entry.agentMarker else { continue }
+            guard let rawMarker = explicitMarkers[entry.pid] else { continue }
             let marker = sessionIdentity(rawMarker)
             // Code mode hosts are implementation helpers, not proof that a CLI session is alive.
             if let pid = nearestAgentOfKind[marker.kind]?[entry.pid], let agent = byPID[pid] {
@@ -98,42 +118,51 @@ enum Attribution {
             } else if let pid = nearestAgent[entry.pid], let agent = byPID[pid], let kind = liveAgents[pid] {
                 let markers = agentMarkers[agent.pid] ?? []
                 // A Codex daemon's unmarked children can be shared across threads.
-                let marker = !isCodexDaemon(agent) && markers.count == 1 ? markers.first : nil
+                let marker = !daemonPIDs.contains(pid) && markers.count == 1 ? markers.first : nil
                 identity = Identity(kind: kind, marker: marker, agent: agent)
             } else {
                 identity = nil
             }
             guard let identity else { continue }
             identities[identity.key] = identity
-            assigned.insert(entry.pid)
+            if !badgeOnly { assigned.insert(entry.pid) }
             if agents[entry.pid] == nil { members[identity.key, default: []].append(entry) }
         }
         var live: [AgentSession] = []
         var leftover: [AgentSession] = []
-        for key in identities.keys.sorted() {
+        var badgeCount = 0
+        let keys = badgeOnly ? Array(identities.keys) : identities.keys.sorted()
+        for key in keys {
             let identity = identities[key]!
-            let entries = (members[key] ?? []).sorted { $0.pid < $1.pid }
+            let entries = members[key] ?? []
             let file = identity.marker.flatMap { filesBySession[$0] }
             let state: SessionState
             if let agent = identity.agent {
-                if isCodexDaemon(agent) && identity.marker == nil {
+                if daemonPIDs.contains(agent.pid) && identity.marker == nil {
                     // Unmarked children (e.g. MCP pools) belong to the daemon and live as long as it does.
                     state = .host
-                } else if isCodexDaemon(agent) {
+                } else if daemonPIDs.contains(agent.pid) {
                     // A daemon's existence says nothing about a particular thread's activity.
                     let age = file.map { max(0, now.timeIntervalSince($0.modifiedAt)) }
                     // Exclude a live thread from bulk stopping until we have evidence it is idle.
-                    state = age.map { $0 <= 600 ? .active : .idle(seconds: Int($0)) } ?? .active
+                    state = age.map { $0 <= codexIdleAge ? .active : .idle(seconds: Int($0)) } ?? .active
                 } else { state = .active }
             } else { state = .ended }
-            let items = grouped(pidSorted: entries, cycleOrder: entries).filter { item in
+            if badgeOnly {
+                if state != .active && state != .host {
+                    badgeCount += assembleGroups(entries, cycleOrder: nil, buildItems: false).count
+                }
+                continue
+            }
+            let entriesByPID = entries.sorted { $0.pid < $1.pid }
+            let items = assembleGroups(entriesByPID, cycleOrder: entriesByPID, buildItems: true).items.filter { item in
                 guard state == .active, item.role == .other || item.role == .helper,
                       item.entry.listeningPorts.isEmpty else { return true }
                 let started = Double(item.entry.startedSeconds) + Double(item.entry.startedMicroseconds) / 1_000_000
                 return now.timeIntervalSince1970 - started >= activeProcessMinimumAge
             }
             let project = [identity.agent?.workingDirectory ?? "",
-                           entries.first(where: { !$0.workingDirectory.isEmpty })?.workingDirectory ?? "",
+                           entriesByPID.first(where: { !$0.workingDirectory.isEmpty })?.workingDirectory ?? "",
                            file?.projectPath ?? ""].first(where: { !$0.isEmpty }) ?? ""
             let session = AgentSession(id: key, kind: identity.kind, sessionID: identity.marker?.sessionID,
                                        agentPID: identity.agent?.pid, projectPath: project == "/" ? "" : project,
@@ -141,6 +170,9 @@ enum Attribution {
                                        state: state, processes: items)
             if state == .active || (state == .host && !items.isEmpty) { live.append(session) }
             else if !items.isEmpty { leftover.append(session) }
+        }
+        if badgeOnly {
+            return AttributedSnapshot(liveSessions: [], leftoverSessions: [], otherServers: [], all: [], badgeCount: badgeCount)
         }
         let other = processes.filter { !isApplicationProcess($0) && !assigned.contains($0.pid) && !$0.listeningPorts.isEmpty }
             .map { AttributedProcess(entry: $0, role: .server, depth: 0, tree: [$0]) }
@@ -236,15 +268,16 @@ enum Attribution {
     /// Collapse wrappers into their meaningful child and keep browser helpers in one tree.
     /// Traverse iteratively, then stitch group and member lists without copying subtrees.
     static func grouped(_ entries: [ProcessEntry]) -> [AttributedProcess] {
-        grouped(pidSorted: entries.sorted { $0.pid < $1.pid }, cycleOrder: entries)
+        assembleGroups(entries.sorted { $0.pid < $1.pid }, cycleOrder: entries, buildItems: true).items
     }
 
-    private static func grouped(pidSorted entries: [ProcessEntry], cycleOrder: [ProcessEntry]) -> [AttributedProcess] {
+    private static func assembleGroups(_ entries: [ProcessEntry], cycleOrder: [ProcessEntry]?, buildItems: Bool)
+        -> (items: [AttributedProcess], count: Int) {
         let pids = Set(entries.map(\.pid))
         let children = Dictionary(grouping: entries.indices, by: { entries[$0].parentPID })
         var visited: Set<pid_t> = []
         var preorder: [Int] = []
-        var nodesByEntry = [Int](repeating: -1, count: entries.count)
+        var nodesByEntry = [Int](repeating: -1, count: buildItems ? entries.count : 0)
         var branches: [[Int]] = []
         var roots: Set<Int> = []
         func visit(from root: Int) {
@@ -254,7 +287,7 @@ enum Attribution {
                 guard visited.insert(pid).inserted else { continue }
                 let node = preorder.count
                 preorder.append(entry)
-                nodesByEntry[entry] = node
+                if buildItems { nodesByEntry[entry] = node }
                 branches.append([])
                 if parent >= 0 { branches[parent].append(node) }
                 else { roots.insert(node) }
@@ -266,7 +299,10 @@ enum Attribution {
         if visited.count < pids.count {
             let sortedIndexByPID = Dictionary(entries.indices.map { (entries[$0].pid, $0) },
                                               uniquingKeysWith: { first, _ in first })
-            for entry in cycleOrder where !visited.contains(entry.pid) { visit(from: sortedIndexByPID[entry.pid]!) }
+            // The full capture begins a cycle at its lowest PID. Match that on malformed badge input.
+            for entry in cycleOrder ?? entries.sorted(by: { $0.pid < $1.pid }) where !visited.contains(entry.pid) {
+                visit(from: sortedIndexByPID[entry.pid]!)
+            }
         }
 
         let roles = preorder.map { role(entries[$0]) }
@@ -275,8 +311,9 @@ enum Attribution {
         let ordinary = [rank(.other), rank(.helper)]
         var branchGroups: [Int: [IndexList]] = [:]
         var groupLinks = [Int](repeating: -1, count: preorder.count)
-        var members = [IndexList](repeating: IndexList(), count: preorder.count)
-        var memberLinks = groupLinks
+        var members = [IndexList](repeating: IndexList(), count: buildItems ? preorder.count : 0)
+        var memberLinks = buildItems ? groupLinks : []
+        var groupCount = 0
         for node in preorder.indices.reversed() {
             var groups = [IndexList](repeating: IndexList(), count: roleCount)
             for child in branches[node] {
@@ -289,16 +326,20 @@ enum Attribution {
             let onlyOrdinary = groups.indices.allSatisfy { groups[$0].first < 0 || ordinary.contains($0) }
             if let best, ownRole == .helper || (ownRole == .other && !onlyOrdinary) {
                 // The first group of the best rank gets the wrapper.
-                members[groups[best].first].prepend(node, links: &memberLinks)
+                if buildItems { members[groups[best].first].prepend(node, links: &memberLinks) }
             } else {
-                members[node].prepend(node, links: &memberLinks)
+                groupCount += 1
+                if buildItems { members[node].prepend(node, links: &memberLinks) }
                 if ownRole != .helper {
                     let mergeRanks = ownRole == .browser || ownRole == .mcp ? ordinary + [ownRank] : ordinary
                     // Merge matching groups in the original preorder, even across different roles.
                     while let next = mergeRanks.map({ groups[$0].first }).filter({ $0 >= 0 }).min() {
                         let group = groups[ranks[next]].removeFirst(links: &groupLinks)
-                        members[node].append(members[group], links: &memberLinks)
-                        members[group] = IndexList()
+                        groupCount -= 1
+                        if buildItems {
+                            members[node].append(members[group], links: &memberLinks)
+                            members[group] = IndexList()
+                        }
                     }
                 }
                 groups[ownRank].prepend(node, links: &groupLinks)
@@ -306,6 +347,7 @@ enum Attribution {
             if !roots.contains(node) { branchGroups[node] = groups }
         }
 
+        guard buildItems else { return ([], groupCount) }
         var result = [[AttributedProcess]](repeating: [], count: roleCount)
         for entry in entries.indices {
             let node = nodesByEntry[entry]
@@ -318,7 +360,7 @@ enum Attribution {
             }
             result[ranks[node]].append(AttributedProcess(entry: entries[entry], role: roles[node], depth: 0, tree: tree))
         }
-        return result.flatMap { $0 }
+        return (result.flatMap { $0 }, groupCount)
     }
 
     /// Claude replaces '/' with '-'. Resolve existing directories to preserve hyphens in names;
@@ -346,53 +388,121 @@ enum Attribution {
 
     private static let sessionFileCache = SessionFileCache(home: FileManager.default.homeDirectoryForCurrentUser)
 
-    static func sessionFiles(for processes: [ProcessEntry]) -> [AgentMarker: SessionFile] {
-        sessionFileCache.files(for: processes)
+    static func sessionFiles(for processes: [ProcessEntry], wallTime: Date = Date()) -> [AgentMarker: SessionFile] {
+        sessionFileCache.files(for: processes, wallTime: wallTime)
     }
 
-    /// Cache paths for markers present in the process snapshot. Only matching files are statted;
-    /// file contents are never opened. Missing paths share a per-archive discovery cooldown.
+    /// Cache paths for requested markers and recheck discovery periodically, even for known paths.
+    /// Directory changes invalidate older timestamps as evidence for stopping a daemon thread.
     final class SessionFileCache: @unchecked Sendable {
         private let home: URL
         private let lock = NSLock()
         private var paths: [AgentMarker: [String]] = [:]
-        private var nextDiscovery: [AgentKind: ContinuousClock.Instant] = [:]
+        private var schedules: [AgentKind: DiscoverySchedule] = [:]
+        private var codexDirectories: [String: DirectoryStamp]?
+        private static let discoveryInterval: Duration = .seconds(60)
+        private static let maximumMissInterval: Duration = .seconds(900)
+
+        private struct DiscoverySchedule {
+            let attempted: ContinuousClock.Instant
+            let ids: Set<String>
+            let missInterval: Duration
+        }
+
+        private struct DirectoryStamp: Equatable {
+            let device: dev_t
+            let inode: ino_t
+            let modifiedSeconds: Int
+            let modifiedNanoseconds: Int
+            let changedSeconds: Int
+            let changedNanoseconds: Int
+
+            init?(_ path: String) {
+                var info = stat()
+                guard lstat(path, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else { return nil }
+                device = info.st_dev
+                inode = info.st_ino
+                modifiedSeconds = info.st_mtimespec.tv_sec
+                modifiedNanoseconds = info.st_mtimespec.tv_nsec
+                changedSeconds = info.st_ctimespec.tv_sec
+                changedNanoseconds = info.st_ctimespec.tv_nsec
+            }
+        }
 
         init(home: URL) { self.home = home }
 
-        func files(for processes: [ProcessEntry], now: ContinuousClock.Instant = .now) -> [AgentMarker: SessionFile] {
+        func files(for processes: [ProcessEntry], now: ContinuousClock.Instant = .now,
+                   wallTime: Date = Date(), includeProjects: Bool = true) -> [AgentMarker: SessionFile] {
             let owned = processes.filter { $0.uid == getuid() }
-            let wanted = Set(owned.compactMap { $0.agentMarker.map(Attribution.sessionIdentity) })
+            let wanted = Set(owned.compactMap { process -> AgentMarker? in
+                guard let marker = process.agentMarker, includeProjects || marker.kind == .codex,
+                      !Attribution.isCodexDaemon(process) else { return nil }
+                return Attribution.sessionIdentity(marker)
+            })
             lock.lock()
             defer { lock.unlock() }
-            paths = paths.filter { wanted.contains($0.key) }
+            paths = paths.filter { wanted.contains($0.key) || (!includeProjects && $0.key.kind != .codex) }
             guard !wanted.isEmpty else { return [:] }
 
+            var rescanned: [AgentKind: Set<String>] = [:]
+            for (kind, directory) in [(AgentKind.codex, ".codex/sessions"), (.claude, ".claude/projects")] {
+                let markers = wanted.filter { $0.kind == kind }
+                guard !markers.isEmpty else { continue }
+                let knownPaths = markers.filter { paths[$0] != nil }
+                // Only Codex timestamps can determine whether a live thread is safe to stop.
+                if kind == .claude && knownPaths.count == markers.count { continue }
+                let ids = Set(markers.map(\.sessionID))
+                if let previous = schedules[kind] {
+                    let needsNormalInterval = (kind == .codex && !knownPaths.isEmpty) || !ids.isSubset(of: previous.ids)
+                    let delay = needsNormalInterval ? Self.discoveryInterval : previous.missInterval
+                    guard now >= previous.attempted.advanced(by: delay) else { continue }
+                }
+                let discovery = discover(ids, kind: kind, directory: directory)
+                for marker in markers { paths[marker] = discovery.matches[marker.sessionID] }
+                if kind == .codex { codexDirectories = discovery.directories }
+                rescanned[kind] = ids
+            }
+
             var newest: [AgentMarker: (path: String, modifiedAt: Date)] = [:]
-            func statMatches(_ candidates: [String], for marker: AgentMarker) {
-                let valid = candidates.filter { path in
+            var readable: Set<AgentMarker> = []
+            var codexDirectoriesUnchanged: Bool?
+            for marker in wanted {
+                guard let candidates = paths[marker] else { continue }
+                var latest: (path: String, modifiedAt: Date)?
+                var allReadable = true
+                for path in candidates {
                     // Create a fresh URL so no resource values from a previous scan are reused.
                     guard let values = try? URL(fileURLWithPath: path).resourceValues(
                         forKeys: [.contentModificationDateKey, .isRegularFileKey]),
-                        values.isRegularFile == true, let modified = values.contentModificationDate else { return false }
-                    if newest[marker].map({ $0.modifiedAt < modified }) ?? true {
-                        newest[marker] = (path, modified)
+                        values.isRegularFile == true, let modified = values.contentModificationDate else {
+                        allReadable = false
+                        continue
                     }
-                    return true
+                    if latest.map({ $0.modifiedAt < modified }) ?? true { latest = (path, modified) }
                 }
-                paths[marker] = valid.isEmpty ? nil : valid
-            }
-            for marker in wanted {
-                if let cached = paths[marker] { statMatches(cached, for: marker) }
+                guard let latest else {
+                    paths[marker] = nil
+                    continue
+                }
+                readable.insert(marker)
+                if marker.kind == .codex, wallTime.timeIntervalSince(latest.modifiedAt) > Attribution.codexIdleAge {
+                    guard allReadable else { continue }
+                    if codexDirectoriesUnchanged == nil {
+                        codexDirectoriesUnchanged = codexDirectories?.allSatisfy { DirectoryStamp($0.key) == $0.value } ?? false
+                    }
+                    guard codexDirectoriesUnchanged == true else { continue }
+                }
+                newest[marker] = latest
             }
 
-            for (kind, directory) in [(AgentKind.codex, ".codex/sessions"), (.claude, ".claude/projects")] {
-                let missing = Set(wanted.filter { $0.kind == kind && newest[$0] == nil }.map(\.sessionID))
-                guard !missing.isEmpty, nextDiscovery[kind].map({ now >= $0 }) ?? true else { continue }
-                nextDiscovery[kind] = now.advanced(by: .seconds(60))
-                for (sessionID, candidates) in discover(missing, kind: kind, directory: directory) {
-                    statMatches(candidates, for: AgentMarker(kind: kind, sessionID: sessionID))
-                }
+            for (kind, ids) in rescanned {
+                let previousDelay = schedules[kind].flatMap { previous in
+                    ids.isSubset(of: previous.ids) ? previous.missInterval : nil
+                } ?? Self.discoveryInterval
+                let hits = ids.filter { readable.contains(AgentMarker(kind: kind, sessionID: $0)) }
+                let shouldBackOff = kind == .codex ? hits.isEmpty : hits.count < ids.count
+                let delay = shouldBackOff ? min(Self.maximumMissInterval, previousDelay * 2) : Self.discoveryInterval
+                schedules[kind] = DiscoverySchedule(attempted: now, ids: ids, missInterval: delay)
             }
 
             var projectPaths: [String: String] = [:]
@@ -418,24 +528,44 @@ enum Attribution {
             return result
         }
 
-        private func discover(_ missing: Set<String>, kind: AgentKind, directory: String) -> [String: [String]] {
-            guard let files = FileManager.default.enumerator(at: home.appendingPathComponent(directory),
-                includingPropertiesForKeys: [], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [:] }
+        private func discover(_ wanted: Set<String>, kind: AgentKind, directory: String)
+            -> (matches: [String: [String]], directories: [String: DirectoryStamp]?) {
+            let root = home.appendingPathComponent(directory, isDirectory: true)
+            var directories: [String: DirectoryStamp] = [:]
+            var complete = true
+            func recordDirectory(_ path: String) {
+                if let stamp = DirectoryStamp(path) { directories[path] = stamp }
+                else { complete = false }
+            }
+            if kind == .codex { recordDirectory(root.path) }
+            let keys: [URLResourceKey] = kind == .codex ? [.isDirectoryKey] : []
+            guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in
+                    complete = false
+                    return true
+                }) else { return ([:], nil) }
             var matches: [String: [String]] = [:]
             for case let url as URL in files {
+                if kind == .codex {
+                    guard let isDirectory = try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory else {
+                        complete = false
+                        continue
+                    }
+                    if isDirectory { recordDirectory(url.path); continue }
+                }
                 guard url.pathExtension == "jsonl" else { continue }
                 let name = url.deletingPathExtension().lastPathComponent
                 if kind == .codex {
                     // Check suffixes at hyphens against the wanted IDs, even when those IDs contain hyphens.
                     for index in name.indices where name[index] == "-" {
                         let id = String(name[name.index(after: index)...])
-                        if missing.contains(id) { matches[id, default: []].append(url.path) }
+                        if wanted.contains(id) { matches[id, default: []].append(url.path) }
                     }
-                } else if missing.contains(name) {
+                } else if wanted.contains(name) {
                     matches[name, default: []].append(url.path)
                 }
             }
-            return matches
+            return (matches, complete ? directories : nil)
         }
     }
 }
@@ -457,12 +587,12 @@ struct ProcessAncestry {
         births = entries.mapValues(\.startedSeconds)
     }
 
-    func nearest<Value>(_ anchors: [pid_t: Value]) -> [pid_t: Value] {
+    func nearest<Value>(_ anchors: [pid_t: Value], stoppingAt boundaries: Set<pid_t> = []) -> [pid_t: Value] {
         var matches = anchors
         var visited = Set(anchors.keys)
         var pending = anchors.map { (pid: $0.key, newest: births[$0.key]!, value: $0.value) }
         while let (parent, newest, value) = pending.popLast() {
-            for child in children[parent] ?? [] where visited.insert(child).inserted {
+            for child in children[parent] ?? [] where !boundaries.contains(child) && visited.insert(child).inserted {
                 let birth = births[child]!
                 if newest <= birth { matches[child] = value }
                 // Preserve the whole path's cutoff so a younger descendant can still match.

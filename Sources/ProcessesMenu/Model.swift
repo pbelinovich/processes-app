@@ -110,7 +110,8 @@ struct AttributedSnapshot: Sendable {
     /// Raw list for the "All processes" tab.
     let all: [ProcessEntry]
     /// Number of top-level leftover items (badge in the menu bar).
-    var leftoverCount: Int { leftoverSessions.reduce(0) { $0 + $1.processes.count } }
+    var leftoverCount: Int { badgeCount ?? leftoverSessions.reduce(0) { $0 + $1.processes.count } }
+    var badgeCount: Int? = nil
 
     static let empty = AttributedSnapshot(liveSessions: [], leftoverSessions: [], otherServers: [], all: [])
 }
