@@ -57,6 +57,7 @@ final class TaskScheduler {
     /// tasks.json could not be read: nothing runs and editing is blocked until reset.
     private(set) var configError: (message: String, backup: String?)?
     private(set) var warning: String?
+    private var stateReadFailed = false
     private(set) var nextWake: Date?
     private var running: [String: any RunningTask] = [:]
     private var pending: [String: Task<Void, Never>] = [:]
@@ -84,10 +85,24 @@ final class TaskScheduler {
             configError = (message, backup)
             config = TaskConfig()
         }
-        let (loadedState, stateWarning) = store.loadState()
-        state = loadedState
-        warning = stateWarning
-        guard configError == nil else { notify(); return }
+        loadState()
+        guard configError == nil, !stateReadFailed else { notify(); return }
+        activateLoadedState()
+    }
+
+    private func loadState() {
+        do {
+            let (loadedState, stateWarning) = try store.loadState()
+            state = loadedState
+            warning = stateWarning
+            stateReadFailed = false
+        } catch {
+            warning = error.localizedDescription
+            stateReadFailed = true
+        }
+    }
+
+    private func activateLoadedState() {
         let ids = Set(config.tasks.map(\.id))
         migrateLogs(for: ids, knownIDs: ids.union(state.tasks.keys))
         for task in config.tasks where state.tasks[task.id] == nil { state.tasks[task.id] = TaskRuntimeState(anchor: wholeSecond(now())) }
@@ -137,7 +152,7 @@ final class TaskScheduler {
 
     /// Starts due runs, records skipped slots and arms the timer for the next one. Cheap; call on any wake-up.
     func evaluate() {
-        guard started, configError == nil else { nextWake = nil; armTimer?(nil); return }
+        guard started, configError == nil, !stateReadFailed else { nextWake = nil; armTimer?(nil); return }
         let date = now()
         let calendar = calendar()
         for task in config.tasks {
@@ -320,6 +335,12 @@ final class TaskScheduler {
 
     /// Brings runtime state in line with a new set of definitions.
     private func apply(_ updated: TaskConfig) {
+        if stateReadFailed {
+            config = updated
+            loadState()
+            if stateReadFailed { notify() } else { activateLoadedState() }
+            return
+        }
         let old = config
         let ids = Set(updated.tasks.map(\.id))
         let knownIDs = ids.union(old.tasks.map(\.id)).union(state.tasks.keys)
@@ -350,7 +371,7 @@ final class TaskScheduler {
     }
 
     func runNow(_ id: String) {
-        guard configError == nil, let task = config.tasks.first(where: { $0.id == id }) else { return }
+        guard configError == nil, !stateReadFailed, let task = config.tasks.first(where: { $0.id == id }) else { return }
         begin(task, slot: nil, trigger: .manual)
     }
 
@@ -428,6 +449,7 @@ final class TaskScheduler {
     }
 
     private func persist() {
+        guard !stateReadFailed else { return }
         do { try store.save(state) }
         catch { warning = "Could not save task state: \(error.localizedDescription)" }
     }

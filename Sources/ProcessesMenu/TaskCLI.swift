@@ -68,8 +68,7 @@ enum TaskCLI {
                 _ = try store.modify { config in
                     guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw Failure.usage("No task with id \(id).") }
                     if removeOffline {
-                        let (state, warning) = store.loadState()
-                        if warning == nil {
+                        if let (state, warning) = try? store.loadState(), warning == nil {
                             var runtime = state.tasks[id]
                             let knownIDs = Set(config.tasks.map(\.id)).union(state.tasks.keys)
                             store.migrateLogs(for: id, knownIDs: knownIDs, runtime: &runtime)
@@ -121,15 +120,15 @@ enum TaskCLI {
         case .missing: return "[]"
         case .broken(let message, _): throw Failure.usage(message)
         case .loaded(let config):
-            return try json(config.tasks.map { summary($0, environment: environment, includeState: true) })
+            return try json(config.tasks.map { try summary($0, environment: environment, includeState: true) })
         }
     }
 
-    static func summary(_ task: TaskDefinition, environment: Environment, includeState: Bool) -> [String: Any] {
+    static func summary(_ task: TaskDefinition, environment: Environment, includeState: Bool) throws -> [String: Any] {
         var result: [String: Any] = ["id": task.id, "name": task.name, "enabled": task.enabled, "schedule": task.schedule.summary,
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
         guard includeState else { return result }
-        let state = environment.store.loadState().0.tasks[task.id]
+        let state = try environment.store.loadState().0.tasks[task.id]
         if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now, calendar: environment.calendar) {
             result["nextRun"] = localISO.string(from: next)
         }

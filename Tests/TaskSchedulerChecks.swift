@@ -349,6 +349,26 @@ enum TaskSchedulerChecks {
         // 12. Network: waits, and starts anyway after the timeout with a note.
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Job", .interval(minutes: 5))
+            try store.save(TaskConfig(tasks: [job]))
+            let runtime = TaskStateFile(tasks: [job.id: TaskRuntimeState(anchor: clock.now)])
+            try store.save(runtime)
+            let original = try Data(contentsOf: store.stateURL)
+            expect(chmod(store.stateURL.path, 0) == 0, "make state unreadable")
+            let scheduler = makeScheduler(store, launcher, clock)
+            scheduler.runNow(job.id)
+            await settle()
+            expect(scheduler.warning?.contains("Could not read state.json") == true
+                   && scheduler.nextWake == nil && launcher.requests.isEmpty, "unreadable state blocks runs and reports a read error")
+            expect(chmod(store.stateURL.path, 0o600) == 0, "restore state readability")
+            let preserved = try Data(contentsOf: store.stateURL)
+            expect(preserved == original, "unreadable state was not replaced")
+            scheduler.reloadFromDisk()
+            expect(scheduler.warning == nil && scheduler.nextWake != nil, "scheduling recovers when state is readable again")
+        }
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
             let scheduler = makeScheduler(store, launcher, clock, online: false)
             var job = task("Net", .daily(hour: 12, minute: 0))
             job.needsNetwork = true

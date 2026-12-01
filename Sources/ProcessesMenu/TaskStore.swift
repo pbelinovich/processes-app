@@ -84,8 +84,22 @@ struct TaskStore: Sendable {
 
     /// A damaged state file is backed up and replaced by an empty one: without history the scheduler
     /// re-anchors at the current time, which can delay a run but never repeats one.
-    func loadState() -> (TaskStateFile, warning: String?) {
-        guard let data = try? Data(contentsOf: stateURL) else { return (TaskStateFile(), nil) }
+    func loadState() throws -> (TaskStateFile, warning: String?) {
+        let fd = open(stateURL.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        if fd < 0 {
+            let failure = errno
+            if failure == ENOENT { return (TaskStateFile(), nil) }
+            throw Failure.unreadableState(String(cString: strerror(failure)))
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            throw Failure.unreadableState("expected a regular file")
+        }
+        let data: Data
+        do { data = try handle.readToEnd() ?? Data() }
+        catch { throw Failure.unreadableState(error.localizedDescription) }
         if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1 { return (state, nil) }
         let copy = backup(stateURL)
         return (TaskStateFile(), "state.json was damaged and was reset" + (copy.map { "; a copy is at \($0)" } ?? "") + ".")
@@ -229,7 +243,7 @@ struct TaskStore: Sendable {
     }
 
     enum Failure: LocalizedError {
-        case unsupportedVersion(Int), duplicateIDs, emptyID, invalidSchedule, damaged(String)
+        case unsupportedVersion(Int), duplicateIDs, emptyID, invalidSchedule, damaged(String), unreadableState(String)
         var errorDescription: String? {
             switch self {
             case .unsupportedVersion(let version): "unsupported version \(version)"
@@ -237,6 +251,7 @@ struct TaskStore: Sendable {
             case .emptyID: "a task has an empty id"
             case .invalidSchedule: "a task has an invalid schedule"
             case .damaged(let message): message + " Fix or reset it in the app first."
+            case .unreadableState(let reason): "Could not read state.json: \(reason). The file was left in place."
             }
         }
     }
