@@ -55,9 +55,7 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
     var auto: RunOutcome? = RunOutcome(status: .succeeded, exitCode: 0)
     var failLaunch = false
     var suspendedPIDs: Set<pid_t> = []
-    var unstarted: (pid: pid_t, seconds: UInt64, microseconds: UInt64)?
     var adoptable: FakeRun?
-    var discarded: [pid_t] = []
     var adopted: [pid_t] = []
     var resumedBeforeLaunchSaved = false
     var store: TaskStore?
@@ -71,12 +69,9 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
         try afterSpawn?()
         return run
     }
-    func findUnstarted(argv: [String], claimedAt: Date) -> (pid: pid_t, seconds: UInt64, microseconds: UInt64)? { unstarted }
-    func isSuspended(pid: pid_t, seconds: UInt64, microseconds: UInt64) -> Bool { suspendedPIDs.contains(pid) }
-    func discard(pid: pid_t, seconds: UInt64, microseconds: UInt64) { discarded.append(pid) }
     func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? {
         adopted.append(pid)
-        return adoptable
+        return suspendedPIDs.contains(pid) ? nil : adoptable
     }
 }
 
@@ -305,32 +300,29 @@ enum TaskSchedulerChecks {
             expect(history(recovered, job.id).last?.status == .interrupted && launcher.requests.count == 1, "adopted run completes once")
         }
 
-        // 9. Crash after claiming a slot but before saving the PID / before resuming: never ran, so it runs once now.
-        for variant in ["no process", "suspended orphan", "saved but not resumed"] {
+        // 9. A PID-less or stopped claim is interrupted without signalling or replaying it.
+        for savedPID in [false, true] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
             let job = task("Job", .daily(hour: 12, minute: 0))
             try store.save(TaskConfig(tasks: [job]))
             var state = TaskRuntimeState(anchor: at("2026-12-01 10:00"))
             state.lastDueAt = at("2026-12-01 12:00")
-            state.current = CurrentRun(runID: "lost", slot: at("2026-12-01 12:00"), trigger: .scheduled, claimedAt: at("2026-12-01 12:00:01"),
-                                       previousDueAt: nil)
-            switch variant {
-            case "suspended orphan": launcher.unstarted = (31_337, 5, 6)
-            case "saved but not resumed":
+            state.current = CurrentRun(runID: "lost", slot: at("2026-12-01 12:00"), trigger: .scheduled, claimedAt: at("2026-12-01 12:00:01"))
+            if savedPID {
                 state.current?.pid = 31_338; state.current?.pidStartSeconds = 5; state.current?.pidStartMicroseconds = 6
                 launcher.suspendedPIDs = [31_338]
-            default: break
             }
             try store.save(TaskStateFile(tasks: [job.id: state]))
             clock.now = at("2026-12-01 12:03")
             let scheduler = makeScheduler(store, launcher, clock)
             await settle()
-            expect(launcher.requests.count == 1, "\(variant): the claimed slot runs exactly once")
-            expect(variant == "no process" ? launcher.discarded.isEmpty : launcher.discarded.count == 1, "\(variant): a never-resumed process is discarded")
-            expect(history(scheduler, job.id).last?.slot == at("2026-12-01 12:00"), "\(variant): for the original slot")
+            expect(launcher.requests.isEmpty, "the ambiguous slot is not replayed")
+            expect(launcher.adopted == (savedPID ? [31_338] : []), "recovery only checks a saved process identity")
+            expect(history(scheduler, job.id).last?.slot == at("2026-12-01 12:00")
+                   && history(scheduler, job.id).last?.status == .interrupted, "the original slot is recorded as interrupted")
             let again = makeScheduler(store, launcher, clock)
             await settle()
-            expect(launcher.requests.count == 1, "\(variant): not repeated after another restart")
+            expect(launcher.requests.isEmpty, "the interrupted slot is not repeated after another restart")
             _ = again
         }
 

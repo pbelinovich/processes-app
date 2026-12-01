@@ -242,15 +242,13 @@ struct RunRecord: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
-/// Written before a process exists and updated once it does, so a crash at any point
-/// can be resolved without losing or repeating the run.
+/// Written before a process exists and updated before letting it run, so an ambiguous
+/// outcome after a crash never causes automatic replay.
 struct CurrentRun: Codable, Equatable, Sendable {
     var runID: String
     var slot: Date?
     var trigger: RunTrigger
     var claimedAt: Date
-    /// lastDueAt before this claim, restored when the process never started.
-    var previousDueAt: Date? = nil
     var startedAt: Date? = nil
     var pid: Int32? = nil
     var pidStartSeconds: UInt64? = nil

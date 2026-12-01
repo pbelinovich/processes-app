@@ -9,9 +9,6 @@ func expect(_ condition: Bool, _ message: String, file: StaticString = #file, li
 
 struct NoLauncher: TaskLauncher {
     func launch(_ request: LaunchRequest) throws -> any RunningTask { throw LaunchFailure(message: "checks never launch") }
-    func findUnstarted(argv: [String], claimedAt: Date) -> (pid: pid_t, seconds: UInt64, microseconds: UInt64)? { nil }
-    func isSuspended(pid: pid_t, seconds: UInt64, microseconds: UInt64) -> Bool { false }
-    func discard(pid: pid_t, seconds: UInt64, microseconds: UInt64) {}
     func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? { nil }
 }
 

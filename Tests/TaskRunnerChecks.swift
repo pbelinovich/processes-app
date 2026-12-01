@@ -148,7 +148,7 @@ enum TaskRunnerChecks {
         expect(outcome.status == .interrupted, "adopted run ends as interrupted: \(outcome)")
         _ = await orphanRun.waitForExit()
 
-        // Suspended start: nothing runs before resume(); a crash leftover is found by argv and discarded.
+        // Suspended start: nothing runs before resume(), and aborting the owned child never resumes it.
         let marker = work.appendingPathComponent("ran-\(UUID().uuidString)").path
         let neverStarted = try launcher.launch(request(["/usr/bin/touch", marker], timeout: 0.05))
         try await Task.sleep(nanoseconds: 150_000_000)
@@ -156,20 +156,20 @@ enum TaskRunnerChecks {
         expect(!alive(neverStarted.pid) && !FileManager.default.fileExists(atPath: marker),
                "aborting before resume kills and reaps without executing the command, even after its timeout")
         _ = await neverStarted.waitForExit()
-        let suspendedRequest = request(["/usr/bin/touch", marker])
-        let claimed = Date()
-        let suspended = try launcher.launch(suspendedRequest)
-        try await Task.sleep(nanoseconds: 300_000_000)
-        expect(!FileManager.default.fileExists(atPath: marker), "a suspended run has not executed")
-        expect(launcher.isSuspended(pid: suspended.pid, seconds: suspended.pidStartSeconds, microseconds: suspended.pidStartMicroseconds), "reported as suspended")
-        let found = launcher.findUnstarted(argv: suspendedRequest.argv, claimedAt: claimed)
-        expect(found?.pid == suspended.pid, "an unstarted run is found by argv and start time")
-        launcher.discard(pid: found!.pid, seconds: found!.seconds, microseconds: found!.microseconds)
-        outcome = await suspended.waitForExit()
-        expect(!FileManager.default.fileExists(atPath: marker) && outcome.signal == SIGKILL, "a discarded run never executes: \(outcome)")
         let resumedRequest = request(["/usr/bin/touch", marker])
         _ = await (try start(resumedRequest)).waitForExit()
         expect(FileManager.default.fileExists(atPath: marker), "resume() lets it run")
+        let selfStopped = try start(request(["/bin/sh", "-c", "echo ran > self-stopped; kill -STOP $$; /bin/sleep 0.1"]))
+        for _ in 0..<100 where ProcessService.details(selfStopped.pid)?.pbi_status != UInt32(SSTOP) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        expect(FileManager.default.fileExists(atPath: work.appendingPathComponent("self-stopped").path)
+               && ProcessService.details(selfStopped.pid)?.pbi_status == UInt32(SSTOP), "the stopped command already executed user code")
+        expect(launcher.adopt(pid: selfStopped.pid, seconds: selfStopped.pidStartSeconds,
+                             microseconds: selfStopped.pidStartMicroseconds, timeout: 0, logURL: nil) == nil,
+               "recovery keeps its hands off a stopped process")
+        expect(kill(selfStopped.pid, SIGCONT) == 0, "the stopped process was left alone")
+        _ = await selfStopped.waitForExit()
 
         // Log retention: at most 50 per task, newest kept.
         let retention = TaskDefinition(name: "r", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 1))

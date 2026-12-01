@@ -65,13 +65,8 @@ struct LaunchFailure: LocalizedError {
 protocol TaskLauncher: Sendable {
     /// Starts the run suspended; call resume() once its identity is saved.
     func launch(_ request: LaunchRequest) throws -> any RunningTask
-    /// A run spawned (suspended) just before a crash, before its PID was saved. Never-resumed code has not run.
-    func findUnstarted(argv: [String], claimedAt: Date) -> (pid: pid_t, seconds: UInt64, microseconds: UInt64)?
-    /// true when the process exists and is still suspended, i.e. it never ran.
-    func isSuspended(pid: pid_t, seconds: UInt64, microseconds: UInt64) -> Bool
-    /// Force-stops a run that never ran, after checking its identity.
-    func discard(pid: pid_t, seconds: UInt64, microseconds: UInt64)
-    /// Watches a process this instance did not start. nil when it is gone or is not the same process.
+    /// Watches a verified process this instance did not start. A stopped process may or may not
+    /// have executed user code, so it is left alone and reported as interrupted by the caller.
     func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)?
 }
 
@@ -80,33 +75,6 @@ struct LiveTaskLauncher: TaskLauncher {
 
     func launch(_ request: LaunchRequest) throws -> any RunningTask {
         try LiveTaskProcess.start(request, grace: stopGrace)
-    }
-
-    func findUnstarted(argv: [String], claimedAt: Date) -> (pid: pid_t, seconds: UInt64, microseconds: UInt64)? {
-        // System binaries hide their environment, so match the exact argv, the suspended state and the start time.
-        let command = argv.map { $0.contains(where: { $0.isWhitespace }) ? "\"\($0)\"" : $0 }.joined(separator: " ")
-        let earliest = UInt64(max(0, floor(claimedAt.timeIntervalSince1970) - 1))
-        let capacity = max(Int(proc_listallpids(nil, 0)) + 256, 1024)
-        var pids = [pid_t](repeating: 0, count: capacity)
-        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
-        var buffer = [UInt8](repeating: 0, count: ProcessService.argumentBufferCapacity())
-        for pid in pids.prefix(Int(max(0, count))) where pid > 1 {
-            guard let info = ProcessService.details(pid), info.pbi_uid == getuid(), info.pbi_status == UInt32(SSTOP),
-                  pid_t(info.pbi_pgid) == pid, info.pbi_start_tvsec >= earliest, info.pbi_start_tvsec <= earliest + 120,
-                  ProcessService.processArguments(pid, buffer: &buffer).command == command else { continue }
-            return (pid, info.pbi_start_tvsec, info.pbi_start_tvusec)
-        }
-        return nil
-    }
-
-    func isSuspended(pid: pid_t, seconds: UInt64, microseconds: UInt64) -> Bool {
-        guard let info = ProcessService.details(pid) else { return false }
-        return info.pbi_start_tvsec == seconds && info.pbi_start_tvusec == microseconds && info.pbi_status == UInt32(SSTOP)
-    }
-
-    func discard(pid: pid_t, seconds: UInt64, microseconds: UInt64) {
-        let entry = ProcessEntry(pid: pid, name: "", owner: "", uid: getuid(), startedSeconds: seconds, startedMicroseconds: microseconds)
-        try? ProcessService.terminate(entry, force: true)
     }
 
     func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? {
@@ -531,12 +499,14 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
     private let log: TaskLogWriter?
 
     init?(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, grace: TimeInterval) {
+        guard pid > 1, seconds > 0, let info = ProcessService.details(pid), info.pbi_uid == getuid(),
+              info.pbi_start_tvsec == seconds, info.pbi_start_tvusec == microseconds,
+              info.pbi_status != UInt32(SSTOP), info.pbi_status != UInt32(SZOMB) else { return nil }
         self.pid = pid
         pidStartSeconds = seconds
         pidStartMicroseconds = microseconds
         self.grace = grace
         log = logURL.flatMap { try? TaskLogWriter(url: $0, limit: Int.max, append: true) }
-        guard alive else { log?.close(); return nil }
         log?.note("\(TaskLogWriter.timestamp()) the app restarted; output after this point was not captured")
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
         source.setEventHandler { [weak self] in self?.check() }
@@ -553,7 +523,8 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
 
     private var alive: Bool {
         guard let info = ProcessService.details(pid) else { return false }
-        return info.pbi_start_tvsec == pidStartSeconds && info.pbi_start_tvusec == pidStartMicroseconds && info.pbi_status != UInt32(SZOMB)
+        return info.pbi_uid == getuid() && info.pbi_start_tvsec == pidStartSeconds &&
+            info.pbi_start_tvusec == pidStartMicroseconds && info.pbi_status != UInt32(SZOMB)
     }
 
     private func check() {
@@ -585,6 +556,10 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         lock.unlock()
         guard alive else { check(); return }
         let tree = TaskTermination.tree(leader: pid)
+        guard tree.contains(where: {
+            $0.pid == pid && $0.uid == getuid() &&
+                $0.startedSeconds == pidStartSeconds && $0.startedMicroseconds == pidStartMicroseconds
+        }), alive else { check(); return }
         let grace = self.grace
         Task.detached { [weak self] in
             _ = await ProcessService.stop(tree, grace: grace)

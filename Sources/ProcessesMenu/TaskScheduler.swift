@@ -112,37 +112,23 @@ final class TaskScheduler {
         evaluate()
     }
 
-    /// Resolves runs that were in progress when the app last stopped, without losing or repeating them.
+    /// Watches verified survivors and accounts for ambiguous claims without signalling a process or replaying a slot.
     private func recover() {
         for task in config.tasks {
             guard var taskState = state.tasks[task.id], let current = taskState.current else { continue }
             let logURL = current.logPath.map { URL(fileURLWithPath: $0) }
             let startedAt = current.startedAt ?? current.claimedAt
-            var neverRan = true
             if let pid = current.pid, let seconds = current.pidStartSeconds, let micro = current.pidStartMicroseconds {
-                if launcher.isSuspended(pid: pid, seconds: seconds, microseconds: micro) {
-                    // Saved but never resumed: the command did not run.
-                    launcher.discard(pid: pid, seconds: seconds, microseconds: micro)
-                } else {
-                    neverRan = false
-                    let remaining = Double(task.timeoutMinutes) * 60 - now().timeIntervalSince(startedAt)
-                    if let handle = launcher.adopt(pid: pid, seconds: seconds, microseconds: micro, timeout: max(0, remaining), logURL: logURL) {
-                        running[task.id] = handle
-                        watch(task.id, runID: current.runID, handle: handle)
-                        continue
-                    }
-                    taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt,
-                                               duration: 0, status: .interrupted,
-                                               summary: "The app stopped during this run; the exit code is unknown.", logPath: current.logPath))
+                let remaining = Double(task.timeoutMinutes) * 60 - now().timeIntervalSince(startedAt)
+                if let handle = launcher.adopt(pid: pid, seconds: seconds, microseconds: micro, timeout: max(0, remaining), logURL: logURL) {
+                    running[task.id] = handle
+                    watch(task.id, runID: current.runID, handle: handle)
+                    continue
                 }
-            } else if let found = launcher.findUnstarted(argv: task.argv(), claimedAt: current.claimedAt) {
-                // Crash between spawn and saving the PID: the process is still suspended and never ran.
-                launcher.discard(pid: found.pid, seconds: found.seconds, microseconds: found.microseconds)
             }
-            if neverRan && current.trigger != .manual {
-                // Claimed but never ran: give the slot back so it runs once now.
-                taskState.lastDueAt = current.previousDueAt
-            }
+            taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt,
+                                       duration: 0, status: .interrupted,
+                                       summary: "The app stopped during this run; its outcome is unknown.", logPath: current.logPath))
             taskState.current = nil
             state.tasks[task.id] = taskState
         }
@@ -188,7 +174,7 @@ final class TaskScheduler {
     private func begin(_ task: TaskDefinition, slot: Date?, trigger: RunTrigger) {
         guard var taskState = state.tasks[task.id], taskState.current == nil, pending[task.id] == nil else { return }
         let runID = shortID()
-        taskState.current = CurrentRun(runID: runID, slot: slot, trigger: trigger, claimedAt: now(), previousDueAt: taskState.lastDueAt)
+        taskState.current = CurrentRun(runID: runID, slot: slot, trigger: trigger, claimedAt: now())
         if let slot { taskState.lastDueAt = slot }
         state.tasks[task.id] = taskState
         guard persist() else {
