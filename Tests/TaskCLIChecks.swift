@@ -38,10 +38,12 @@ enum TaskCLIChecks {
         let posted = Posted()
         var input = Data()
         var running = true
+        var validate: (TaskDefinition) -> [String] = { $0.validationErrors }
         func cli(_ arguments: String..., stdin: String? = nil) -> TaskCLI.Result {
             if let stdin { input = Data(stdin.utf8) }
             var environment = TaskCLI.Environment(store: store)
             environment.readInput = { _ in input }
+            environment.validate = validate
             environment.isAppRunning = { running }
             environment.post = { posted.items.append(($0, $1, $2)) }
             return TaskCLI.run(["ProcessesMenu"] + arguments, environment: environment)
@@ -90,6 +92,24 @@ enum TaskCLIChecks {
         scheduler.reloadFromDisk()
         expect(scheduler.tasks[0].schedule == .daily(hour: 7, minute: 15) && scheduler.tasks[0].needsNetwork
                && scheduler.tasks[0].arguments == ["a b", "c"], "only given fields change")
+        var validationCount = 0
+        validate = { candidate in
+            let fd = open(store.directory.appendingPathComponent(".tasks.lock").path, O_RDWR | O_CLOEXEC)
+            expect(fd >= 0, "edit lock exists")
+            expect(flock(fd, LOCK_EX | LOCK_NB) == 0, "CLI directory validation runs outside the config lock")
+            close(fd)
+            validationCount += 1
+            if validationCount == 1 {
+                _ = try! store.modify { $0.tasks[0].enabled = false }
+            }
+            return candidate.validationErrors
+        }
+        let raced = cli("--update-task", "-", stdin: #"{"id":"hello","name":"Updated concurrently"}"#)
+        validate = { $0.validationErrors }
+        guard case .loaded(let concurrent) = store.loadConfig() else { fatalError() }
+        expect(raced.code == 0 && validationCount == 2 && concurrent.tasks[0].name == "Updated concurrently"
+               && !concurrent.tasks[0].enabled, "a concurrent edit is retained and validation retries without the lock")
+        expect(cli("--enable-task", "hello").code == 0, "restore task for later checks")
 
         // The app and the command line edit the same file without losing each other's changes.
         var second = TaskDefinition(name: "From app", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 30))

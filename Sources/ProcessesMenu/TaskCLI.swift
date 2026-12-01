@@ -18,6 +18,7 @@ enum TaskCLI {
         var readInput: (String) throws -> Data = { argument in
             argument == "-" ? FileHandle.standardInput.readDataToEndOfFile() : try Data(contentsOf: URL(fileURLWithPath: argument))
         }
+        var validate: (TaskDefinition) -> [String] = { $0.validationErrors }
         var isAppRunning: () -> Bool = { false }
         /// Distributed notification (name, support directory, task id) to the running app.
         var post: (String, String, String?) -> Void = { _, _, _ in }
@@ -46,22 +47,9 @@ enum TaskCLI {
             case "--add-task", "--update-task":
                 guard let value else { throw Failure.usage("\(command) needs a JSON file path or - for stdin.") }
                 let input = try environment.readInput(value)
-                var saved: TaskDefinition?
-                _ = try store.modify { config in
-                    let task = try decode(input, existing: command == "--update-task" ? config.tasks : nil)
-                    let errors = task.validationErrors
-                    guard errors.isEmpty else { throw Failure.invalid(errors) }
-                    if let index = config.tasks.firstIndex(where: { $0.id == task.id }) {
-                        guard command == "--update-task" else { throw Failure.usage("A task with id \(task.id) already exists; use --update-task.") }
-                        config.tasks[index] = task
-                    } else {
-                        guard command == "--add-task" else { throw Failure.usage("No task with id \(task.id).") }
-                        config.tasks.append(task)
-                    }
-                    saved = task
-                }
+                let saved = try saveDefinition(input, updating: command == "--update-task", environment: environment)
                 environment.notify(changedNotification)
-                return Result(output: try json(summary(saved!, environment: environment, includeState: false)) + appliesNote(environment), code: 0)
+                return Result(output: try json(summary(saved, environment: environment, includeState: false)) + appliesNote(environment), code: 0)
             case "--remove-task", "--enable-task", "--disable-task":
                 guard let id = value else { throw Failure.usage("\(command) needs a task id.") }
                 let removeOffline = command == "--remove-task" && !environment.isAppRunning()
@@ -94,6 +82,52 @@ enum TaskCLI {
         } catch {
             return Result(output: "Error: " + ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription), code: 1)
         }
+    }
+
+    private static func saveDefinition(_ input: Data, updating: Bool, environment: Environment) throws -> TaskDefinition {
+        let store = environment.store
+        func validate(_ task: TaskDefinition) throws {
+            let errors = environment.validate(task)
+            guard errors.isEmpty else { throw Failure.invalid(errors) }
+        }
+        if !updating {
+            let task = try decode(input, existing: nil)
+            try validate(task)
+            _ = try store.modify { config in
+                guard !config.tasks.contains(where: { $0.id == task.id }) else {
+                    throw Failure.usage("A task with id \(task.id) already exists; use --update-task.")
+                }
+                config.tasks.append(task)
+            }
+            return task
+        }
+
+        // A folder check may block. Validate against a snapshot, then verify it is still current
+        // under the edit lock. A concurrent edit is merged and validated again outside the lock.
+        for _ in 0..<5 {
+            let tasks: [TaskDefinition]
+            switch store.loadConfig() {
+            case .loaded(let config): tasks = config.tasks
+            case .missing: tasks = []
+            case .broken(let message, _): throw TaskStore.Failure.damaged(message)
+            }
+            let task = try decode(input, existing: tasks)
+            let previous = tasks.first { $0.id == task.id }
+            try validate(task)
+            do {
+                _ = try store.modify { config in
+                    guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else {
+                        throw Failure.usage("No task with id \(task.id).")
+                    }
+                    guard config.tasks[index] == previous else { throw Failure.concurrentEdit }
+                    config.tasks[index] = task
+                }
+                return task
+            } catch Failure.concurrentEdit {
+                continue
+            }
+        }
+        throw Failure.concurrentEdit
     }
 
     /// Accepts a partial object; for updates the given keys overlay the existing task with that id.
@@ -160,11 +194,12 @@ enum TaskCLI {
     }
 
     enum Failure: LocalizedError {
-        case usage(String), invalid([String])
+        case usage(String), invalid([String]), concurrentEdit
         var errorDescription: String? {
             switch self {
             case .usage(let message): message
             case .invalid(let errors): "Task not saved:\n- " + errors.joined(separator: "\n- ")
+            case .concurrentEdit: "The task changed while it was being validated. Try again."
             }
         }
     }
