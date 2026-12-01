@@ -112,6 +112,7 @@ final class TaskCell: HoverCell {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        chevron.frame = NSRect(x: 12, y: 9, width: 10, height: 10)
         chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
         chevron.symbolConfiguration = .init(pointSize: 10, weight: .medium)
         chevron.contentTintColor = .secondaryLabelColor
@@ -127,7 +128,10 @@ final class TaskCell: HoverCell {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func configure(_ model: TaskRowModel, expanded: Bool, now: Date = Date()) {
-        self.expanded = expanded
+        if self.expanded != expanded {
+            self.expanded = expanded
+            chevron.frameCenterRotation = expanded ? 90 : 0
+        }
         let task = model.task
         dotColor = TaskFormat.color(model.status)
         let text = NSMutableAttributedString(string: task.name, attributes: [
@@ -154,8 +158,9 @@ final class TaskCell: HoverCell {
         guard case .running = model.status else { return }
         let text = TaskFormat.label(model.status, now: now)
         guard statusLabel.stringValue != text else { return }
+        let previousWidth = statusLabel.intrinsicContentSize.width
         setStatusText(text, for: model)
-        needsLayout = true
+        if statusLabel.intrinsicContentSize.width != previousWidth { needsLayout = true }
     }
 
     private func setStatusText(_ text: String, for model: TaskRowModel) {
@@ -167,9 +172,6 @@ final class TaskCell: HoverCell {
 
     override func layout() {
         super.layout()
-        chevron.frameCenterRotation = 0
-        chevron.frame = NSRect(x: 12, y: 9, width: 10, height: 10)
-        chevron.frameCenterRotation = expanded ? 90 : 0
         let switchSize = toggle.fittingSize
         toggle.frame = NSRect(x: bounds.width - 12 - switchSize.width, y: (bounds.height - switchSize.height) / 2,
                               width: switchSize.width, height: switchSize.height)

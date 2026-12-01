@@ -31,7 +31,9 @@ class HoverCell: NSTableCellView {
         updateHover()
     }
     private func updateHover() {
-        hovered = forcedHover ?? (window.map { bounds.contains(convert($0.mouseLocationOutsideOfEventStream, from: nil)) } ?? false)
+        let isHovered = forcedHover ?? (window.map { bounds.contains(convert($0.mouseLocationOutsideOfEventStream, from: nil)) } ?? false)
+        guard hovered != isHovered else { return }
+        hovered = isHovered
         hoverChanged()
         needsDisplay = true
     }
@@ -87,6 +89,8 @@ final class SessionHeaderCell: HoverCell {
     }
 
     private func prepare(mcp: [AttributedProcess], title: String) {
+        chevron.frame = NSRect(x: 12, y: 9, width: 10, height: 10)
+        chevron.frameCenterRotation = expanded ? 90 : 0
         chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: expanded ? "Collapse" : "Expand")
         chevron.symbolConfiguration = .init(pointSize: 10, weight: .medium)
         chevron.contentTintColor = .secondaryLabelColor
@@ -104,9 +108,6 @@ final class SessionHeaderCell: HoverCell {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func layout() {
         super.layout()
-        chevron.frameCenterRotation = 0
-        chevron.frame = NSRect(x: 12, y: 9, width: 10, height: 10)
-        chevron.frameCenterRotation = expanded ? 90 : 0
         dot.frame = NSRect(x: 28, y: 10.5, width: 7, height: 7)
         let capsuleWidth: CGFloat = mcpLabel.stringValue.isEmpty ? 0 : ceil(mcpLabel.intrinsicContentSize.width) + 12
         mcpLabel.frame = NSRect(x: bounds.width - 12 - capsuleWidth, y: 6, width: capsuleWidth, height: 16)
