@@ -90,33 +90,6 @@ struct LiveTaskLauncher: TaskLauncher {
     }
 }
 
-/// Signals a run's process group and every descendant, reusing the identity-checked tree stop.
-enum TaskTermination {
-    /// Members of the group plus descendants of the leader, captured before any signal.
-    static func tree(leader: pid_t) -> [ProcessEntry] {
-        let capacity = max(Int(proc_listallpids(nil, 0)) + 256, 1024)
-        var pids = [pid_t](repeating: 0, count: capacity)
-        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
-        var entries: [pid_t: ProcessEntry] = [:]
-        for pid in pids.prefix(Int(max(0, count))) where pid > 1 {
-            guard let info = ProcessService.details(pid) else { continue }
-            entries[pid] = ProcessEntry(pid: pid, name: "", owner: "", uid: info.pbi_uid,
-                                        startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
-                                        parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid))
-        }
-        var result = entries.values.filter { $0.processGroup == leader || $0.pid == leader }
-        var frontier = Set(result.map(\.pid))
-        var seen = frontier
-        while !frontier.isEmpty {
-            let children = entries.values.filter { frontier.contains($0.parentPID) && !seen.contains($0.pid) }
-            frontier = Set(children.map(\.pid))
-            seen.formUnion(frontier)
-            result += children
-        }
-        return result
-    }
-}
-
 /// Appends timestamped lines; stops writing (but keeps draining) at the size limit.
 final class TaskLogWriter: @unchecked Sendable {
     private let lock = NSLock()
@@ -523,7 +496,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         stopping = true
         self.reason = reason
         escalation.enter()
-        let tree = TaskTermination.tree(leader: pid)
+        let tree = ProcessService.taskTree(leader: pid, startedSeconds: pidStartSeconds, startedMicroseconds: pidStartMicroseconds)
         killpg(pid, SIGTERM)
         // A stopped group can handle SIGTERM once continued.
         killpg(pid, SIGCONT)
@@ -534,7 +507,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         }
         DispatchQueue.global().asyncAfter(deadline: deadline) { [self] in
             lock.lock()
-            killpg(pid, SIGKILL)
+            if !reaped { killpg(pid, SIGKILL) }
             // Keep identity checks for descendants outside the original group.
             for entry in tree where entry.processGroup != pid || ProcessService.details(entry.pid)?.pbi_pgid != UInt32(pid) {
                 try? ProcessService.terminate(entry, force: true)
@@ -638,11 +611,8 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         self.reason = reason
         lock.unlock()
         guard alive else { check(); return }
-        let tree = TaskTermination.tree(leader: pid)
-        guard tree.contains(where: {
-            $0.pid == pid && $0.uid == getuid() &&
-                $0.startedSeconds == pidStartSeconds && $0.startedMicroseconds == pidStartMicroseconds
-        }), alive else { check(); return }
+        let tree = ProcessService.taskTree(leader: pid, startedSeconds: pidStartSeconds, startedMicroseconds: pidStartMicroseconds)
+        guard !tree.isEmpty, alive else { check(); return }
         let grace = self.grace
         Task.detached { [weak self] in
             _ = await ProcessService.stop(tree, grace: grace)

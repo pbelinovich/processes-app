@@ -153,10 +153,27 @@ enum TaskRunnerChecks {
         stopRun.stop()
         outcome = await stopRun.waitForExit()
         expect(outcome.status == .stopped, "stop by user: \(outcome)")
-        let detached = request(["/bin/sh", "-c", "(/bin/sleep 3 &) ; echo started"])
+        let detached = request(["/bin/sh", "-c", "/bin/sleep 8 & echo $! > detached.pid; echo started"])
         let detachedStart = Date()
-        outcome = await (try start(detached)).waitForExit()
+        let detachedRun = try LiveTaskLauncher(stopGrace: 0.1).launch(detached)
+        detachedRun.resume()
+        outcome = await detachedRun.waitForExit()
         expect(outcome.status == .succeeded && Date().timeIntervalSince(detachedStart) < 2.5, "leader exit completes the run even if a child holds stdout")
+        let detachedPID = pid_t((try String(contentsOf: work.appendingPathComponent("detached.pid"), encoding: .utf8))
+            .trimmingCharacters(in: .whitespacesAndNewlines))!
+        guard let child = ProcessService.details(detachedPID), child.pbi_pgid == UInt32(detachedRun.pid),
+              child.pbi_status != UInt32(SZOMB) else { fatalError("expected a live child in the original group") }
+        let childEntry = ProcessEntry(pid: detachedPID, name: "sleep", owner: "", uid: child.pbi_uid,
+                                      startedSeconds: child.pbi_start_tvsec, startedMicroseconds: child.pbi_start_tvusec)
+        defer { try? ProcessService.terminate(childEntry, force: true) }
+        expect(ProcessService.taskTree(leader: detachedRun.pid, startedSeconds: detachedRun.pidStartSeconds,
+                                       startedMicroseconds: detachedRun.pidStartMicroseconds).isEmpty,
+               "a reaped leader cannot seed a stop tree even if its original process group still exists")
+        detachedRun.stop()
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let survivor = ProcessService.details(detachedPID)
+        expect(survivor?.pbi_status != UInt32(SZOMB) && survivor?.pbi_start_tvsec == child.pbi_start_tvsec
+               && survivor?.pbi_start_tvusec == child.pbi_start_tvusec, "a completed run's stop handle leaves the surviving child alone")
         let busy = request(["/bin/sh", "-c", """
             /usr/bin/yes spill &
             writer=$!
