@@ -119,6 +119,10 @@ enum TaskScheduleChecks {
         expect(secret.validationErrors.contains { $0.contains("secret") }, "secrets are rejected")
         let sudo = TaskDefinition(name: "s", mode: .shell, script: "echo hi && sudo rm x", workingDirectory: "/tmp", schedule: daily)
         expect(sudo.validationErrors.contains { $0.contains("sudo") }, "sudo is rejected")
+        for script in ["/usr/bin/sudo echo example", "'/usr/local/bin/doas' echo example", "\"sudo\" echo example"] {
+            let definition = TaskDefinition(name: "guardrail", mode: .shell, script: script, workingDirectory: "/tmp", schedule: daily)
+            expect(definition.validationErrors.contains { $0.contains("administrator") }, "absolute and quoted elevation tools are rejected")
+        }
         let resolved = TaskDefinition(name: "e", executable: "echo", arguments: ["a b"], workingDirectory: "/tmp", schedule: daily).argv()
         expect(resolved.first == "/bin/echo" && resolved.last == "a b", "argv resolves PATH and keeps arguments separate: \(resolved)")
         print("PASS: schedule math (daily, weekly, interval, DST gap/repeat, time zone change, catch-up once/limit, overlap, validation)")

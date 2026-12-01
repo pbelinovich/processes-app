@@ -162,11 +162,14 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         case .shell where script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty: errors.append("Enter a shell command.")
         default: break
         }
-        let words = mode == .direct
-            ? ([executable] + arguments).map { ($0 as NSString).lastPathComponent }
-            : script.split(whereSeparator: { $0.isWhitespace || ";|&()`$".contains($0) }).map(String.init)
-        if words.contains(where: { ["sudo", "doas"].contains($0) }) {
-            errors.append("Tasks run without administrator rights; sudo is not allowed.")
+        let words = mode == .direct ? [executable] + arguments :
+            script.split(whereSeparator: { $0.isWhitespace || ";|&()`$'\"<>".contains($0) }).map(String.init)
+        let quotes = CharacterSet(charactersIn: "'\"")
+        if words.contains(where: {
+            let basename = ($0.trimmingCharacters(in: quotes) as NSString).lastPathComponent
+            return basename == "sudo" || basename == "doas"
+        }) {
+            errors.append("Tasks run without administrator rights; sudo and doas are not allowed.")
         }
         var isDirectory: ObjCBool = false
         let workingFolder = expandedWorkingDirectory
