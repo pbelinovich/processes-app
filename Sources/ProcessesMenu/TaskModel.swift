@@ -172,6 +172,32 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+extension TaskDefinition {
+    enum CodingKeys: String, CodingKey {
+        case id, name, mode, executable, arguments, script, workingDirectory, schedule, enabled, needsNetwork
+        case timeoutMinutes, catchUpLimitHours, path, environment
+    }
+
+    /// Only name, workingDirectory and schedule are required; everything else has the documented default.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(name: try values.decode(String.self, forKey: .name),
+                  workingDirectory: try values.decode(String.self, forKey: .workingDirectory),
+                  schedule: try values.decode(TaskSchedule.self, forKey: .schedule))
+        id = try values.decodeIfPresent(String.self, forKey: .id) ?? id
+        mode = try values.decodeIfPresent(TaskCommandMode.self, forKey: .mode) ?? mode
+        executable = try values.decodeIfPresent(String.self, forKey: .executable) ?? ""
+        arguments = try values.decodeIfPresent([String].self, forKey: .arguments) ?? []
+        script = try values.decodeIfPresent(String.self, forKey: .script) ?? ""
+        enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        needsNetwork = try values.decodeIfPresent(Bool.self, forKey: .needsNetwork) ?? false
+        timeoutMinutes = try values.decodeIfPresent(Int.self, forKey: .timeoutMinutes) ?? 15
+        catchUpLimitHours = try values.decodeIfPresent(Int.self, forKey: .catchUpLimitHours)
+        path = try values.decodeIfPresent(String.self, forKey: .path)
+        environment = try values.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
+    }
+}
+
 struct TaskConfig: Codable, Equatable, Sendable {
     var version = 1
     var tasks: [TaskDefinition] = []

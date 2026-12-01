@@ -1,0 +1,123 @@
+import Foundation
+import Darwin
+
+// The command line agents use: validation, partial updates, locking with the app, reload. Nothing is launched.
+
+func expect(_ condition: Bool, _ message: String, file: StaticString = #file, line: UInt = #line) {
+    if !condition { fatalError("FAIL: \(message)", file: file, line: line) }
+}
+
+struct NoLauncher: TaskLauncher {
+    func launch(_ request: LaunchRequest) throws -> any RunningTask { throw LaunchFailure(message: "checks never launch") }
+    func findUnstarted(argv: [String], claimedAt: Date) -> (pid: pid_t, seconds: UInt64, microseconds: UInt64)? { nil }
+    func isSuspended(pid: pid_t, seconds: UInt64, microseconds: UInt64) -> Bool { false }
+    func discard(pid: pid_t, seconds: UInt64, microseconds: UInt64) {}
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? { nil }
+}
+
+struct Online: NetworkWaiter { func waitForNetwork(timeout: TimeInterval) async -> Bool { true } }
+
+final class Posted: @unchecked Sendable { var items: [(String, String?)] = [] }
+
+@main
+enum TaskCLIChecks {
+    @MainActor
+    static func main() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-cli-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let work = root.appendingPathComponent("work")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let store = TaskStore(directory: root.appendingPathComponent("support"))
+        let posted = Posted()
+        var input = Data()
+        var running = true
+        func cli(_ arguments: String..., stdin: String? = nil) -> TaskCLI.Result {
+            if let stdin { input = Data(stdin.utf8) }
+            var environment = TaskCLI.Environment(store: store)
+            environment.readInput = { _ in input }
+            environment.isAppRunning = { running }
+            environment.post = { posted.items.append(($0, $1)) }
+            return TaskCLI.run(["ProcessesMenu"] + arguments, environment: environment)
+        }
+
+        // Help is self-contained.
+        let help = cli("--tasks-help")
+        expect(help.code == 0 && help.output.contains("--add-task") && help.output.contains("\"weekly\""), "guide printed")
+
+        // A running app with a scheduler over the same files.
+        let scheduler = TaskScheduler(store: store, launcher: NoLauncher(), network: Online())
+        scheduler.start()
+
+        // Minimal JSON: defaults fill the rest; argv is reported back.
+        let added = cli("--add-task", "-", stdin: """
+        {"id": "hello", "name": "Hello", "executable": "echo", "arguments": ["a b", "c"], "workingDirectory": "\(work.path)",
+         "schedule": {"interval": {"minutes": 60}}}
+        """)
+        expect(added.code == 0 && added.output.contains("\"/bin/echo\"") && added.output.contains("\"a b\""), "added: \(added.output)")
+        expect(posted.items.last?.0 == TaskCLI.changedNotification, "the app is told to reload")
+        scheduler.reloadFromDisk()
+        expect(scheduler.tasks.map(\.id) == ["hello"] && scheduler.runtime("hello") != nil && scheduler.nextRun("hello") != nil,
+               "the running app picks up the new task with a schedule")
+        let saved = scheduler.tasks[0]
+        expect(saved.timeoutMinutes == 15 && saved.enabled && !saved.needsNetwork && saved.mode == .direct, "documented defaults")
+
+        // Refusals: duplicate, sudo, secret, bad schedule, missing folder, malformed JSON, unknown id.
+        for (json, fragment) in [
+            (#"{"id":"hello","name":"x","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "already exists"),
+            (#"{"name":"x","executable":"sudo","arguments":["ls"],"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "sudo"),
+            (#"{"name":"x","executable":"/bin/echo","environment":{"GH_TOKEN":"1"},"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "secret"),
+            (#"{"name":"x","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":25,"minute":0}}}"#, "schedule"),
+            (#"{"name":"x","executable":"/bin/echo","workingDirectory":"/no/such/folder","schedule":{"daily":{"hour":1,"minute":0}}}"#, "folder"),
+            (#"{"name":"x","workingDirectory":"/tmp"}"#, "schedule"),
+            ("not json", "Error"),
+        ] {
+            let result = cli("--add-task", "-", stdin: json)
+            expect(result.code == 1 && result.output.localizedCaseInsensitiveContains(fragment), "refused (\(fragment)): \(result.output)")
+        }
+        expect(cli("--remove-task", "nope").code == 1, "unknown id refused")
+
+        // Partial update keeps other fields.
+        let updated = cli("--update-task", "-", stdin: #"{"id":"hello","schedule":{"daily":{"hour":7,"minute":15}},"needsNetwork":true}"#)
+        expect(updated.code == 0, "update: \(updated.output)")
+        scheduler.reloadFromDisk()
+        expect(scheduler.tasks[0].schedule == .daily(hour: 7, minute: 15) && scheduler.tasks[0].needsNetwork
+               && scheduler.tasks[0].arguments == ["a b", "c"], "only given fields change")
+
+        // The app and the command line edit the same file without losing each other's changes.
+        var second = TaskDefinition(name: "From app", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 30))
+        second.id = "app"
+        let third = cli("--add-task", "-", stdin: #"{"id":"cli","name":"From CLI","executable":"/bin/echo","workingDirectory":"\#(work.path)","schedule":{"interval":{"minutes":5}}}"#)
+        expect(third.code == 0, "third: \(third.output)")
+        try scheduler.add(second) // app has not reloaded yet: must not drop "cli"
+        expect(Set(scheduler.tasks.map(\.id)) == ["hello", "cli", "app"], "app edit merges with the CLI edit: \(scheduler.tasks.map(\.id))")
+        guard case .loaded(let disk) = store.loadConfig() else { fatalError() }
+        expect(Set(disk.tasks.map(\.id)) == ["hello", "cli", "app"], "file holds all three")
+
+        // Enable/disable/remove and list.
+        expect(cli("--disable-task", "cli").code == 0, "disable")
+        scheduler.reloadFromDisk()
+        expect(scheduler.status("cli") == .disabled && scheduler.nextRun("cli") == nil, "disabled via CLI")
+        let listed = cli("--list-tasks")
+        let array = try JSONSerialization.jsonObject(with: Data(listed.output.utf8)) as! [[String: Any]]
+        expect(array.count == 3 && array.contains { $0["id"] as? String == "hello" && $0["nextRun"] != nil }, "list has next runs: \(listed.output)")
+        expect(cli("--run-task", "hello").code == 0 && posted.items.last! == (TaskCLI.runNotification, "hello"), "run request posted")
+        running = false
+        expect(cli("--run-task", "hello").code == 1, "run needs the app")
+        try store.prepareDirectory(store.logDirectory("cli"))
+        expect(cli("--remove-task", "cli").code == 0 && !FileManager.default.fileExists(atPath: store.logDirectory("cli").path),
+               "remove without the app deletes logs too")
+        running = true
+        scheduler.reloadFromDisk()
+        expect(Set(scheduler.tasks.map(\.id)) == ["hello", "app"] && scheduler.runtime("cli") == nil, "removal applied")
+
+        // A damaged file is never overwritten by the command line.
+        try store.write(Data("{broken".utf8), to: store.configURL)
+        let refused = cli("--add-task", "-", stdin: #"{"name":"x","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#)
+        expect(refused.code == 1 && (try? String(contentsOf: store.configURL, encoding: .utf8)) == "{broken", "damaged config left intact")
+        scheduler.reloadFromDisk()
+        expect(scheduler.configError != nil && scheduler.nextWake == nil, "the app stops scheduling when the file is damaged")
+        print("PASS: task CLI (help, minimal JSON with defaults, refusals, partial update, locked merge with app edits, enable/disable/remove, list, run request, damaged file untouched, live reload)")
+    }
+}
+
+func == (left: (String, String?), right: (String, String?)) -> Bool { left.0 == right.0 && left.1 == right.1 }

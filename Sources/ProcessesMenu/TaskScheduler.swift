@@ -136,7 +136,7 @@ final class TaskScheduler {
 
     /// Starts due runs, records skipped slots and arms the timer for the next one. Cheap; call on any wake-up.
     func evaluate() {
-        guard started, configError == nil else { armTimer?(nil); return }
+        guard started, configError == nil else { nextWake = nil; armTimer?(nil); return }
         let date = now()
         let calendar = calendar()
         for task in config.tasks {
@@ -254,12 +254,13 @@ final class TaskScheduler {
     // MARK: Actions
 
     enum EditError: LocalizedError {
-        case configBroken, invalid([String]), unknownTask
+        case configBroken, invalid([String]), unknownTask, duplicateID
         var errorDescription: String? {
             switch self {
             case .configBroken: "tasks.json is damaged; reset it before editing."
             case .invalid(let errors): errors.joined(separator: "\n")
             case .unknownTask: "This task no longer exists."
+            case .duplicateID: "A task with this id already exists."
             }
         }
     }
@@ -268,61 +269,80 @@ final class TaskScheduler {
         guard configError == nil else { throw EditError.configBroken }
         let errors = task.validationErrors
         guard errors.isEmpty else { throw EditError.invalid(errors) }
-        var updated = config
-        updated.tasks.append(task)
-        try store.save(updated)
-        config = updated
-        state.tasks[task.id] = TaskRuntimeState(anchor: wholeSecond(now()))
-        persist()
-        evaluate()
+        apply(try store.modify { config in
+            guard !config.tasks.contains(where: { $0.id == task.id }) else { throw EditError.duplicateID }
+            config.tasks.append(task)
+        })
     }
 
     func update(_ task: TaskDefinition) throws {
         guard configError == nil else { throw EditError.configBroken }
-        guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else { throw EditError.unknownTask }
         let errors = task.validationErrors
         guard errors.isEmpty else { throw EditError.invalid(errors) }
-        let old = config.tasks[index]
-        var updated = config
-        updated.tasks[index] = task
-        try store.save(updated)
-        config = updated
-        // A changed schedule or re-enabling starts counting from now instead of catching up old slots.
-        if old.schedule != task.schedule || (!old.enabled && task.enabled) {
-            state.tasks[task.id]?.anchor = wholeSecond(now())
-            persist()
-        }
-        evaluate()
+        apply(try store.modify { config in
+            guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else { throw EditError.unknownTask }
+            config.tasks[index] = task
+        })
     }
 
     /// Disabling lets a run in progress finish; use stop() to end it.
     func setEnabled(_ id: String, _ enabled: Bool) throws {
-        guard var task = config.tasks.first(where: { $0.id == id }) else { throw EditError.unknownTask }
-        task.enabled = enabled
         guard configError == nil else { throw EditError.configBroken }
-        guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw EditError.unknownTask }
-        var updated = config
-        updated.tasks[index] = task
-        try store.save(updated)
-        config = updated
-        if enabled { state.tasks[id]?.anchor = wholeSecond(now()); persist() }
-        if !enabled, pending[id] != nil, running[id] == nil { cancelPending(id, reason: "Disabled before it started.") }
-        evaluate()
+        apply(try store.modify { config in
+            guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw EditError.unknownTask }
+            config.tasks[index].enabled = enabled
+        })
     }
 
     func delete(_ id: String) throws {
         guard configError == nil else { throw EditError.configBroken }
-        var updated = config
-        updated.tasks.removeAll { $0.id == id }
-        try store.save(updated)
+        apply(try store.modify { config in config.tasks.removeAll { $0.id == id } })
+    }
+
+    /// Re-reads tasks.json after another process (the command line, an agent) changed it.
+    func reloadFromDisk() {
+        guard started else { return }
+        switch store.loadConfig() {
+        case .loaded(let loaded):
+            configError = nil
+            apply(loaded)
+        case .missing:
+            configError = nil
+            apply(TaskConfig())
+        case .broken(let message, let backup):
+            configError = (message, backup)
+            nextWake = nil
+            armTimer?(nil)
+            notify()
+        }
+    }
+
+    /// Brings runtime state in line with a new set of definitions.
+    private func apply(_ updated: TaskConfig) {
+        let old = config
         config = updated
-        pending[id]?.cancel()
-        pending[id] = nil
-        running[id]?.stop()
-        running[id] = nil
-        state.tasks[id] = nil
+        let anchor = wholeSecond(now())
+        for task in updated.tasks {
+            guard let previous = old.tasks.first(where: { $0.id == task.id }), state.tasks[task.id] != nil else {
+                state.tasks[task.id] = state.tasks[task.id] ?? TaskRuntimeState(anchor: anchor)
+                continue
+            }
+            // A changed schedule or re-enabling starts counting from now instead of catching up old slots.
+            if previous.schedule != task.schedule || (!previous.enabled && task.enabled) { state.tasks[task.id]?.anchor = anchor }
+            if previous.enabled && !task.enabled, pending[task.id] != nil, running[task.id] == nil {
+                cancelPending(task.id, reason: "Disabled before it started.")
+            }
+        }
+        let ids = Set(updated.tasks.map(\.id))
+        for id in Set(old.tasks.map(\.id)).subtracting(ids) {
+            pending[id]?.cancel()
+            pending[id] = nil
+            running[id]?.stop()
+            running[id] = nil
+            state.tasks[id] = nil
+            store.removeLogs(id)
+        }
         persist()
-        store.removeLogs(id)
         evaluate()
     }
 

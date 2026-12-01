@@ -55,6 +55,25 @@ struct TaskStore: Sendable {
     }
 
     func save(_ config: TaskConfig) throws { try write(Self.encoder.encode(config), to: configURL) }
+
+    /// Read-modify-write of tasks.json under an exclusive lock shared by the app and the command line,
+    /// so concurrent edits never overwrite each other. Refuses to touch a damaged file.
+    func modify(_ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
+        try prepareDirectory(directory)
+        let fd = open(directory.appendingPathComponent(".tasks.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { flock(fd, LOCK_UN); close(fd) }
+        while flock(fd, LOCK_EX) != 0 { guard errno == EINTR else { throw POSIXError(.init(rawValue: errno) ?? .EIO) } }
+        var config: TaskConfig
+        switch loadConfig() {
+        case .loaded(let loaded): config = loaded
+        case .missing: config = TaskConfig()
+        case .broken(let message, _): throw Failure.damaged(message)
+        }
+        try change(&config)
+        try save(config)
+        return config
+    }
     func save(_ state: TaskStateFile) throws { try write(Self.encoder.encode(state), to: stateURL) }
 
     func prepareDirectory(_ url: URL) throws { try Self.prepareDirectory(url) }
@@ -128,11 +147,12 @@ struct TaskStore: Sendable {
     }
 
     enum Failure: LocalizedError {
-        case unsupportedVersion(Int), duplicateIDs
+        case unsupportedVersion(Int), duplicateIDs, damaged(String)
         var errorDescription: String? {
             switch self {
             case .unsupportedVersion(let version): "unsupported version \(version)"
             case .duplicateIDs: "two tasks share an id"
+            case .damaged(let message): message + " Fix or reset it in the app first."
             }
         }
     }

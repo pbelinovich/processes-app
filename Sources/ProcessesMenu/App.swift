@@ -6,6 +6,18 @@ import ServiceManagement
 @main
 enum ProcessesMenuApp {
     static func main() {
+        if CommandLine.arguments.contains(where: TaskCLI.commands.contains) {
+            let others = { NSRunningApplication.runningApplications(withBundleIdentifier: "local.processes.menubar")
+                .contains { $0.processIdentifier != getpid() } }
+            let result = TaskCLI.run(CommandLine.arguments, environment: TaskCLI.Environment(
+                store: .standard,
+                isAppRunning: others,
+                post: { name, id in
+                    DistributedNotificationCenter.default().postNotificationName(.init(name), object: id, userInfo: nil, deliverImmediately: true)
+                }))
+            if result.code == 0 { print(result.output) } else { fputs(result.output + "\n", stderr) }
+            exit(result.code)
+        }
         if CommandLine.arguments.contains("--enable-login-item") {
             do {
                 try SMAppService.mainApp.register()
@@ -180,6 +192,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             })
         }
+        // The command line (and agents using it) edit tasks.json under a lock, then ask the app to reload or run.
+        let distributed = DistributedNotificationCenter.default()
+        systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.changedNotification), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scheduler.reloadFromDisk() }
+        })
+        systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.runNotification), object: nil, queue: .main) { [weak self] note in
+            let id = note.object as? String
+            MainActor.assumeIsolated {
+                guard let self, let id else { return }
+                self.scheduler.reloadFromDisk()
+                self.scheduler.runNow(id)
+            }
+        })
         scheduler.start()
     }
 
@@ -240,7 +265,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let powerSourceNotification { CFRunLoopSourceInvalidate(powerSourceNotification) }
         if let localEventMonitor { NSEvent.removeMonitor(localEventMonitor) }
         if let globalEventMonitor { NSEvent.removeMonitor(globalEventMonitor) }
-        systemObservers.forEach { NotificationCenter.default.removeObserver($0); NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        systemObservers.forEach {
+            NotificationCenter.default.removeObserver($0)
+            NSWorkspace.shared.notificationCenter.removeObserver($0)
+            DistributedNotificationCenter.default().removeObserver($0)
+        }
     }
 
     @objc private func toggle() {
