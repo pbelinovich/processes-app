@@ -1,5 +1,17 @@
 import AppKit
 
+@MainActor
+final class CountingStatusButton: NSButton {
+    var imageWrites = 0
+    var titleWrites = 0
+    override var image: NSImage? {
+        didSet { imageWrites += 1 }
+    }
+    override var attributedTitle: NSAttributedString {
+        didSet { titleWrites += 1 }
+    }
+}
+
 @main
 enum StatusIconUIChecks {
     @MainActor
@@ -26,6 +38,19 @@ enum StatusIconUIChecks {
                 }
             }
         }
+        let isolatedStore = TaskStore(directory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        let appDelegate = AppDelegate(store: isolatedStore)
+        let button = CountingStatusButton()
+        let failed = AppDelegate.ButtonState(dark: false, leftoverCount: 0, sleepDisabled: nil, taskFailed: true)
+        appDelegate.renderButton(button, state: failed, failedTaskNames: ["First report", "Second report"])
+        let imageWrites = button.imageWrites, titleWrites = button.titleWrites
+        appDelegate.renderButton(button, state: failed, failedTaskNames: ["Second report"])
+        appDelegate.renderButton(button, state: failed, failedTaskNames: ["Second report"])
+        precondition(button.toolTip?.contains("Task failed: Second report") == true
+                     && button.toolTip?.contains("First report") == false && button.accessibilityLabel() == button.toolTip,
+                     "failed task names and accessibility label update while the failure dot stays on")
+        precondition(button.imageWrites == imageWrites && button.titleWrites == titleWrites,
+                     "tooltip-only changes never redraw the image or title")
         print("PASS: status icon alignment, size and placement remain stable across repeated sleep toggles")
     }
 }

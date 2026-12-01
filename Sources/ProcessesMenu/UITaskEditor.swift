@@ -3,8 +3,11 @@ import AppKit
 /// Add / edit form. Shows exactly what will run, as whom, where, with which PATH, before saving.
 @MainActor
 final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextViewDelegate {
-    private var task: TaskDefinition
+    private let task: TaskDefinition
     private let isNew: Bool
+    private var initialForm: TaskDefinition?
+    private var initialArguments = ""
+    private var initialEnvironment = ""
     var onSave: ((TaskDefinition) throws -> Void)?
     var onClose: (() -> Void)?
 
@@ -25,7 +28,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     let limit = NSTextField()
     let path = NSTextField()
     let environment = TaskEditorController.textView()
-    let preview = NSTextField(wrappingLabelWithString: "")
+    let preview = TaskEditorController.textView()
     let errors = NSTextField(wrappingLabelWithString: "")
     private var executableRow: NSGridRow!
     private var argumentsRow: NSGridRow!
@@ -131,8 +134,11 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         name.widthAnchor.constraint(equalToConstant: 380).isActive = true
         path.widthAnchor.constraint(equalToConstant: 380).isActive = true
         preview.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        preview.isEditable = false
         preview.isSelectable = true
-        preview.preferredMaxLayoutWidth = 380
+        preview.drawsBackground = false
+        preview.textContainerInset = .zero
+        preview.textContainer?.lineFragmentPadding = 0
         errors.textColor = .systemRed
         errors.font = .systemFont(ofSize: 11)
         errors.preferredMaxLayoutWidth = 380
@@ -145,6 +151,10 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         let argumentsScroll = scrolled(arguments, height: 54)
         let scriptScroll = scrolled(script, height: 54)
         let environmentScroll = scrolled(environment, height: 40)
+        let previewScroll = scrolled(preview, height: 112)
+        previewScroll.borderType = .noBorder
+        previewScroll.drawsBackground = false
+        preview.delegate = nil
 
         let grid = NSGridView(views: [
             [label("Name"), name],
@@ -163,7 +173,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             [label("PATH"), path],
             [label("Environment"), environmentScroll],
             [NSGridCell.emptyContentView, note("One KEY=value per line. Never put passwords or tokens here: let the command read them from Keychain or a protected file.")],
-            [label("Will run"), preview],
+            [label("Will run"), previewScroll],
             [NSGridCell.emptyContentView, errors]
         ])
         grid.rowSpacing = 8
@@ -176,7 +186,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         intervalRow = grid.row(at: 7)
         timeRow = grid.row(at: 8)
         weekdayRow = grid.row(at: 9)
-        for index in [3, 4, 14] { grid.row(at: index).yPlacement = .top }
+        for index in [3, 4, 14, 16] { grid.row(at: index).yPlacement = .top }
         argumentsRow.cell(at: 0).yPlacement = .top
 
         let cancel = PointerButton(title: "Cancel", target: self, action: #selector(cancel))
@@ -200,6 +210,9 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         ])
         view = root
         fill()
+        initialArguments = arguments.string
+        initialEnvironment = environment.string
+        initialForm = formValue()
         changed()
     }
 
@@ -238,18 +251,30 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
 
     /// The definition as currently entered.
     func current() -> TaskDefinition {
+        let entered = formValue()
+        guard let initialForm else { return entered }
+        return entered.applyingEditorChanges(since: initialForm, to: task)
+    }
+
+    private func formValue() -> TaskDefinition {
         var result = task
         result.name = name.stringValue.trimmingCharacters(in: .whitespaces)
         result.mode = mode.selectedSegment == 1 ? .shell : .direct
         result.executable = executable.stringValue.trimmingCharacters(in: .whitespaces)
-        result.arguments = arguments.string.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        while result.arguments.last?.isEmpty == true { result.arguments.removeLast() }
+        if arguments.string != initialArguments {
+            result.arguments = arguments.string.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            while result.arguments.last?.isEmpty == true { result.arguments.removeLast() }
+        }
         result.script = script.string
         result.workingDirectory = folder.stringValue.trimmingCharacters(in: .whitespaces)
         let components = Calendar.current.dateComponents([.hour, .minute], from: time.dateValue)
         let hour = components.hour ?? 12, minute = components.minute ?? 0
         switch kind.indexOfSelectedItem {
-        case 0: result.schedule = .interval(minutes: max(0, Int(every.stringValue) ?? 0) * (unit.indexOfSelectedItem == 1 ? 60 : 1))
+        case 0:
+            let multiplier = unit.indexOfSelectedItem == 1 ? 60 : 1
+            let count = Int(every.stringValue) ?? 0
+            let valid = (1...(TaskSchedule.maxIntervalMinutes / multiplier)).contains(count)
+            result.schedule = .interval(minutes: valid ? count * multiplier : 0)
         case 1: result.schedule = .daily(hour: hour, minute: minute)
         default: result.schedule = .weekly(weekdays: weekdays.filter { $0.state == .on }.map(\.tag).sorted(), hour: hour, minute: minute)
         }
@@ -258,16 +283,19 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         result.catchUpLimitHours = limitEnabled.state == .on ? (Int(limit.stringValue) ?? 0) : nil
         let pathValue = path.stringValue.trimmingCharacters(in: .whitespaces)
         result.path = pathValue.isEmpty ? nil : pathValue
-        var variables: [String: String] = [:]
-        for line in environment.string.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
-            let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            variables[String(parts[0]).trimmingCharacters(in: .whitespaces)] = parts.count > 1 ? String(parts[1]) : ""
+        if environment.string != initialEnvironment {
+            var variables: [String: String] = [:]
+            for line in environment.string.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                variables[String(parts[0]).trimmingCharacters(in: .whitespaces)] = parts.count > 1 ? String(parts[1]) : ""
+            }
+            result.environment = variables
         }
-        result.environment = variables
         return result
     }
 
     static func previewText(_ task: TaskDefinition) -> String {
+        guard !task.hasEmbeddedNUL else { return "Task fields must not contain NUL characters." }
         let argv = task.argv()
         var lines = ["As \(NSUserName()), without administrator rights:"]
         for (index, argument) in argv.enumerated() { lines.append("  [\(index)] \(argument)") }
@@ -291,7 +319,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         weekdayRow.isHidden = schedule != 2
         limit.isEnabled = limitEnabled.state == .on
         let value = current()
-        preview.stringValue = Self.previewText(value)
+        preview.string = Self.previewText(value)
         errors.stringValue = ""
     }
 

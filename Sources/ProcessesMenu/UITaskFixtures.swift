@@ -13,15 +13,13 @@ final class FixtureRun: RunningTask, @unchecked Sendable {
                "12:00:09 ! warning: slow response from storage", "12:00:12   Uploading attachments (5/5)"].suffix(count))
     }
     func resume() {}
+    func abortBeforeResume() {}
     func stop() {}
     func waitForExit() async -> RunOutcome { await withCheckedContinuation { waiters.append($0) } }
 }
 
 struct FixtureLauncher: TaskLauncher {
     func launch(_ request: LaunchRequest) throws -> any RunningTask { throw LaunchFailure(message: "Fixtures never launch") }
-    func findUnstarted(argv: [String], claimedAt: Date) -> (pid: pid_t, seconds: UInt64, microseconds: UInt64)? { nil }
-    func isSuspended(pid: pid_t, seconds: UInt64, microseconds: UInt64) -> Bool { false }
-    func discard(pid: pid_t, seconds: UInt64, microseconds: UInt64) {}
     func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? { FixtureRun() }
 }
 

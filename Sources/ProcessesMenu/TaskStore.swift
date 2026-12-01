@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 /// Files under ~/Library/Application Support/Processes: tasks.json (definitions), state.json (runtime)
 /// and Logs/<task id>/<start>-<run>.log. Directories are 0700, files 0600, writes are atomic.
@@ -17,8 +18,42 @@ struct TaskStore: Sendable {
 
     var configURL: URL { directory.appendingPathComponent("tasks.json") }
     var stateURL: URL { directory.appendingPathComponent("state.json") }
+    var notificationScope: String { directory.resolvingSymlinksInPath().standardizedFileURL.path }
+    private var schedulerLockURL: URL { directory.appendingPathComponent(".scheduler.lock") }
+
+    /// The caller keeps the descriptor open for the scheduler's entire lifetime.
+    func acquireSchedulerLock() throws -> Int32? {
+        try prepareDirectory(directory)
+        let fd = open(schedulerLockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let failure = errno
+            if failure == EINTR { continue }
+            close(fd)
+            if failure == EWOULDBLOCK { return nil }
+            throw POSIXError(.init(rawValue: failure) ?? .EIO)
+        }
+        return fd
+    }
+
+    var hasScheduler: Bool {
+        let fd = open(schedulerLockURL.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        while flock(fd, LOCK_SH | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            return errno == EWOULDBLOCK
+        }
+        return false
+    }
+
     var logsURL: URL { directory.appendingPathComponent("Logs", isDirectory: true) }
-    func logDirectory(_ taskID: String) -> URL { logsURL.appendingPathComponent(Self.safeComponent(taskID), isDirectory: true) }
+    func logDirectory(_ taskID: String) -> URL {
+        // The full digest fits within NAME_MAX and the key is longer than any legacy key.
+        // Normalize just as Swift String equality does for canonically equivalent Unicode ids.
+        let key = Self.digest(Data(taskID.precomposedStringWithCanonicalMapping.utf8))
+        return logsURL.appendingPathComponent("task-\(key)", isDirectory: true)
+    }
 
     static let logsPerTask = 50
 
@@ -30,35 +65,62 @@ struct TaskStore: Sendable {
     }
 
     func loadConfig() -> LoadResult {
-        guard let data = try? Data(contentsOf: configURL) else {
-            return FileManager.default.fileExists(atPath: configURL.path)
-                ? .broken(message: "Could not read tasks.json.", backup: nil) : .missing
+        let data: Data
+        do {
+            guard let snapshot = try read(configURL) else { return .missing }
+            data = snapshot
+        } catch {
+            return .broken(message: "Could not read tasks.json: \(error.localizedDescription)", backup: nil)
         }
         do {
             let config = try Self.decoder.decode(TaskConfig.self, from: data)
             guard config.version == 1 else { throw Failure.unsupportedVersion(config.version) }
             let ids = config.tasks.map(\.id)
+            guard ids.allSatisfy({ !$0.isEmpty }) else { throw Failure.emptyID }
             guard Set(ids).count == ids.count else { throw Failure.duplicateIDs }
+            guard config.tasks.allSatisfy({ $0.schedule.isValid }) else { throw Failure.invalidSchedule }
+            guard !config.tasks.contains(where: \.hasEmbeddedNUL) else { throw Failure.embeddedNUL }
             return .loaded(config)
         } catch {
-            return .broken(message: "tasks.json is damaged: \(Self.describe(error))", backup: backup(configURL))
+            return .broken(message: "tasks.json is damaged: \(Self.describe(error))", backup: backup(data, of: configURL))
         }
     }
 
     /// A damaged state file is backed up and replaced by an empty one: without history the scheduler
     /// re-anchors at the current time, which can delay a run but never repeats one.
-    func loadState() -> (TaskStateFile, warning: String?) {
-        guard let data = try? Data(contentsOf: stateURL) else { return (TaskStateFile(), nil) }
+    func loadState() throws -> (TaskStateFile, warning: String?) {
+        let data: Data
+        do {
+            guard let snapshot = try read(stateURL) else { return (TaskStateFile(), nil) }
+            data = snapshot
+        } catch {
+            throw Failure.unreadableState(error.localizedDescription)
+        }
         if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1 { return (state, nil) }
-        let copy = backup(stateURL)
+        let copy = backup(data, of: stateURL)
         return (TaskStateFile(), "state.json was damaged and was reset" + (copy.map { "; a copy is at \($0)" } ?? "") + ".")
+    }
+
+    private func read(_ url: URL) throws -> Data? {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        if fd < 0 {
+            let failure = errno
+            if failure == ENOENT { return nil }
+            throw POSIXError(.init(rawValue: failure) ?? .EIO)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw Failure.notRegularFile }
+        return try handle.readToEnd() ?? Data()
     }
 
     func save(_ config: TaskConfig) throws { try write(Self.encoder.encode(config), to: configURL) }
 
     /// Read-modify-write of tasks.json under an exclusive lock shared by the app and the command line,
     /// so concurrent edits never overwrite each other. Refuses to touch a damaged file.
-    func modify(_ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
+    func modify(now: Date = Date(), _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
         try prepareDirectory(directory)
         let fd = open(directory.appendingPathComponent(".tasks.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -70,7 +132,17 @@ struct TaskStore: Sendable {
         case .missing: config = TaskConfig()
         case .broken(let message, _): throw Failure.damaged(message)
         }
+        let previous = Dictionary(uniqueKeysWithValues: config.tasks.map { ($0.id, $0) })
         try change(&config)
+        let effectiveAt = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
+        for index in config.tasks.indices {
+            let task = config.tasks[index]
+            if let old = previous[task.id], old.schedule == task.schedule, old.enabled || !task.enabled {
+                config.tasks[index].scheduleRevision = old.scheduleRevision
+            } else {
+                config.tasks[index].scheduleRevision = TaskScheduleRevision(effectiveAt: effectiveAt)
+            }
+        }
         try save(config)
         return config
     }
@@ -85,7 +157,7 @@ struct TaskStore: Sendable {
     }
 
     /// temp file (0600, O_EXCL) → fsync → rename: readers see either the old or the new file, never a partial one.
-    func write(_ data: Data, to url: URL) throws {
+    func write(_ data: Data, to url: URL, replaceExisting: Bool = true) throws {
         try prepareDirectory(url.deletingLastPathComponent())
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
@@ -101,7 +173,11 @@ struct TaskStore: Sendable {
         }
         if failure == 0 && fsync(fd) != 0 { failure = errno }
         close(fd)
-        if failure == 0 && rename(temporary.path, url.path) != 0 { failure = errno }
+        if failure == 0 {
+            let renamed = replaceExisting ? rename(temporary.path, url.path)
+                : renamex_np(temporary.path, url.path, UInt32(RENAME_EXCL))
+            if renamed != 0 { failure = errno }
+        }
         if failure != 0 {
             unlink(temporary.path)
             throw POSIXError(.init(rawValue: failure) ?? .EIO)
@@ -121,19 +197,92 @@ struct TaskStore: Sendable {
     }
 
     func removeLogs(_ taskID: String) {
+        guard !taskID.isEmpty else { return }
         try? FileManager.default.removeItem(at: logDirectory(taskID))
     }
 
-    private func backup(_ url: URL) -> String? {
-        let stamp = Self.stampFormatter.string(from: Date())
-        let copy = url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).damaged-\(stamp)")
-        guard let data = try? Data(contentsOf: url), (try? write(data, to: copy)) != nil else { return nil }
-        return copy.path
+    func migrateLogs(for ids: Set<String>, otherIDs: Set<String> = [], state: inout TaskStateFile) {
+        let owners = Dictionary(grouping: ids.union(otherIDs).union(state.tasks.keys)) {
+            Self.legacyOwnershipKey(Self.legacyLogKey($0))
+        }
+        for id in ids {
+            let key = Self.legacyLogKey(id)
+            let ownershipKey = Self.legacyOwnershipKey(key)
+            var runtime = state.tasks[id]
+            migrateLogs(for: id, oldKey: key, ownershipKey: ownershipKey,
+                        isShared: (owners[ownershipKey]?.count ?? 0) > 1, runtime: &runtime)
+            state.tasks[id] = runtime
+        }
     }
 
-    static func safeComponent(_ value: String) -> String {
+    /// Move the entire legacy folder when the old key identifies one known task. If a key
+    /// was sanitized or truncated, migrate only that task's recorded files.
+    private func migrateLogs(for taskID: String, oldKey: String, ownershipKey: String,
+                             isShared: Bool, runtime: inout TaskRuntimeState?) {
+        guard !taskID.isEmpty else { return }
+        let old = logsURL.appendingPathComponent(oldKey, isDirectory: true)
+        let new = logDirectory(taskID)
+        let files = FileManager.default
+        let oldExists = files.fileExists(atPath: old.path)
+        guard oldExists || files.fileExists(atPath: new.path) else { return }
+        // Keep a marker next to the old folder so its ownership never changes when an alias is deleted.
+        let shared = logsURL.appendingPathComponent(".legacy-shared-\(Self.digest(Data(ownershipKey.utf8)))")
+        if isShared, oldExists {
+            let fd = open(shared.path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            if fd >= 0 { close(fd) }
+            return
+        }
+        guard !files.fileExists(atPath: shared.path) else { return }
+        let canMoveFolder = !oldKey.contains("_") && oldKey.count < 64 && oldKey.utf8.count <= 64
+        if oldExists && canMoveFolder { _ = renamex_np(old.path, new.path, UInt32(RENAME_EXCL)) }
+
+        func moveLog(_ path: String?) -> String? {
+            guard let path else { return nil }
+            let source = URL(fileURLWithPath: path)
+            let parent = source.deletingLastPathComponent()
+            guard parent.lastPathComponent == oldKey,
+                  parent.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path ==
+                      logsURL.resolvingSymlinksInPath().standardizedFileURL.path else { return path }
+            let target = new.appendingPathComponent(source.lastPathComponent)
+            if files.fileExists(atPath: source.path) {
+                guard (try? prepareDirectory(new)) != nil else { return path }
+                _ = renamex_np(source.path, target.path, UInt32(RENAME_EXCL))
+            }
+            return files.fileExists(atPath: target.path) && !files.fileExists(atPath: source.path) ? target.path : path
+        }
+        if var state = runtime {
+            if let current = state.current { state.current?.logPath = moveLog(current.logPath) }
+            for index in state.history.indices { state.history[index].logPath = moveLog(state.history[index].logPath) }
+            runtime = state
+        }
+    }
+
+    private func backup(_ data: Data, of url: URL) -> String? {
+        let hash = Self.digest(data)
+        let copy = url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).damaged-\(hash)")
+        if FileManager.default.fileExists(atPath: copy.path) { return copy.path }
+        do {
+            try write(data, to: copy, replaceExisting: false)
+            return copy.path
+        } catch let error as POSIXError where error.code == .EEXIST {
+            return copy.path // Another reader already backed up the same bytes.
+        } catch {
+            return nil
+        }
+    }
+
+    private static func legacyLogKey(_ value: String) -> String {
         let allowed = value.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" ? Character($0) : "_" }
         return String(allowed.prefix(64))
+    }
+
+    private static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func legacyOwnershipKey(_ key: String) -> String {
+        key.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+            .precomposedStringWithCanonicalMapping
     }
 
     static func describe(_ error: Error) -> String {
@@ -147,12 +296,17 @@ struct TaskStore: Sendable {
     }
 
     enum Failure: LocalizedError {
-        case unsupportedVersion(Int), duplicateIDs, damaged(String)
+        case unsupportedVersion(Int), duplicateIDs, emptyID, invalidSchedule, embeddedNUL, notRegularFile, damaged(String), unreadableState(String)
         var errorDescription: String? {
             switch self {
             case .unsupportedVersion(let version): "unsupported version \(version)"
             case .duplicateIDs: "two tasks share an id"
+            case .emptyID: "a task has an empty id"
+            case .invalidSchedule: "a task has an invalid schedule"
+            case .embeddedNUL: "a task contains a NUL character"
+            case .notRegularFile: "expected a regular file"
             case .damaged(let message): message + " Fix or reset it in the app first."
+            case .unreadableState(let reason): "Could not read state.json: \(reason). The file was left in place."
             }
         }
     }

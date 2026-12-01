@@ -11,7 +11,8 @@ struct LaunchRequest: Sendable {
     let environment: [String: String]
     let timeout: TimeInterval
     let logURL: URL
-    var maxLogBytes = 5 * 1_048_576
+    static let defaultMaxLogBytes = 5 * 1_048_576
+    var maxLogBytes = Self.defaultMaxLogBytes
     /// Extra header lines, e.g. a network wait that timed out.
     var notes: [String] = []
 
@@ -39,6 +40,7 @@ struct RunOutcome: Equatable, Sendable {
     var exitCode: Int32? = nil
     var signal: Int32? = nil
     var summary: String? = nil
+    var endedAt: Date? = nil
 }
 
 /// A run in progress, started by this app instance or adopted after a restart.
@@ -46,13 +48,21 @@ protocol RunningTask: AnyObject, Sendable {
     var pid: pid_t { get }
     var pidStartSeconds: UInt64 { get }
     var pidStartMicroseconds: UInt64 { get }
+    /// Time exit was observed, available even if output is still being drained.
+    var endedAt: Date? { get }
     /// Last lines of output, newest last.
     func tail(_ count: Int) -> [String]
     /// Runs start suspended so their PID is saved before any user code executes; this lets them go.
     func resume()
+    /// Kill and reap a just-launched child without letting its command execute.
+    func abortBeforeResume()
     /// Polite signal to the whole group, then force after the grace period.
     func stop()
     func waitForExit() async -> RunOutcome
+}
+
+extension RunningTask {
+    var endedAt: Date? { nil }
 }
 
 struct LaunchFailure: LocalizedError {
@@ -63,13 +73,8 @@ struct LaunchFailure: LocalizedError {
 protocol TaskLauncher: Sendable {
     /// Starts the run suspended; call resume() once its identity is saved.
     func launch(_ request: LaunchRequest) throws -> any RunningTask
-    /// A run spawned (suspended) just before a crash, before its PID was saved. Never-resumed code has not run.
-    func findUnstarted(argv: [String], claimedAt: Date) -> (pid: pid_t, seconds: UInt64, microseconds: UInt64)?
-    /// true when the process exists and is still suspended, i.e. it never ran.
-    func isSuspended(pid: pid_t, seconds: UInt64, microseconds: UInt64) -> Bool
-    /// Force-stops a run that never ran, after checking its identity.
-    func discard(pid: pid_t, seconds: UInt64, microseconds: UInt64)
-    /// Watches a process this instance did not start. nil when it is gone or is not the same process.
+    /// Watches a verified process this instance did not start. A stopped process may or may not
+    /// have executed user code, so it is left alone and reported as interrupted by the caller.
     func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)?
 }
 
@@ -78,33 +83,6 @@ struct LiveTaskLauncher: TaskLauncher {
 
     func launch(_ request: LaunchRequest) throws -> any RunningTask {
         try LiveTaskProcess.start(request, grace: stopGrace)
-    }
-
-    func findUnstarted(argv: [String], claimedAt: Date) -> (pid: pid_t, seconds: UInt64, microseconds: UInt64)? {
-        // System binaries hide their environment, so match the exact argv, the suspended state and the start time.
-        let command = argv.map { $0.contains(where: { $0.isWhitespace }) ? "\"\($0)\"" : $0 }.joined(separator: " ")
-        let earliest = UInt64(max(0, floor(claimedAt.timeIntervalSince1970) - 1))
-        let capacity = max(Int(proc_listallpids(nil, 0)) + 256, 1024)
-        var pids = [pid_t](repeating: 0, count: capacity)
-        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
-        var buffer = [UInt8](repeating: 0, count: ProcessService.argumentBufferCapacity())
-        for pid in pids.prefix(Int(max(0, count))) where pid > 1 {
-            guard let info = ProcessService.details(pid), info.pbi_uid == getuid(), info.pbi_status == UInt32(SSTOP),
-                  pid_t(info.pbi_pgid) == pid, info.pbi_start_tvsec >= earliest, info.pbi_start_tvsec <= earliest + 120,
-                  ProcessService.processArguments(pid, buffer: &buffer).command == command else { continue }
-            return (pid, info.pbi_start_tvsec, info.pbi_start_tvusec)
-        }
-        return nil
-    }
-
-    func isSuspended(pid: pid_t, seconds: UInt64, microseconds: UInt64) -> Bool {
-        guard let info = ProcessService.details(pid) else { return false }
-        return info.pbi_start_tvsec == seconds && info.pbi_start_tvusec == microseconds && info.pbi_status == UInt32(SSTOP)
-    }
-
-    func discard(pid: pid_t, seconds: UInt64, microseconds: UInt64) {
-        let entry = ProcessEntry(pid: pid, name: "", owner: "", uid: getuid(), startedSeconds: seconds, startedMicroseconds: microseconds)
-        try? ProcessService.terminate(entry, force: true)
     }
 
     func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? {
@@ -145,17 +123,25 @@ final class TaskLogWriter: @unchecked Sendable {
     private var fd: Int32
     private var written = 0
     private let limit: Int
+    private let footerReserve: Int
+    private let truncationNote: String
+    private let truncationReserve: Int
+    private var noteBudget: Int
     private var truncated = false
     private var tailLines: [String] = []
-    /// Last non-empty line per stream: the two pipes are read independently, so their relative order is approximate.
-    private var lastLines: [String: String] = [:]
+    /// Pipes are read independently, so ordering across stdout and stderr is best effort.
+    private var lastLine: String?
 
     init(url: URL, limit: Int, append: Bool = false) throws {
         try TaskStore.prepareDirectory(url.deletingLastPathComponent())
         fd = open(url.path, O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_EXCL), 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        if append { written = Int(lseek(fd, 0, SEEK_END)) }
-        self.limit = limit
+        if append { written = max(0, Int(lseek(fd, 0, SEEK_END))) }
+        self.limit = max(0, limit)
+        footerReserve = min(512, self.limit / 4)
+        noteBudget = min(16 * 1024, self.limit / 4)
+        truncationNote = "output exceeded \(self.limit / 1_048_576) MB; the rest of this run's output was not saved"
+        truncationReserve = min(truncationNote.utf8.count + 3, self.limit / 4)
     }
 
     static func timestamp(_ date: Date = Date()) -> String {
@@ -167,10 +153,17 @@ final class TaskLogWriter: @unchecked Sendable {
                       parts.tm_hour, parts.tm_min, parts.tm_sec, millis)
     }
 
-    /// Header and footer lines bypass the size limit so the outcome is always recorded.
     func note(_ text: String) {
         lock.lock(); defer { lock.unlock() }
-        raw("# " + text + "\n")
+        let available = min(4096, noteBudget, limit - written - footerReserve - truncationReserve)
+        let before = written
+        writeNote(text, available: available)
+        noteBudget -= written - before
+    }
+
+    func footer(_ text: String) {
+        lock.lock(); defer { lock.unlock() }
+        writeNote(text, available: min(footerReserve, limit - written))
     }
 
     func line(_ text: String, stream: String) {
@@ -178,16 +171,15 @@ final class TaskLogWriter: @unchecked Sendable {
         let clean = text.hasSuffix("\r") ? String(text.dropLast()) : text
         tailLines.append(clean)
         if tailLines.count > 200 { tailLines.removeFirst(tailLines.count - 200) }
-        if !clean.trimmingCharacters(in: .whitespaces).isEmpty { lastLines[stream] = clean }
+        lastLine = clean
         guard !truncated else { return }
         let entry = "\(Self.timestamp()) \(stream) \(clean)\n"
-        if written + entry.utf8.count > limit {
+        if entry.utf8.count > limit - written - footerReserve - truncationReserve {
             truncated = true
-            raw("# output exceeded \(limit / 1_048_576) MB; the rest of this run's output was not saved\n")
+            writeNote(truncationNote, available: min(truncationReserve, limit - written - footerReserve))
             return
         }
         raw(entry)
-        written += entry.utf8.count
     }
 
     func tail(_ count: Int) -> [String] {
@@ -197,8 +189,7 @@ final class TaskLogWriter: @unchecked Sendable {
 
     var statusLine: String? {
         lock.lock(); defer { lock.unlock() }
-        // stdout's final line wins; a STATUS printed last to stderr also counts.
-        guard let lastLine = [lastLines["out"], lastLines["err"]].compactMap({ $0 }).first(where: { $0.hasPrefix("STATUS:") }) else { return nil }
+        guard let lastLine, lastLine.hasPrefix("STATUS:") else { return nil }
         let text = lastLine.dropFirst("STATUS:".count).trimmingCharacters(in: .whitespaces)
         return text.isEmpty ? nil : String(text.prefix(200))
     }
@@ -208,16 +199,30 @@ final class TaskLogWriter: @unchecked Sendable {
         if fd >= 0 { Darwin.close(fd); fd = -1 }
     }
 
+    private func writeNote(_ text: String, available: Int) {
+        guard available >= 3 else { return }
+        let bytes = text.utf8
+        let bodyBudget = available - 3 // "# " and newline
+        if bytes.count <= bodyBudget {
+            raw("# " + text + "\n")
+            return
+        }
+        let suffix = bodyBudget >= 3 ? "…" : ""
+        var end = bytes.index(bytes.startIndex, offsetBy: bodyBudget - suffix.utf8.count)
+        while end > bytes.startIndex && bytes[end] & 0xc0 == 0x80 { end = bytes.index(before: end) }
+        raw("# " + String(decoding: bytes[..<end], as: UTF8.self) + suffix + "\n")
+    }
+
     private func raw(_ text: String) {
         guard fd >= 0 else { return }
-        var data = Array(text.utf8)
+        let data = Array(text.utf8)
         var offset = 0
         while offset < data.count {
-            let result = data.withUnsafeMutableBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), $0.count - offset) }
-            if result < 0 { if errno == EINTR { continue }; return }
+            let result = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), $0.count - offset) }
+            if result <= 0 { if result < 0 && errno == EINTR { continue }; return }
+            written += result
             offset += result
         }
-        data.removeAll()
     }
 }
 
@@ -227,25 +232,37 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     let pidStartMicroseconds: UInt64
     private let log: TaskLogWriter
     private let grace: TimeInterval
+    private let timeout: TimeInterval
     private let started = Date()
     private let lock = NSLock()
+    private let leaderReaped = DispatchGroup()
+    private let escalation = DispatchGroup()
     private var reason: RunStatus?
+    private var exitTime: Date?
     /// While false the leader is at most a zombie, so its PID (and group ID) cannot be reused.
     private var reaped = false
     private var outcome: RunOutcome?
     private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
     private var stopping = false
+    private var escalated = false
+    private var resumed = false
 
-    private init(pid: pid_t, log: TaskLogWriter, grace: TimeInterval) {
+    private init(pid: pid_t, log: TaskLogWriter, grace: TimeInterval, timeout: TimeInterval) {
         self.pid = pid
         self.log = log
         self.grace = grace
+        self.timeout = timeout
         let info = ProcessService.details(pid)
         pidStartSeconds = info?.pbi_start_tvsec ?? 0
         pidStartMicroseconds = info?.pbi_start_tvusec ?? 0
     }
 
     static func start(_ request: LaunchRequest, grace: TimeInterval) throws -> LiveTaskProcess {
+        guard !request.argv.contains(where: \.containsNUL),
+              !request.workingDirectory.containsNUL, !request.logURL.path.containsNUL,
+              !request.environment.contains(where: { $0.key.containsNUL || $0.value.containsNUL }) else {
+            throw LaunchFailure(message: "The command, paths and environment must not contain NUL characters.")
+        }
         let log: TaskLogWriter
         do { log = try TaskLogWriter(url: request.logURL, limit: request.maxLogBytes) }
         catch { throw LaunchFailure(message: "Could not create the log: \(error.localizedDescription)") }
@@ -257,7 +274,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         // Environment values are never written to the log.
 
         func fail(_ message: String) -> LaunchFailure {
-            log.note("could not start: \(message)")
+            log.footer("could not start: \(message)")
             log.close()
             return LaunchFailure(message: message)
         }
@@ -268,13 +285,20 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: request.workingDirectory, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw fail("The working folder \(request.workingDirectory) does not exist.")
         }
-        var outPipe: [Int32] = [-1, -1], errPipe: [Int32] = [-1, -1]
+        var outPipe: [Int32] = [-1, -1], errPipe: [Int32] = [-1, -1], wakePipe: [Int32] = [-1, -1]
         guard pipe(&outPipe) == 0 else { throw fail(String(cString: strerror(errno))) }
         guard pipe(&errPipe) == 0 else {
             outPipe.forEach { close($0) }
             throw fail(String(cString: strerror(errno)))
         }
-        for fd in [outPipe[0], errPipe[0]] { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+        guard pipe(&wakePipe) == 0 else {
+            let message = String(cString: strerror(errno))
+            (outPipe + errPipe).forEach { close($0) }
+            throw fail(message)
+        }
+        for fd in [outPipe[0], errPipe[0]] + wakePipe { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+        // The reader may already be gone when the wake byte is written.
+        _ = fcntl(wakePipe[1], F_SETNOSIGPIPE, 1)
 
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
@@ -308,24 +332,22 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         guard result == 0 else {
             close(outPipe[0])
             close(errPipe[0])
+            wakePipe.forEach { close($0) }
             throw fail("\(executable): \(String(cString: strerror(result)))")
         }
         log.note("pid \(pid)")
-        let process = LiveTaskProcess(pid: pid, log: log, grace: grace)
-        process.run(out: outPipe[0], err: errPipe[0], timeout: request.timeout)
+        let process = LiveTaskProcess(pid: pid, log: log, grace: grace, timeout: request.timeout)
+        process.run(out: outPipe[0], err: errPipe[0], wake: wakePipe)
         return process
     }
 
-    private func run(out: Int32, err: Int32, timeout: TimeInterval) {
-        var wakePipe: [Int32] = [-1, -1]
-        _ = pipe(&wakePipe)
-        let wake = wakePipe
-        // The reader may already be gone when the wake byte is written.
-        _ = fcntl(wake[1], F_SETNOSIGPIPE, 1)
+    private func run(out: Int32, err: Int32, wake: [Int32]) {
+        leaderReaped.enter()
         let readerDone = DispatchSemaphore(value: 0)
         let log = self.log
+        let drainTime = min(0.2, max(0, grace))
         let reader = Thread {
-            Self.read(out: out, err: err, wake: wake[0], log: log)
+            Self.read(out: out, err: err, wake: wake[0], drainTime: drainTime, log: log)
             close(out); close(err); close(wake[0])
             readerDone.signal()
         }
@@ -341,56 +363,82 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
                 waitFailed = errno
                 break
             }
+            let observedExit = waitFailed == 0 ? Date() : nil
             if waitFailed != 0 { log.note("waitid failed (\(String(cString: strerror(waitFailed)))); polling for exit") }
             var status: Int32 = 0
+            var exitKnown = false
+            var wakeWriter = wake[1]
+            func wakeReader() {
+                guard wakeWriter >= 0 else { return }
+                _ = write(wakeWriter, "x", 1)
+                close(wakeWriter)
+                wakeWriter = -1
+            }
             while true {
                 lock.lock()
+                if stopping && !escalated {
+                    // Keep the leader's PID reserved so escalation can still signal the old group.
+                    let exited = waitFailed == 0 || ProcessService.details(pid)?.pbi_status == UInt32(SZOMB)
+                    if exited { exitTime = exitTime ?? observedExit ?? Date() }
+                    lock.unlock()
+                    if exited {
+                        wakeReader()
+                        escalation.wait()
+                    } else {
+                        usleep(50_000)
+                    }
+                    continue
+                }
                 let result = waitpid(pid, &status, WNOHANG)
                 let error = errno
                 if result == pid || (result < 0 && error != EINTR) {
+                    exitKnown = result == pid
+                    exitTime = exitTime ?? observedExit ?? Date()
                     reaped = true
                     lock.unlock()
+                    leaderReaped.leave()
                     break
                 }
                 lock.unlock()
                 usleep(50_000)
             }
-            // Let late output arrive, but do not wait for descendants that still hold the pipes.
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { _ = write(wake[1], "x", 1); close(wake[1]) }
+            // Drain available output, with a deadline even if descendants keep both pipes busy.
+            wakeReader()
             readerDone.wait()
-            finish(status: status)
+            finish(status: exitKnown ? status : nil)
         }
         waiter.name = "task-wait-\(pid)"
         waiter.start()
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-            self?.terminate(reason: .timedOut)
-        }
     }
 
-    private static func read(out: Int32, err: Int32, wake: Int32, log: TaskLogWriter) {
+    private static func read(out: Int32, err: Int32, wake: Int32, drainTime: TimeInterval, log: TaskLogWriter) {
         var fds = [pollfd(fd: out, events: Int16(POLLIN), revents: 0), pollfd(fd: err, events: Int16(POLLIN), revents: 0),
                    pollfd(fd: wake, events: Int16(POLLIN), revents: 0)]
         var pending: [[UInt8]] = [[], []]
         var open = [true, true]
         var buffer = [UInt8](repeating: 0, count: 65_536)
         func flush(_ index: Int, all: Bool) {
-            while let newline = pending[index].firstIndex(of: 10) {
-                log.line(String(decoding: pending[index][..<newline], as: UTF8.self), stream: index == 0 ? "out" : "err")
-                pending[index].removeSubrange(...newline)
+            let stream = index == 0 ? "out" : "err"
+            var start = pending[index].startIndex
+            while let newline = pending[index][start...].firstIndex(of: 10) {
+                log.line(String(decoding: pending[index][start..<newline], as: UTF8.self), stream: stream)
+                start = newline + 1
             }
+            if start > 0 { pending[index].removeFirst(start) }
             // Very long lines are split instead of buffered without bound.
             if all || pending[index].count > 16_384, !pending[index].isEmpty {
-                log.line(String(decoding: pending[index], as: UTF8.self), stream: index == 0 ? "out" : "err")
+                log.line(String(decoding: pending[index], as: UTF8.self), stream: stream)
                 pending[index].removeAll()
             }
         }
-        var stopAfterDrain = false
+        var drainDeadline: DispatchTime?
         while open[0] || open[1] {
+            if let drainDeadline, DispatchTime.now() >= drainDeadline { break }
             for index in fds.indices { fds[index].fd = index < 2 && !open[index] ? -1 : fds[index].fd; fds[index].revents = 0 }
-            let ready = poll(&fds, nfds_t(fds.count), stopAfterDrain ? 0 : -1)
+            let ready = poll(&fds, nfds_t(fds.count), drainDeadline == nil ? -1 : 0)
             if ready < 0 { if errno == EINTR { continue }; break }
             if ready == 0 { break } // drained after wake
-            if fds[2].revents != 0 { stopAfterDrain = true; fds[2].fd = -1 }
+            if fds[2].revents != 0 { drainDeadline = .now() + drainTime; fds[2].fd = -1 }
             for index in 0..<2 where open[index] && fds[index].revents != 0 {
                 let count = buffer.withUnsafeMutableBytes { Darwin.read(fds[index].fd, $0.baseAddress, $0.count) }
                 if count > 0 {
@@ -405,24 +453,28 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         flush(1, all: true)
     }
 
-    private func finish(status: Int32) {
+    private func finish(status: Int32?) {
         lock.lock()
         let reason = self.reason
+        let endedAt = exitTime
         lock.unlock()
         var result: RunOutcome
-        let exited = status & 0x7f == 0
-        let code = (status >> 8) & 0xff
-        let signal = status & 0x7f
+        let exited = status.map { $0 & 0x7f == 0 } == true
+        let code = status.map { ($0 >> 8) & 0xff }
+        let signal = status.map { $0 & 0x7f }
         switch reason {
         case .some(let reason): result = RunOutcome(status: reason)
         case .none where exited && code == 0: result = RunOutcome(status: .succeeded)
+        case .none where status == nil: result = RunOutcome(status: .interrupted)
         case .none: result = RunOutcome(status: .failed)
         }
         if exited { result.exitCode = code } else { result.signal = signal }
         result.summary = log.statusLine
-        let duration = Date().timeIntervalSince(started)
-        log.note("finished \(TaskLogWriter.timestamp()) after \(String(format: "%.1f", duration)) s: \(result.status.rawValue)"
-                 + (exited ? ", exit \(code)" : ", signal \(signal)"))
+        result.endedAt = endedAt
+        let duration = (endedAt ?? Date()).timeIntervalSince(started)
+        let detail = result.exitCode.map { ", exit \($0)" } ?? result.signal.map { ", signal \($0)" } ?? ", exit code unknown"
+        log.footer("finished \(TaskLogWriter.timestamp()) after \(String(format: "%.1f", duration)) s: \(result.status.rawValue)"
+                 + detail)
         log.close()
         lock.lock()
         outcome = result
@@ -434,37 +486,61 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
 
     func tail(_ count: Int) -> [String] { log.tail(count) }
 
+    var endedAt: Date? {
+        lock.lock(); defer { lock.unlock() }
+        return exitTime
+    }
+
     func resume() {
         lock.lock(); defer { lock.unlock() }
-        if !reaped { kill(pid, SIGCONT) }
+        guard !reaped, !resumed else { return }
+        resumed = true
+        kill(pid, SIGCONT)
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.terminate(reason: .timedOut)
+        }
+    }
+
+    func abortBeforeResume() {
+        lock.lock()
+        guard !resumed else { lock.unlock(); return }
+        if !reaped { kill(pid, SIGKILL) }
+        lock.unlock()
+        leaderReaped.wait()
     }
 
     func stop() { terminate(reason: .stopped) }
 
     private func terminate(reason: RunStatus) {
         lock.lock()
-        guard outcome == nil, !stopping else { lock.unlock(); return }
+        guard resumed, !reaped, !stopping, ProcessService.details(pid)?.pbi_status != UInt32(SZOMB) else {
+            lock.unlock()
+            return
+        }
         stopping = true
         self.reason = reason
+        escalation.enter()
         let tree = TaskTermination.tree(leader: pid)
-        // Safe only while the leader is unreaped: its PID still names our group.
-        if !reaped {
-            killpg(pid, SIGTERM)
-            // A stopped (never resumed) group receives SIGTERM only once continued.
-            killpg(pid, SIGCONT)
-        }
+        killpg(pid, SIGTERM)
+        // A stopped group can handle SIGTERM once continued.
+        killpg(pid, SIGCONT)
         lock.unlock()
-        log.note(reason == .timedOut ? "timeout reached; stopping the process group" : "stop requested; stopping the process group")
-        let grace = self.grace
-        Task.detached { [weak self] in
-            _ = await ProcessService.stop(tree, grace: grace)
-            self?.forceGroup()
+        let deadline = DispatchTime.now() + grace
+        for entry in tree where entry.processGroup != pid {
+            try? ProcessService.terminate(entry)
         }
-    }
-
-    private func forceGroup() {
-        lock.lock(); defer { lock.unlock() }
-        if !reaped { killpg(pid, SIGKILL) }
+        DispatchQueue.global().asyncAfter(deadline: deadline) { [self] in
+            lock.lock()
+            killpg(pid, SIGKILL)
+            // Keep identity checks for descendants outside the original group.
+            for entry in tree where entry.processGroup != pid || ProcessService.details(entry.pid)?.pbi_pgid != UInt32(pid) {
+                try? ProcessService.terminate(entry, force: true)
+            }
+            escalated = true
+            lock.unlock()
+            escalation.leave()
+        }
+        log.note(reason == .timedOut ? "timeout reached; stopping the process group" : "stop requested; stopping the process group")
     }
 
     func waitForExit() async -> RunOutcome {
@@ -497,12 +573,14 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
     private let log: TaskLogWriter?
 
     init?(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, grace: TimeInterval) {
+        guard pid > 1, seconds > 0, let info = ProcessService.details(pid), info.pbi_uid == getuid(),
+              info.pbi_start_tvsec == seconds, info.pbi_start_tvusec == microseconds,
+              info.pbi_status != UInt32(SSTOP), info.pbi_status != UInt32(SZOMB) else { return nil }
         self.pid = pid
         pidStartSeconds = seconds
         pidStartMicroseconds = microseconds
         self.grace = grace
-        log = logURL.flatMap { try? TaskLogWriter(url: $0, limit: Int.max, append: true) }
-        guard alive else { log?.close(); return nil }
+        log = logURL.flatMap { try? TaskLogWriter(url: $0, limit: LaunchRequest.defaultMaxLogBytes, append: true) }
         log?.note("\(TaskLogWriter.timestamp()) the app restarted; output after this point was not captured")
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
         source.setEventHandler { [weak self] in self?.check() }
@@ -519,7 +597,8 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
 
     private var alive: Bool {
         guard let info = ProcessService.details(pid) else { return false }
-        return info.pbi_start_tvsec == pidStartSeconds && info.pbi_start_tvusec == pidStartMicroseconds && info.pbi_status != UInt32(SZOMB)
+        return info.pbi_uid == getuid() && info.pbi_start_tvsec == pidStartSeconds &&
+            info.pbi_start_tvusec == pidStartMicroseconds && info.pbi_status != UInt32(SZOMB)
     }
 
     private func check() {
@@ -527,20 +606,27 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         lock.lock()
         guard outcome == nil else { lock.unlock(); return }
         let result = RunOutcome(status: reason ?? .interrupted,
-                                summary: reason == nil ? "The app restarted during this run; the exit code is unknown." : nil)
+                                summary: reason == nil ? "The app restarted during this run; the exit code is unknown." : nil,
+                                endedAt: Date())
         outcome = result
         let pending = waiters
         waiters = []
         source?.cancel()
         poll?.cancel()
         lock.unlock()
-        log?.note("finished \(TaskLogWriter.timestamp()): \(result.status.rawValue) (exit code unknown)")
+        log?.footer("finished \(TaskLogWriter.timestamp()): \(result.status.rawValue) (exit code unknown)")
         log?.close()
         pending.forEach { $0.resume(returning: result) }
     }
 
     func tail(_ count: Int) -> [String] { ["Output is not available: the app restarted during this run."] }
+
+    var endedAt: Date? {
+        lock.lock(); defer { lock.unlock() }
+        return outcome?.endedAt
+    }
     func resume() {}
+    func abortBeforeResume() {}
     func stop() { terminate(.stopped) }
 
     private func terminate(_ reason: RunStatus) {
@@ -550,6 +636,10 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         lock.unlock()
         guard alive else { check(); return }
         let tree = TaskTermination.tree(leader: pid)
+        guard tree.contains(where: {
+            $0.pid == pid && $0.uid == getuid() &&
+                $0.startedSeconds == pidStartSeconds && $0.startedMicroseconds == pidStartMicroseconds
+        }), alive else { check(); return }
         let grace = self.grace
         Task.detached { [weak self] in
             _ = await ProcessService.stop(tree, grace: grace)

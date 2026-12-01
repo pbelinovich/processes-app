@@ -6,14 +6,14 @@ import ServiceManagement
 @main
 enum ProcessesMenuApp {
     static func main() {
-        if CommandLine.arguments.contains(where: TaskCLI.commands.contains) {
-            let others = { NSRunningApplication.runningApplications(withBundleIdentifier: "local.processes.menubar")
-                .contains { $0.processIdentifier != getpid() } }
+        let store = TaskStore.standard
+        if TaskCLI.isInvocation(CommandLine.arguments) {
             let result = TaskCLI.run(CommandLine.arguments, environment: TaskCLI.Environment(
-                store: .standard,
-                isAppRunning: others,
-                post: { name, id in
-                    DistributedNotificationCenter.default().postNotificationName(.init(name), object: id, userInfo: nil, deliverImmediately: true)
+                store: store,
+                isAppRunning: { store.hasScheduler },
+                post: { name, scope, id in
+                    DistributedNotificationCenter.default().postNotificationName(
+                        .init(name), object: scope, userInfo: id.map { [TaskCLI.notificationTaskID: $0] }, deliverImmediately: true)
                 }))
             if result.code == 0 { print(result.output) } else { fputs(result.output + "\n", stderr) }
             exit(result.code)
@@ -32,8 +32,20 @@ enum ProcessesMenuApp {
                 exit(1)
             }
         }
+        let schedulerLock: Int32
+        do {
+            guard let fd = try store.acquireSchedulerLock() else {
+                fputs("Processes is already running for this support directory.\n", stderr)
+                return
+            }
+            schedulerLock = fd
+        } catch {
+            fputs("Could not lock the Processes support directory: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+        defer { close(schedulerLock) }
         let app = NSApplication.shared
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(store: store)
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
         app.run()
@@ -57,7 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var quickMenuTask: Task<Void, Never>?
     private var powerSourceNotification: CFRunLoopSource?
     private let quickLoginItem = NSMenuItem(title: "Open at Login", action: nil, keyEquivalent: "")
-    private let scheduler = TaskScheduler(store: .standard)
+    private let scheduler: TaskScheduler
     private var taskTimer: DispatchSourceTimer?
     private var failedTasks: [String] = []
     private var systemObservers: [NSObjectProtocol] = []
@@ -66,11 +78,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// announcement kept one core busy forever.
     private var drawnButtonState: ButtonState?
 
+    init(store: TaskStore = .standard) {
+        scheduler = TaskScheduler(store: store)
+        super.init()
+    }
+
     struct ButtonState: Equatable {
         var dark: Bool
         var leftoverCount: Int
         var sleepDisabled: Bool?
         var taskFailed: Bool
+
+        var color: NSColor { leftoverCount > 0 ? .systemOrange : dark ? .white : .black }
     }
 
     /// Status bars ignore contentTintColor for template symbols once the button has a title,
@@ -79,19 +98,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let button = item?.button else { return }
         let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let state = ButtonState(dark: dark, leftoverCount: leftoverCount, sleepDisabled: sleepDisabled, taskFailed: !failedTasks.isEmpty)
-        guard state != drawnButtonState else { return }
-        drawnButtonState = state
-        let color: NSColor = leftoverCount > 0 ? .systemOrange : dark ? .white : .black
-        button.image = StatusIcon.make(color: color, sleepDisabled: sleepDisabled == true, taskFailed: !failedTasks.isEmpty)
-        button.attributedTitle = NSAttributedString(string: leftoverCount > 0 ? " \(leftoverCount)" : "", attributes: [
-            .foregroundColor: color,
-            .font: NSFont.menuBarFont(ofSize: 0)
-        ])
-        let tasks = leftoverCount > 0 ? "Left behind by agents: \(leftoverCount)" : "Processes · no processes left behind by agents"
-        let sleep = sleepDisabled.map { $0 ? "Mac sleep disabled" : "Normal Mac sleep" } ?? "Sleep status unknown"
-        let failures = failedTasks.isEmpty ? "" : "\nTask failed: " + failedTasks.joined(separator: ", ")
-        button.toolTip = tasks + "\n" + sleep + failures
-        button.setAccessibilityLabel(button.toolTip)
+        renderButton(button, state: state, failedTaskNames: failedTasks)
+    }
+
+    func renderButton(_ button: NSButton, state: ButtonState, failedTaskNames: [String]) {
+        if state != drawnButtonState {
+            let previous = drawnButtonState
+            drawnButtonState = state
+            if previous?.color != state.color || (previous?.sleepDisabled == true) != (state.sleepDisabled == true)
+                || previous?.taskFailed != state.taskFailed {
+                button.image = StatusIcon.make(color: state.color, sleepDisabled: state.sleepDisabled == true, taskFailed: state.taskFailed)
+            }
+            if previous?.leftoverCount != state.leftoverCount {
+                button.attributedTitle = NSAttributedString(string: state.leftoverCount > 0 ? " \(state.leftoverCount)" : "", attributes: [
+                    .foregroundColor: state.color,
+                    .font: NSFont.menuBarFont(ofSize: 0)
+                ])
+            }
+        }
+        let tasks = state.leftoverCount > 0 ? "Left behind by agents: \(state.leftoverCount)" : "Processes · no processes left behind by agents"
+        let sleep = state.sleepDisabled.map { $0 ? "Mac sleep disabled" : "Normal Mac sleep" } ?? "Sleep status unknown"
+        let failures = failedTaskNames.isEmpty ? "" : "\nTask failed: " + failedTaskNames.joined(separator: ", ")
+        let tooltip = tasks + "\n" + sleep + failures
+        if button.toolTip != tooltip {
+            button.toolTip = tooltip
+            button.setAccessibilityLabel(tooltip)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -194,11 +226,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         // The command line (and agents using it) edit tasks.json under a lock, then ask the app to reload or run.
         let distributed = DistributedNotificationCenter.default()
-        systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.changedNotification), object: nil, queue: .main) { [weak self] _ in
+        let scope = scheduler.store.notificationScope
+        systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.changedNotification), object: scope, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.scheduler.reloadFromDisk() }
         })
-        systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.runNotification), object: nil, queue: .main) { [weak self] note in
-            let id = note.object as? String
+        systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.runNotification), object: scope, queue: .main) { [weak self] note in
+            let id = note.userInfo?[TaskCLI.notificationTaskID] as? String
             MainActor.assumeIsolated {
                 guard let self, let id else { return }
                 self.scheduler.reloadFromDisk()
