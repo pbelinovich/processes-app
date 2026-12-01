@@ -99,7 +99,8 @@ enum Attribution {
             } else if let agent = chain.first(where: { agents[$0.pid] != nil && !isAgentHelper($0) }),
                       let kind = agents[agent.pid] {
                 let markers = agentMarkers[agent.pid] ?? []
-                let marker = markers.count == 1 ? markers.first : nil
+                // A Codex daemon's unmarked children can be shared across threads.
+                let marker = !isCodexDaemon(agent) && markers.count == 1 ? markers.first : nil
                 identity = Identity(kind: kind, marker: marker, agent: agent)
             } else {
                 identity = nil
@@ -123,8 +124,8 @@ enum Attribution {
                 } else if isCodexDaemon(agent) {
                     // A daemon's existence says nothing about a particular thread's activity.
                     let age = file.map { max(0, now.timeIntervalSince($0.modifiedAt)) }
-                    // No file means unknown idle duration; never manufacture a last-active time.
-                    state = age.map { $0 <= 600 ? .active : .idle(seconds: Int($0)) } ?? .idle(seconds: 0)
+                    // Exclude a live thread from bulk stopping until we have evidence it is idle.
+                    state = age.map { $0 <= 600 ? .active : .idle(seconds: Int($0)) } ?? .active
                 } else { state = .active }
             } else { state = .ended }
             let items = grouped(entries).filter { item in

@@ -58,12 +58,21 @@ enum AttributionChecks {
                                          sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-600.5))])
         precondition(boundary.liveSessions.isEmpty && boundary.leftoverSessions[0].state == .idle(seconds: 600))
         let missingFile = Attribution.build(from: daemonTree, now: now)
-        precondition(missingFile.liveSessions.isEmpty && missingFile.leftoverSessions.count == 1)
-        let daemonPool = Attribution.build(from: [daemonTree[0],
-            entry(302, "npm exec", parent: 300, command: "npm exec @playwright/mcp --headless")], now: now)
+        precondition(missingFile.leftoverSessions.isEmpty && missingFile.leftoverCount == 0)
+        precondition(missingFile.liveSessions.count == 1 && missingFile.liveSessions[0].state == .active)
+        precondition(missingFile.liveSessions[0].processes.map(\.id) == [301])
+        let pool = entry(302, "npm exec", parent: 300, command: "npm exec @playwright/mcp --headless")
+        let daemonPool = Attribution.build(from: [daemonTree[0], pool], now: now)
         precondition(daemonPool.leftoverSessions.isEmpty && daemonPool.leftoverCount == 0, "Daemon-owned MCP pools are not leftovers")
         precondition(daemonPool.liveSessions.count == 1 && daemonPool.liveSessions[0].state == .host)
         precondition(daemonPool.liveSessions[0].processes.map(\.entry.pid) == [302] && daemonPool.liveSessions[0].processes[0].role == .mcp)
+        let mixedDaemon = Attribution.build(from: daemonTree + [pool,
+            entry(303, "worker", parent: 302),
+            entry(304, "worker", parent: 301)],
+            now: now, sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))])
+        precondition(mixedDaemon.liveSessions.count == 1 && mixedDaemon.liveSessions[0].state == .host)
+        precondition(Set(mixedDaemon.liveSessions[0].processes.flatMap(\.tree).map(\.pid)) == [302, 303])
+        precondition(Set(mixedDaemon.leftoverSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid)) == [301, 304])
         let idleDaemon = Attribution.build(from: [daemonTree[0]], now: now)
         precondition(idleDaemon.liveSessions.isEmpty && idleDaemon.leftoverSessions.isEmpty, "A daemon without tasks is not a session row")
         let noAgent = Attribution.build(from: Array(daemonTree.dropFirst()), now: now,
