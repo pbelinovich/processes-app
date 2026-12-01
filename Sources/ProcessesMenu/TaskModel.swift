@@ -140,7 +140,9 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     }
 
     /// Problems that block saving. Secrets must not be stored in the config.
-    var validationErrors: [String] {
+    var validationErrors: [String] { validationErrors(checkWorkingDirectory: true) }
+
+    func validationErrors(checkWorkingDirectory: Bool) -> [String] {
         var errors: [String] = []
         if id.isEmpty { errors.append("Task id must not be empty.") }
         if name.trimmingCharacters(in: .whitespaces).isEmpty { errors.append("Enter a name.") }
@@ -156,7 +158,8 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
             errors.append("Tasks run without administrator rights; sudo is not allowed.")
         }
         var isDirectory: ObjCBool = false
-        if !FileManager.default.fileExists(atPath: expandedWorkingDirectory, isDirectory: &isDirectory) || !isDirectory.boolValue {
+        if checkWorkingDirectory,
+           !FileManager.default.fileExists(atPath: expandedWorkingDirectory, isDirectory: &isDirectory) || !isDirectory.boolValue {
             errors.append("The working folder does not exist.")
         }
         if !schedule.isValid { errors.append("Check the schedule.") }
@@ -169,6 +172,29 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
             }
         }
         return errors
+    }
+
+    /// Applies just the editable fields that differ from the editor's original snapshot.
+    func applyingEditorChanges(since original: Self, to latest: Self) -> Self {
+        var result = latest
+        func copy<T: Equatable>(_ field: WritableKeyPath<Self, T>) {
+            if self[keyPath: field] != original[keyPath: field] {
+                result[keyPath: field] = self[keyPath: field]
+            }
+        }
+        copy(\.name)
+        copy(\.mode)
+        copy(\.executable)
+        copy(\.arguments)
+        copy(\.script)
+        copy(\.workingDirectory)
+        copy(\.schedule)
+        copy(\.needsNetwork)
+        copy(\.timeoutMinutes)
+        copy(\.catchUpLimitHours)
+        copy(\.path)
+        copy(\.environment)
+        return result
     }
 
     static func looksSecret(_ key: String) -> Bool {

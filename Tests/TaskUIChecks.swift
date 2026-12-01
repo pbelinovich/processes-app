@@ -142,6 +142,18 @@ enum TaskUIChecks {
         editor.every.stringValue = String(Int.max)
         editor.changed()
         precondition(!editor.current().schedule.isValid, "an oversized hourly interval is rejected in preview and on save")
+        var unusual = scheduler.tasks.first { $0.id == "backup" }!
+        unusual.arguments = ["one\nargument", "ends", ""]
+        unusual.environment = ["MULTILINE": "one\ntwo=three"]
+        let unusualEditor = TaskEditorController(task: unusual)
+        _ = unusualEditor.view
+        unusualEditor.name.stringValue = "Renamed"
+        precondition(unusualEditor.current().arguments == unusual.arguments
+                     && unusualEditor.current().environment == unusual.environment, "renaming preserves untouched args and env exactly")
+        unusualEditor.arguments.string = "one\nargument\nends"
+        unusualEditor.environment.string = "MULTILINE=single"
+        precondition(unusualEditor.current().arguments == ["one", "argument", "ends"]
+                     && unusualEditor.current().environment == ["MULTILINE": "single"], "edited args and env still use the form syntax")
 
         // Menu bar: failure dot keeps size and alignment; orange count unaffected.
         for color in [NSColor.black, .white, .systemOrange] {

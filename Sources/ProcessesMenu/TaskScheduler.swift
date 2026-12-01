@@ -302,13 +302,16 @@ final class TaskScheduler {
         })
     }
 
-    func update(_ task: TaskDefinition) throws {
+    func update(_ task: TaskDefinition, original: TaskDefinition) throws {
         guard configError == nil else { throw EditError.configBroken }
         let errors = task.validationErrors
         guard errors.isEmpty else { throw EditError.invalid(errors) }
         apply(try store.modify { config in
             guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else { throw EditError.unknownTask }
-            config.tasks[index] = task
+            let updated = task.applyingEditorChanges(since: original, to: config.tasks[index])
+            let mergedErrors = updated.validationErrors(checkWorkingDirectory: false)
+            guard mergedErrors.isEmpty else { throw EditError.invalid(mergedErrors) }
+            config.tasks[index] = updated
         })
     }
 

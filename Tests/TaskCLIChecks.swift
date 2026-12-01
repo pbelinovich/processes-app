@@ -110,6 +110,15 @@ enum TaskCLIChecks {
         expect(raced.code == 0 && validationCount == 2 && concurrent.tasks[0].name == "Updated concurrently"
                && !concurrent.tasks[0].enabled, "a concurrent edit is retained and validation retries without the lock")
         expect(cli("--enable-task", "hello").code == 0, "restore task for later checks")
+        let opened = scheduler.tasks[0]
+        var edited = opened
+        edited.name = "From the editor"
+        let commandChange = cli("--update-task", "-", stdin: #"{"id":"hello","enabled":false,"arguments":["CLI argument"]}"#)
+        expect(commandChange.code == 0, "a CLI edit lands while the editor is open")
+        try scheduler.update(edited, original: opened)
+        expect(scheduler.tasks[0].name == "From the editor" && !scheduler.tasks[0].enabled
+               && scheduler.tasks[0].arguments == ["CLI argument"], "saving a stale editor merges only its own changes")
+        expect(cli("--enable-task", "hello").code == 0, "restore task after editor checks")
 
         // The app and the command line edit the same file without losing each other's changes.
         var second = TaskDefinition(name: "From app", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 30))

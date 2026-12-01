@@ -3,8 +3,11 @@ import AppKit
 /// Add / edit form. Shows exactly what will run, as whom, where, with which PATH, before saving.
 @MainActor
 final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextViewDelegate {
-    private var task: TaskDefinition
+    private let task: TaskDefinition
     private let isNew: Bool
+    private var initialForm: TaskDefinition?
+    private var initialArguments = ""
+    private var initialEnvironment = ""
     var onSave: ((TaskDefinition) throws -> Void)?
     var onClose: (() -> Void)?
 
@@ -200,6 +203,9 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         ])
         view = root
         fill()
+        initialArguments = arguments.string
+        initialEnvironment = environment.string
+        initialForm = formValue()
         changed()
     }
 
@@ -238,12 +244,20 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
 
     /// The definition as currently entered.
     func current() -> TaskDefinition {
+        let entered = formValue()
+        guard let initialForm else { return entered }
+        return entered.applyingEditorChanges(since: initialForm, to: task)
+    }
+
+    private func formValue() -> TaskDefinition {
         var result = task
         result.name = name.stringValue.trimmingCharacters(in: .whitespaces)
         result.mode = mode.selectedSegment == 1 ? .shell : .direct
         result.executable = executable.stringValue.trimmingCharacters(in: .whitespaces)
-        result.arguments = arguments.string.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        while result.arguments.last?.isEmpty == true { result.arguments.removeLast() }
+        if arguments.string != initialArguments {
+            result.arguments = arguments.string.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            while result.arguments.last?.isEmpty == true { result.arguments.removeLast() }
+        }
         result.script = script.string
         result.workingDirectory = folder.stringValue.trimmingCharacters(in: .whitespaces)
         let components = Calendar.current.dateComponents([.hour, .minute], from: time.dateValue)
@@ -262,12 +276,14 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         result.catchUpLimitHours = limitEnabled.state == .on ? (Int(limit.stringValue) ?? 0) : nil
         let pathValue = path.stringValue.trimmingCharacters(in: .whitespaces)
         result.path = pathValue.isEmpty ? nil : pathValue
-        var variables: [String: String] = [:]
-        for line in environment.string.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
-            let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            variables[String(parts[0]).trimmingCharacters(in: .whitespaces)] = parts.count > 1 ? String(parts[1]) : ""
+        if environment.string != initialEnvironment {
+            var variables: [String: String] = [:]
+            for line in environment.string.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                variables[String(parts[0]).trimmingCharacters(in: .whitespaces)] = parts.count > 1 ? String(parts[1]) : ""
+            }
+            result.environment = variables
         }
-        result.environment = variables
         return result
     }
 
