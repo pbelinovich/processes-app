@@ -78,6 +78,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private let captureSnapshot: @Sendable () async -> AttributedSnapshot
     private var refreshTask: Task<Void, Never>?
     private var refreshPending = false
+    private var bulkStopCheck: Task<Void, Never>?
+    private let stopProcessTree: @Sendable ([ProcessEntry]) async -> StopResult
     private var stopTask: Task<Void, Never>?
     private var followupTask: Task<Void, Never>?
     private var statusMessage: String?
@@ -95,11 +97,13 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     init(captureSnapshot: @escaping @Sendable () async -> AttributedSnapshot = {
         await Task.detached(priority: .utility) { Attribution.snapshot() }.value
     }, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil,
-       sleepVerificationInterval: TimeInterval = 60) {
+       sleepVerificationInterval: TimeInterval = 60,
+       stopProcessTree: @escaping @Sendable ([ProcessEntry]) async -> StopResult = { await ProcessService.stop($0) }) {
         self.captureSnapshot = captureSnapshot
         self.sleepControl = sleepControl
         self.setIdleSleepAssertion = setIdleSleepAssertion ?? IdleSleepAssertion().setEnabled
         self.sleepVerificationInterval = sleepVerificationInterval
+        self.stopProcessTree = stopProcessTree
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -381,22 +385,20 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     @objc func refreshNow() {
-        if refreshTask != nil { refreshPending = true }
+        if refreshTask != nil || bulkStopCheck != nil { refreshPending = true }
         refreshIfNeeded()
     }
 
     private func refreshIfNeeded() {
         if panelIsOpen { refreshSystemInformation() }
-        guard refreshTask == nil else { return }
+        guard refreshTask == nil, bulkStopCheck == nil else { return }
+        refreshPending = false
         refreshTask = Task { [weak self, captureSnapshot] in
             let result = await captureSnapshot()
             guard let self else { return }
             receive(result)
             refreshTask = nil
-            if refreshPending {
-                refreshPending = false
-                refreshIfNeeded()
-            }
+            if refreshPending { refreshIfNeeded() }
         }
     }
 
@@ -619,6 +621,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private func confirmStopAll() {
+        guard stopTask == nil, bulkStopCheck == nil else { return }
         let items = snapshot.leftoverSessions.flatMap { $0.processes.filter { $0.depth == 0 } }
         guard !items.isEmpty else { return }
         let alert = NSAlert()
@@ -630,11 +633,57 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Stop all")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        stopItems(items)
+        stopConfirmedLeftovers(items)
+    }
+
+    func stopConfirmedLeftovers(_ items: [AttributedProcess]) {
+        guard stopTask == nil, bulkStopCheck == nil, !items.isEmpty else { return }
+        let confirmed = Set(items.flatMap(\.tree).map(ProcessBirth.init))
+        let inFlight = refreshTask
+        bulkStopCheck = Task { [weak self, captureSnapshot] in
+            await inFlight?.value
+            // Start a full capture after confirmation, even if the popover has closed.
+            let fresh = await captureSnapshot()
+            guard let self else { return }
+            receive(fresh)
+            bulkStopCheck = nil
+            let eligible = fresh.leftoverSessions.flatMap(\.processes).compactMap { item -> AttributedProcess? in
+                guard item.depth == 0 else { return nil }
+                let tree = item.tree.filter { confirmed.contains(ProcessBirth($0)) }
+                guard let first = tree.first else { return nil }
+                let representative = confirmed.contains(ProcessBirth(item.entry)) ? item.entry : first
+                return AttributedProcess(entry: representative, role: item.role, depth: 0, tree: tree)
+            }
+            if eligible.isEmpty {
+                statusMessage = "No confirmed processes are still left behind"
+                stopErrors = nil
+                rebuildRows()
+            } else {
+                stopItems(eligible)
+            }
+            if refreshPending { refreshIfNeeded() }
+        }
+        statusMessage = "Checking confirmed leftovers…"
+        stopErrors = nil
+        rebuildRows()
+    }
+
+    private struct ProcessBirth: Hashable {
+        let pid: pid_t
+        let uid: uid_t
+        let seconds: UInt64
+        let microseconds: UInt64
+
+        init(_ entry: ProcessEntry) {
+            pid = entry.pid
+            uid = entry.uid
+            seconds = entry.startedSeconds
+            microseconds = entry.startedMicroseconds
+        }
     }
 
     func stopItems(_ items: [AttributedProcess]) {
-        guard stopTask == nil else { return }
+        guard stopTask == nil, bulkStopCheck == nil else { return }
         var seen: Set<pid_t> = []
         let tree = items.flatMap(\.tree).filter { seen.insert($0.pid).inserted }
         guard !tree.isEmpty else { return }
@@ -642,8 +691,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         stopErrors = nil
         statusMessage = "Stopping \(items.count)…"
         rebuildRows()
-        stopTask = Task { [weak self] in
-            let result = await ProcessService.stop(tree)
+        stopTask = Task { [weak self, stopProcessTree] in
+            let result = await stopProcessTree(tree)
             guard let self else { return }
             stoppingPIDs = []
             let total = result.stopped.count + result.killed.count

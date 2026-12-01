@@ -3,16 +3,30 @@ import AppKit
 @main
 enum RefreshChecks {
     private actor HeldScans {
+        let holdCount: Int
         private(set) var count = 0
         private var waiting: [CheckedContinuation<AttributedSnapshot, Never>] = []
 
+        init(holdCount: Int = .max) { self.holdCount = holdCount }
+
         func capture() async -> AttributedSnapshot {
             count += 1
+            guard count <= holdCount else { return .empty }
             return await withCheckedContinuation { waiting.append($0) }
         }
 
         func complete(_ result: AttributedSnapshot) {
             waiting.removeFirst().resume(returning: result)
+        }
+    }
+
+    private actor RecordedStops {
+        private(set) var trees: [[pid_t]] = []
+
+        func stop(_ tree: [ProcessEntry]) -> StopResult {
+            let pids = tree.map(\.pid)
+            trees.append(pids)
+            return StopResult(stopped: pids, killed: [], failed: [:])
         }
     }
 
@@ -191,10 +205,50 @@ enum RefreshChecks {
     }
 
     @MainActor
+    private static func checkConfirmedStops() async throws {
+        let root = UIFixtures.entry(91_100, "still-leftover")
+        let child = UIFixtures.entry(91_101, "confirmed-child", parent: root.pid)
+        let oldBirth = UIFixtures.entry(91_102, "reused-pid", minutes: 25, parent: root.pid)
+        let newBirth = UIFixtures.entry(oldBirth.pid, "replacement", minutes: 1, parent: root.pid)
+        let newChild = UIFixtures.entry(91_103, "unconfirmed-child", parent: root.pid)
+        let resumed = UIFixtures.item(UIFixtures.entry(91_104, "resumed-session"), role: .server)
+        let newLeftover = UIFixtures.item(UIFixtures.entry(91_105, "unconfirmed-leftover"), role: .server)
+        let before = UIFixtures.item(root, role: .server, children: [child, oldBirth])
+        let after = UIFixtures.item(root, role: .server, children: [child, newBirth, newChild])
+        let stale = AttributedSnapshot(liveSessions: [], leftoverSessions: [
+            UIFixtures.session("confirmed", .codex, "fixture", minutes: 30, state: .ended, items: [before, resumed])
+        ], otherServers: [], all: [])
+        let fresh = AttributedSnapshot(liveSessions: [
+            UIFixtures.session("resumed", .codex, "fixture", minutes: 30, items: [resumed])
+        ], leftoverSessions: [
+            UIFixtures.session("confirmed", .codex, "fixture", minutes: 30, state: .ended, items: [after, newLeftover])
+        ], otherServers: [], all: [])
+        let scans = HeldScans(holdCount: 2)
+        let stops = RecordedStops()
+        let controller = ProcessListController(captureSnapshot: { await scans.capture() }, stopProcessTree: { await stops.stop($0) })
+        controller.refreshNow()
+        try await waitUntil { await scans.count == 1 }
+        controller.stopConfirmedLeftovers([before, resumed])
+        try await Task.sleep(for: .milliseconds(30))
+        let countBeforeCompletion = await scans.count
+        precondition(countBeforeCompletion == 1, "Validation must wait for the scan that predates confirmation")
+        await scans.complete(stale)
+        try await waitUntil { await scans.count == 2 }
+        let stopsBeforeRevalidation = await stops.trees
+        precondition(stopsBeforeRevalidation.isEmpty, "The old snapshot must never authorize a stop")
+        await scans.complete(fresh)
+        try await waitUntil { await stops.trees.count == 1 }
+        let trees = await stops.trees
+        precondition(trees == [[root.pid, child.pid]], "Only confirmed process births that are still leftovers can be stopped")
+        print("PASS: Stop All revalidates after confirmation and excludes active, recycled and new processes")
+    }
+
+    @MainActor
     static func main() async throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         try await checkCoalescing()
+        try await checkConfirmedStops()
         try await checkSleepCadence()
         try await checkSleepToggleDuringRead()
         try await checkExternalSleepChanges()
