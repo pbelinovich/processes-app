@@ -28,6 +28,16 @@ enum TaskCLIChecks {
         let work = root.appendingPathComponent("work")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         let store = TaskStore(directory: root.appendingPathComponent("support"))
+        let otherStore = TaskStore(directory: root.appendingPathComponent("other-support"))
+        guard let owner = try store.acquireSchedulerLock() else { fatalError("initial scheduler lock refused") }
+        do {
+            defer { close(owner) }
+            let duplicate = try store.acquireSchedulerLock()
+            expect(duplicate == nil && store.hasScheduler && !otherStore.hasScheduler, "the lock identifies only this store's scheduler")
+            guard let otherOwner = try otherStore.acquireSchedulerLock() else { fatalError("another store was locked") }
+            close(otherOwner)
+        }
+        expect(!store.hasScheduler, "closing the lifetime lock allows another scheduler")
         let posted = Posted()
         var input = Data()
         var running = true

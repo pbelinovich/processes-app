@@ -6,12 +6,11 @@ import ServiceManagement
 @main
 enum ProcessesMenuApp {
     static func main() {
+        let store = TaskStore.standard
         if CommandLine.arguments.contains(where: TaskCLI.commands.contains) {
-            let others = { NSRunningApplication.runningApplications(withBundleIdentifier: "local.processes.menubar")
-                .contains { $0.processIdentifier != getpid() } }
             let result = TaskCLI.run(CommandLine.arguments, environment: TaskCLI.Environment(
-                store: .standard,
-                isAppRunning: others,
+                store: store,
+                isAppRunning: { store.hasScheduler },
                 post: { name, id in
                     DistributedNotificationCenter.default().postNotificationName(.init(name), object: id, userInfo: nil, deliverImmediately: true)
                 }))
@@ -32,8 +31,20 @@ enum ProcessesMenuApp {
                 exit(1)
             }
         }
+        let schedulerLock: Int32
+        do {
+            guard let fd = try store.acquireSchedulerLock() else {
+                fputs("Processes is already running for this support directory.\n", stderr)
+                return
+            }
+            schedulerLock = fd
+        } catch {
+            fputs("Could not lock the Processes support directory: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+        defer { close(schedulerLock) }
         let app = NSApplication.shared
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(store: store)
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
         app.run()
@@ -57,7 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var quickMenuTask: Task<Void, Never>?
     private var powerSourceNotification: CFRunLoopSource?
     private let quickLoginItem = NSMenuItem(title: "Open at Login", action: nil, keyEquivalent: "")
-    private let scheduler = TaskScheduler(store: .standard)
+    private let scheduler: TaskScheduler
     private var taskTimer: DispatchSourceTimer?
     private var failedTasks: [String] = []
     private var systemObservers: [NSObjectProtocol] = []
@@ -65,6 +76,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// re-render its replicants, which re-announces effectiveAppearance; redrawing on every
     /// announcement kept one core busy forever.
     private var drawnButtonState: ButtonState?
+
+    init(store: TaskStore = .standard) {
+        scheduler = TaskScheduler(store: store)
+        super.init()
+    }
 
     struct ButtonState: Equatable {
         var dark: Bool

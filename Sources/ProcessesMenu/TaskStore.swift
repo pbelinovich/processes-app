@@ -18,6 +18,34 @@ struct TaskStore: Sendable {
 
     var configURL: URL { directory.appendingPathComponent("tasks.json") }
     var stateURL: URL { directory.appendingPathComponent("state.json") }
+    private var schedulerLockURL: URL { directory.appendingPathComponent(".scheduler.lock") }
+
+    /// The caller keeps the descriptor open for the scheduler's entire lifetime.
+    func acquireSchedulerLock() throws -> Int32? {
+        try prepareDirectory(directory)
+        let fd = open(schedulerLockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let failure = errno
+            if failure == EINTR { continue }
+            close(fd)
+            if failure == EWOULDBLOCK { return nil }
+            throw POSIXError(.init(rawValue: failure) ?? .EIO)
+        }
+        return fd
+    }
+
+    var hasScheduler: Bool {
+        let fd = open(schedulerLockURL.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        while flock(fd, LOCK_SH | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            return errno == EWOULDBLOCK
+        }
+        return false
+    }
+
     var logsURL: URL { directory.appendingPathComponent("Logs", isDirectory: true) }
     func logDirectory(_ taskID: String) -> URL {
         // The full digest fits within NAME_MAX and the key is longer than any legacy key.
