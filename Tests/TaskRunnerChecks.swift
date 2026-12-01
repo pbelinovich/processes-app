@@ -107,6 +107,34 @@ enum TaskRunnerChecks {
         let cappedText = log(cappedHeader)
         expect(outcome.status == .succeeded && headerSize <= 8192 && cappedText.contains("…")
                && cappedText.contains("captured") && cappedText.contains("succeeded, exit 0"), "long headers leave room for output and the footer")
+        do {
+            var original = rlimit()
+            expect(getrlimit(RLIMIT_FSIZE, &original) == 0, "read the test process file size limit")
+            let handler = signal(SIGXFSZ, SIG_IGN)
+            defer {
+                _ = setrlimit(RLIMIT_FSIZE, &original)
+                _ = signal(SIGXFSZ, handler)
+            }
+            var limited = original
+            limited.rlim_cur = 1024
+            expect(setrlimit(RLIMIT_FSIZE, &limited) == 0, "impose a file size limit")
+            let limitedRun = try start(request(["/bin/sh", "-c",
+                "i=0; while [ $i -lt 200 ]; do echo 'output for log failure testing'; i=$((i+1)); done; echo 'STATUS: complete'"]))
+            outcome = await limitedRun.waitForExit()
+            expect(outcome.status == .succeeded && outcome.summary?.contains("Could not write the run log") == true
+                   && outcome.summary?.contains("complete") == true && limitedRun.tail(1) == ["STATUS: complete"],
+                   "report a write failure without losing the exit status, summary or tail")
+
+            let writerRequest = request(["/bin/echo"])
+            let writer = try TaskLogWriter(url: writerRequest.logURL, limit: 8192)
+            writer.line(String(repeating: "x", count: 2048), stream: "out")
+            expect(writer.summary(addingFailureTo: nil) != nil, "record the file limit failure")
+            expect(setrlimit(RLIMIT_FSIZE, &original) == 0, "restore the file size limit")
+            writer.line("later output", stream: "out")
+            writer.close()
+            expect(writer.tail(1) == ["later output"] && !log(writerRequest).contains("later output"),
+                   "the failed sink stays disabled while the in-memory tail grows")
+        }
 
         // Timeout.
         let started = Date()
