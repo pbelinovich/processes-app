@@ -398,8 +398,16 @@ enum Attribution {
         private let home: URL
         private let lock = NSLock()
         private var paths: [AgentMarker: [String]] = [:]
-        private var nextDiscovery: [AgentKind: ContinuousClock.Instant] = [:]
+        private var schedules: [AgentKind: DiscoverySchedule] = [:]
         private var codexDirectories: [String: DirectoryStamp]?
+        private static let discoveryInterval: Duration = .seconds(60)
+        private static let maximumMissInterval: Duration = .seconds(900)
+
+        private struct DiscoverySchedule {
+            let attempted: ContinuousClock.Instant
+            let ids: Set<String>
+            let missInterval: Duration
+        }
 
         private struct DirectoryStamp: Equatable {
             let device: dev_t
@@ -436,16 +444,27 @@ enum Attribution {
             paths = paths.filter { wanted.contains($0.key) || (!includeProjects && $0.key.kind != .codex) }
             guard !wanted.isEmpty else { return [:] }
 
+            var rescanned: [AgentKind: Set<String>] = [:]
             for (kind, directory) in [(AgentKind.codex, ".codex/sessions"), (.claude, ".claude/projects")] {
                 let markers = wanted.filter { $0.kind == kind }
-                guard !markers.isEmpty, nextDiscovery[kind].map({ now >= $0 }) ?? true else { continue }
-                let discovery = discover(Set(markers.map(\.sessionID)), kind: kind, directory: directory)
+                guard !markers.isEmpty else { continue }
+                let knownPaths = markers.filter { paths[$0] != nil }
+                // Only Codex timestamps can determine whether a live thread is safe to stop.
+                if kind == .claude && knownPaths.count == markers.count { continue }
+                let ids = Set(markers.map(\.sessionID))
+                if let previous = schedules[kind] {
+                    let needsNormalInterval = (kind == .codex && !knownPaths.isEmpty) || !ids.isSubset(of: previous.ids)
+                    let delay = needsNormalInterval ? Self.discoveryInterval : previous.missInterval
+                    guard now >= previous.attempted.advanced(by: delay) else { continue }
+                }
+                let discovery = discover(ids, kind: kind, directory: directory)
                 for marker in markers { paths[marker] = discovery.matches[marker.sessionID] }
                 if kind == .codex { codexDirectories = discovery.directories }
-                nextDiscovery[kind] = now.advanced(by: .seconds(60))
+                rescanned[kind] = ids
             }
 
             var newest: [AgentMarker: (path: String, modifiedAt: Date)] = [:]
+            var readable: Set<AgentMarker> = []
             var codexDirectoriesUnchanged: Bool?
             for marker in wanted {
                 guard let candidates = paths[marker] else { continue }
@@ -461,7 +480,11 @@ enum Attribution {
                     }
                     if latest.map({ $0.modifiedAt < modified }) ?? true { latest = (path, modified) }
                 }
-                guard let latest else { continue }
+                guard let latest else {
+                    paths[marker] = nil
+                    continue
+                }
+                readable.insert(marker)
                 if marker.kind == .codex, wallTime.timeIntervalSince(latest.modifiedAt) > Attribution.codexIdleAge {
                     guard allReadable else { continue }
                     if codexDirectoriesUnchanged == nil {
@@ -470,6 +493,16 @@ enum Attribution {
                     guard codexDirectoriesUnchanged == true else { continue }
                 }
                 newest[marker] = latest
+            }
+
+            for (kind, ids) in rescanned {
+                let previousDelay = schedules[kind].flatMap { previous in
+                    ids.isSubset(of: previous.ids) ? previous.missInterval : nil
+                } ?? Self.discoveryInterval
+                let hits = ids.filter { readable.contains(AgentMarker(kind: kind, sessionID: $0)) }
+                let shouldBackOff = kind == .codex ? hits.isEmpty : hits.count < ids.count
+                let delay = shouldBackOff ? min(Self.maximumMissInterval, previousDelay * 2) : Self.discoveryInterval
+                schedules[kind] = DiscoverySchedule(attempted: now, ids: ids, missInterval: delay)
             }
 
             var projectPaths: [String: String] = [:]

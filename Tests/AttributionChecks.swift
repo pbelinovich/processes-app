@@ -23,6 +23,7 @@ enum AttributionChecks {
         checkDetachedHosts()
         try checkSessionFileCache()
         try checkCachedRolloutReplacement()
+        try checkArchiveMissBackoff()
         checkDeepAttributionAndGroupOrder()
         checkBadgeCaptureParity()
         let liveClaude = Attribution.build(from: [
@@ -332,6 +333,38 @@ enum AttributionChecks {
         precondition(files(after: 60)[codex]?.modifiedAt == now,
                      "Periodic rediscovery must include markers with an existing cached file")
         print("PASS: a warmed rollout cache excludes uncertain threads and discovers a newer file for a positive hit")
+    }
+
+    static func checkArchiveMissBackoff() throws {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: home) }
+        let archive = home.appendingPathComponent(".codex/sessions/2026/12/01", isDirectory: true)
+        try manager.createDirectory(at: archive, withIntermediateDirectories: true)
+        let cache = Attribution.SessionFileCache(home: home)
+        let start = ContinuousClock.now
+        let missing = entry(151_001, "worker", marker: codex)
+        func files(after seconds: Int, for processes: [ProcessEntry] = [missing]) -> [AgentMarker: Attribution.SessionFile] {
+            cache.files(for: processes, now: start.advanced(by: .seconds(seconds)), wallTime: now)
+        }
+        precondition(files(after: 0).isEmpty)
+        precondition(files(after: 120).isEmpty)
+        let path = archive.appendingPathComponent("rollout-ready-\(codex.sessionID).jsonl")
+        try Data().write(to: path)
+        precondition(files(after: 180).isEmpty && files(after: 359).isEmpty,
+                     "An unchanged set of missing IDs must back off after each unsuccessful attempt")
+        precondition(files(after: 360)[codex] != nil)
+
+        let other = AgentMarker(kind: .codex, sessionID: "new-wanted-thread")
+        let secondCache = Attribution.SessionFileCache(home: home)
+        try manager.removeItem(at: path)
+        precondition(secondCache.files(for: [missing], now: start, wallTime: now).isEmpty)
+        precondition(secondCache.files(for: [missing], now: start.advanced(by: .seconds(120)), wallTime: now).isEmpty)
+        try Data().write(to: archive.appendingPathComponent("rollout-ready-\(other.sessionID).jsonl"))
+        let newlyWanted = [missing, entry(151_002, "worker", marker: other)]
+        let discovered = secondCache.files(for: newlyWanted, now: start.advanced(by: .seconds(180)), wallTime: now)
+        precondition(discovered[other] != nil && discovered[codex] == nil)
+        print("PASS: archive misses back off and rediscover; new markers keep the normal interval")
     }
 
     static func checkDisplayNames() {
