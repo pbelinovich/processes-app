@@ -367,6 +367,11 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     func receive(_ result: AttributedSnapshot) {
         snapshot = result
         projectByPID = nil
+        if !expandedSessions.isEmpty || !searchDisclosure.isEmpty {
+            let sessionIDs = Set((result.liveSessions + result.leftoverSessions).map(\.id))
+            expandedSessions = expandedSessions.filter { sessionIDs.contains($0.key) }
+            searchDisclosure = searchDisclosure.filter { sessionIDs.contains($0.key) }
+        }
         onSnapshot?(result)
         if panelIsOpen, tabs.selectedSegment != Self.tasksTab { rebuildRows() }
     }
@@ -433,8 +438,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
                 default: rows.append(.gap)
                 }
             }
-            if expandedSessions[session.id] == nil { expandedSessions[session.id] = leftover || session.uiPriority == 2 }
-            let expanded = query.isEmpty ? (expandedSessions[session.id] ?? false) : (searchDisclosure[session.id] ?? true)
+            let expanded = query.isEmpty ? (expandedSessions[session.id] ?? (leftover || session.uiPriority == 2)) : (searchDisclosure[session.id] ?? true)
             rows.append(.session(session, expanded, leftover))
             if expanded {
                 let ordered = items.enumerated().sorted {

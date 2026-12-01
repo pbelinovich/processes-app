@@ -214,7 +214,15 @@ enum ScreenshotUIChecks {
         let original = fixture.liveSessions.first { $0.id == "live-vite" }!
         let nowEmpty = AgentSession(id: original.id, kind: original.kind, sessionID: original.sessionID, agentPID: original.agentPID, projectPath: original.projectPath, startedSeconds: original.startedSeconds, state: original.state, processes: [])
         defaults.receive(AttributedSnapshot(liveSessions: [nowEmpty], leftoverSessions: [], otherServers: [], all: []))
-        precondition(defaults.rows.contains { if case .session(let session, let expanded, _) = $0 { return session.id == original.id && expanded }; return false }, "Initial disclosure state must survive changes to session processes")
+        precondition(defaults.rows.contains { if case .session(let session, let expanded, _) = $0 { return session.id == original.id && !expanded }; return false },
+                     "Automatic disclosure follows the current session when the user has made no choice")
+        let quiet = fixture.liveSessions.first { $0.id == "live-codex" }!
+        let nowLeftover = AgentSession(id: quiet.id, kind: quiet.kind, sessionID: quiet.sessionID, agentPID: nil, projectPath: quiet.projectPath,
+                                       startedSeconds: quiet.startedSeconds, state: .ended, processes: quiet.processes)
+        defaults.receive(AttributedSnapshot(liveSessions: [quiet], leftoverSessions: [], otherServers: [], all: []))
+        defaults.receive(AttributedSnapshot(liveSessions: [], leftoverSessions: [nowLeftover], otherServers: [], all: []))
+        precondition(defaults.rows.contains { if case .session(let session, true, true) = $0 { return session.id == quiet.id }; return false },
+                     "A previously auto-collapsed session expands when it becomes a leftover")
         controller.activateRow(sessionRow("live-codex"))
         precondition(processIDs().contains(91_004))
         let emptyRow = sessionRow("live-empty")
@@ -281,6 +289,18 @@ enum ScreenshotUIChecks {
         precondition(badgeCount == 0 && !processIDs().isEmpty, "A closed popover keeps its rows until reopened")
         controller.showCachedRows()
         precondition(processIDs().isEmpty, "Reopening renders the latest cached snapshot synchronously")
+        controller.selectTab(0)
+        controller.receive(fixture)
+        precondition(processIDs().contains(91_010) && !processIDs().contains(91_004),
+                     "Disappeared sessions revert to default disclosure if they return")
+        controller.setQuery("figma-mcp")
+        controller.activateRow(sessionRow("live-vite"))
+        precondition(processIDs().isEmpty)
+        controller.stopUpdating()
+        controller.receive(.empty)
+        controller.receive(fixture)
+        controller.showCachedRows()
+        precondition(processIDs() == [91_012], "Search overrides are pruned even while the popover is closed")
         precondition(app.windows.allSatisfy { !$0.isVisible }, "No windows may be shown")
         print("PASS: persistent session disclosure, one inline process, search and content sizing")
     }
