@@ -129,8 +129,8 @@ final class TaskLogWriter: @unchecked Sendable {
     private var noteBudget: Int
     private var truncated = false
     private var tailLines: [String] = []
-    /// Last non-empty line per stream: the two pipes are read independently, so their relative order is approximate.
-    private var lastLines: [String: String] = [:]
+    /// Pipes are read independently, so ordering across stdout and stderr is best effort.
+    private var lastLine: String?
 
     init(url: URL, limit: Int, append: Bool = false) throws {
         try TaskStore.prepareDirectory(url.deletingLastPathComponent())
@@ -171,7 +171,7 @@ final class TaskLogWriter: @unchecked Sendable {
         let clean = text.hasSuffix("\r") ? String(text.dropLast()) : text
         tailLines.append(clean)
         if tailLines.count > 200 { tailLines.removeFirst(tailLines.count - 200) }
-        if !clean.trimmingCharacters(in: .whitespaces).isEmpty { lastLines[stream] = clean }
+        lastLine = clean
         guard !truncated else { return }
         let entry = "\(Self.timestamp()) \(stream) \(clean)\n"
         if entry.utf8.count > limit - written - footerReserve - truncationReserve {
@@ -189,8 +189,7 @@ final class TaskLogWriter: @unchecked Sendable {
 
     var statusLine: String? {
         lock.lock(); defer { lock.unlock() }
-        // stdout's final line wins; a STATUS printed last to stderr also counts.
-        guard let lastLine = [lastLines["out"], lastLines["err"]].compactMap({ $0 }).first(where: { $0.hasPrefix("STATUS:") }) else { return nil }
+        guard let lastLine, lastLine.hasPrefix("STATUS:") else { return nil }
         let text = lastLine.dropFirst("STATUS:".count).trimmingCharacters(in: .whitespaces)
         return text.isEmpty ? nil : String(text.prefix(200))
     }

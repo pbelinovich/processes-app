@@ -49,7 +49,7 @@ enum TaskRunnerChecks {
         func log(_ request: LaunchRequest) -> String { (try? String(contentsOf: request.logURL, encoding: .utf8)) ?? "" }
 
         // Success, separate argv (no shell), timestamps, stdout/stderr tagged, working folder, STATUS line.
-        let ok = request(["/bin/sh", "-c", "pwd; echo to-stderr >&2; echo 'STATUS: 3 files synced'", "ignored-arg"])
+        let ok = request(["/bin/sh", "-c", "pwd; echo to-stderr >&2; echo 'STATUS: 3 files synced' >&2", "ignored-arg"])
         var outcome = await (try start(ok)).waitForExit()
         expect(outcome.status == .succeeded && outcome.exitCode == 0, "exit 0 succeeds: \(outcome)")
         expect(outcome.summary == "3 files synced", "final STATUS: line becomes the summary: \(String(describing: outcome.summary))")
@@ -59,6 +59,13 @@ enum TaskRunnerChecks {
         expect(okLog.range(of: #"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} out"#, options: .regularExpression) != nil, "lines carry timestamps")
         if okLog.contains("waitid failed") { print("NOTE: waitid is unavailable in this environment; exit detection falls back to polling") }
         expect(mode(ok.logURL.path) == 0o600 && mode(ok.logURL.deletingLastPathComponent().path) == 0o700, "log 0600, folder 0700")
+        let streamLog = try TaskLogWriter(url: request(["/bin/echo"]).logURL, limit: 8192)
+        streamLog.line("STATUS: earlier stdout", stream: "out")
+        streamLog.line("ordinary later stderr", stream: "err")
+        expect(streamLog.statusLine == nil, "an earlier STATUS is ignored when a different line is observed last")
+        streamLog.line("STATUS: latest stderr", stream: "err")
+        expect(streamLog.statusLine == "latest stderr", "the last observed STATUS from either stream becomes the summary")
+        streamLog.close()
 
         // Non-zero exit, argument with spaces stays one argument.
         let fail = request(["/usr/bin/false"])
