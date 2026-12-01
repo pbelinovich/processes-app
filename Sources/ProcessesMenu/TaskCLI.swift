@@ -49,7 +49,7 @@ enum TaskCLI {
                 let input = try environment.readInput(value)
                 let saved = try saveDefinition(input, updating: command == "--update-task", environment: environment)
                 environment.notify(changedNotification)
-                return Result(output: try json(summary(saved, environment: environment, includeState: false)) + appliesNote(environment), code: 0)
+                return Result(output: try json(summary(saved, environment: environment)) + appliesNote(environment), code: 0)
             case "--remove-task", "--enable-task", "--disable-task":
                 guard let id = value else { throw Failure.usage("\(command) needs a task id.") }
                 let removeOffline = command == "--remove-task" && !environment.isAppRunning()
@@ -149,20 +149,22 @@ enum TaskCLI {
         }
     }
 
-    static func list(_ environment: Environment) throws -> String {
+    static func list(_ environment: Environment, loadState: (TaskStore) throws -> TaskStateFile = { try $0.loadState().0 }) throws -> String {
         switch environment.store.loadConfig() {
         case .missing: return "[]"
         case .broken(let message, _): throw Failure.usage(message)
         case .loaded(let config):
-            return try json(config.tasks.map { try summary($0, environment: environment, includeState: true) })
+            guard !config.tasks.isEmpty else { return "[]" }
+            let snapshot = try loadState(environment.store)
+            return try json(config.tasks.map { summary($0, environment: environment, snapshot: snapshot) })
         }
     }
 
-    static func summary(_ task: TaskDefinition, environment: Environment, includeState: Bool) throws -> [String: Any] {
+    private static func summary(_ task: TaskDefinition, environment: Environment, snapshot: TaskStateFile? = nil) -> [String: Any] {
         var result: [String: Any] = ["id": task.id, "name": task.name, "enabled": task.enabled, "schedule": task.schedule.summary,
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
-        guard includeState else { return result }
-        var state = try environment.store.loadState().0.tasks[task.id]
+        guard let snapshot else { return result }
+        var state = snapshot.tasks[task.id]
         state?.applyScheduleRevision(of: task)
         if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now, calendar: environment.calendar) {
             result["nextRun"] = localISO.string(from: next)

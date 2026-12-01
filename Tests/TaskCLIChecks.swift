@@ -137,6 +137,12 @@ enum TaskCLIChecks {
         let listed = cli("--list-tasks")
         let array = try JSONSerialization.jsonObject(with: Data(listed.output.utf8)) as! [[String: Any]]
         expect(array.count == 3 && array.contains { $0["id"] as? String == "hello" && $0["nextRun"] != nil }, "list has next runs: \(listed.output)")
+        var stateLoads = 0
+        _ = try TaskCLI.list(TaskCLI.Environment(store: store)) { store in
+            stateLoads += 1
+            return try store.loadState().0
+        }
+        expect(stateLoads == 1, "all list rows share one runtime snapshot")
         expect(cli("--run-task", "hello").code == 0 && posted.items.last?.name == TaskCLI.runNotification
                && posted.items.last?.scope == store.notificationScope && posted.items.last?.id == "hello", "scoped run request posted")
         running = false
