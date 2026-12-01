@@ -206,6 +206,16 @@ final class TaskScheduler {
                 if !online { notes.append("no network after \(Int(networkTimeout)) s; starting anyway") }
             }
             guard !Task.isCancelled, state.tasks[task.id]?.current?.runID == runID else { return }
+            // A network wait can outlast a config edit or a delayed reload notification.
+            switch store.loadConfig() {
+            case .broken(let message, let backup):
+                suspendForBrokenConfig(message: message, backup: backup)
+                return
+            case .missing:
+                apply(TaskConfig())
+                return
+            case .loaded: break
+            }
             waitingForNetwork.remove(task.id)
             pending[task.id] = nil
             launch(task.id, runID: runID, notes: notes)
@@ -214,7 +224,7 @@ final class TaskScheduler {
     }
 
     private func launch(_ id: String, runID: String, notes: [String]) {
-        guard let task = config.tasks.first(where: { $0.id == id }), let taskState = state.tasks[id],
+        guard configError == nil, let task = config.tasks.first(where: { $0.id == id }), let taskState = state.tasks[id],
               taskState.current?.runID == runID else { return }
         let startedAt = now()
         let logURL = store.logDirectory(id).appendingPathComponent("\(TaskStore.stampFormatter.string(from: startedAt))-\(runID).log")
@@ -341,11 +351,18 @@ final class TaskScheduler {
             configError = nil
             apply(TaskConfig())
         case .broken(let message, let backup):
-            configError = (message, backup)
-            nextWake = nil
-            armTimer?(nil)
-            notify()
+            suspendForBrokenConfig(message: message, backup: backup)
         }
+    }
+
+    private func suspendForBrokenConfig(message: String, backup: String?) {
+        configError = (message, backup)
+        nextWake = nil
+        armTimer?(nil)
+        for id in Array(pending.keys) {
+            cancelPending(id, reason: "tasks.json became unreadable before the run started.")
+        }
+        notify()
     }
 
     /// Brings runtime state in line with a new set of definitions.

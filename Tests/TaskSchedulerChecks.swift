@@ -85,6 +85,17 @@ struct FakeNetwork: NetworkWaiter {
     func waitForNetwork(timeout: TimeInterval) async -> Bool { online }
 }
 
+actor HeldNetwork: NetworkWaiter {
+    private var waits: [CheckedContinuation<Bool, Never>] = []
+    var count: Int { waits.count }
+
+    func waitForNetwork(timeout: TimeInterval) async -> Bool {
+        await withCheckedContinuation { waits.append($0) }
+    }
+
+    func allowFirst() { waits.removeFirst().resume(returning: true) }
+}
+
 final class Clock: @unchecked Sendable {
     var now: Date
     var calendar = zoned("Europe/Berlin")
@@ -372,6 +383,50 @@ enum TaskSchedulerChecks {
         }
 
         // 12. Network: waits, and starts anyway after the timeout with a note.
+        for reload in [true, false] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
+            scheduler.start()
+            var job = task("Pending", .interval(minutes: 30))
+            job.needsNetwork = true
+            try scheduler.add(job)
+            scheduler.runNow(job.id)
+            await settle()
+            let waiting = await network.count
+            expect(waiting == 1 && scheduler.status(job.id) == .waitingForNetwork, "run is held before spawning")
+            try store.write(Data("{bad".utf8), to: store.configURL)
+            if reload {
+                scheduler.reloadFromDisk()
+                expect(!scheduler.isActive(job.id), "reload immediately cancels the pending start")
+            }
+            await network.allowFirst()
+            await settle()
+            expect(launcher.requests.isEmpty && history(scheduler, job.id).last?.status == .stopped
+                   && scheduler.configError != nil, "broken disk config prevents spawning with or without a reload")
+        }
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
+            scheduler.start()
+            var job = task("Reused ID", .interval(minutes: 30))
+            job.needsNetwork = true
+            try scheduler.add(job)
+            scheduler.runNow(job.id); await settle()
+            try scheduler.delete(job.id)
+            try scheduler.add(job)
+            scheduler.runNow(job.id); await settle()
+            let waiting = await network.count
+            expect(waiting == 2, "both network callbacks are pending")
+            await network.allowFirst()
+            await settle()
+            expect(scheduler.status(job.id) == .waitingForNetwork && launcher.requests.isEmpty,
+                   "the removed task's callback leaves the new task waiting")
+            await network.allowFirst()
+            await settle()
+            expect(launcher.requests.count == 1, "only the new task starts")
+        }
+
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
             let job = task("Job", .interval(minutes: 5))
