@@ -39,6 +39,7 @@ struct RunOutcome: Equatable, Sendable {
     var exitCode: Int32? = nil
     var signal: Int32? = nil
     var summary: String? = nil
+    var endedAt: Date? = nil
 }
 
 /// A run in progress, started by this app instance or adopted after a restart.
@@ -46,6 +47,8 @@ protocol RunningTask: AnyObject, Sendable {
     var pid: pid_t { get }
     var pidStartSeconds: UInt64 { get }
     var pidStartMicroseconds: UInt64 { get }
+    /// Time exit was observed, available even if output is still being drained.
+    var endedAt: Date? { get }
     /// Last lines of output, newest last.
     func tail(_ count: Int) -> [String]
     /// Runs start suspended so their PID is saved before any user code executes; this lets them go.
@@ -55,6 +58,10 @@ protocol RunningTask: AnyObject, Sendable {
     /// Polite signal to the whole group, then force after the grace period.
     func stop()
     func waitForExit() async -> RunOutcome
+}
+
+extension RunningTask {
+    var endedAt: Date? { nil }
 }
 
 struct LaunchFailure: LocalizedError {
@@ -203,6 +210,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     private let leaderReaped = DispatchGroup()
     private let escalation = DispatchGroup()
     private var reason: RunStatus?
+    private var exitTime: Date?
     /// While false the leader is at most a zombie, so its PID (and group ID) cannot be reused.
     private var reaped = false
     private var outcome: RunOutcome?
@@ -322,6 +330,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
                 waitFailed = errno
                 break
             }
+            let observedExit = waitFailed == 0 ? Date() : nil
             if waitFailed != 0 { log.note("waitid failed (\(String(cString: strerror(waitFailed)))); polling for exit") }
             var status: Int32 = 0
             var exitKnown = false
@@ -337,6 +346,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
                 if stopping && !escalated {
                     // Keep the leader's PID reserved so escalation can still signal the old group.
                     let exited = waitFailed == 0 || ProcessService.details(pid)?.pbi_status == UInt32(SZOMB)
+                    if exited { exitTime = exitTime ?? observedExit ?? Date() }
                     lock.unlock()
                     if exited {
                         wakeReader()
@@ -350,6 +360,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
                 let error = errno
                 if result == pid || (result < 0 && error != EINTR) {
                     exitKnown = result == pid
+                    exitTime = exitTime ?? observedExit ?? Date()
                     reaped = true
                     lock.unlock()
                     leaderReaped.leave()
@@ -412,6 +423,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     private func finish(status: Int32?) {
         lock.lock()
         let reason = self.reason
+        let endedAt = exitTime
         lock.unlock()
         var result: RunOutcome
         let exited = status.map { $0 & 0x7f == 0 } == true
@@ -425,7 +437,8 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         }
         if exited { result.exitCode = code } else { result.signal = signal }
         result.summary = log.statusLine
-        let duration = Date().timeIntervalSince(started)
+        result.endedAt = endedAt
+        let duration = (endedAt ?? Date()).timeIntervalSince(started)
         let detail = result.exitCode.map { ", exit \($0)" } ?? result.signal.map { ", signal \($0)" } ?? ", exit code unknown"
         log.note("finished \(TaskLogWriter.timestamp()) after \(String(format: "%.1f", duration)) s: \(result.status.rawValue)"
                  + detail)
@@ -439,6 +452,11 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     }
 
     func tail(_ count: Int) -> [String] { log.tail(count) }
+
+    var endedAt: Date? {
+        lock.lock(); defer { lock.unlock() }
+        return exitTime
+    }
 
     func resume() {
         lock.lock(); defer { lock.unlock() }
@@ -555,7 +573,8 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         lock.lock()
         guard outcome == nil else { lock.unlock(); return }
         let result = RunOutcome(status: reason ?? .interrupted,
-                                summary: reason == nil ? "The app restarted during this run; the exit code is unknown." : nil)
+                                summary: reason == nil ? "The app restarted during this run; the exit code is unknown." : nil,
+                                endedAt: Date())
         outcome = result
         let pending = waiters
         waiters = []
@@ -568,6 +587,11 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
     }
 
     func tail(_ count: Int) -> [String] { ["Output is not available: the app restarted during this run."] }
+
+    var endedAt: Date? {
+        lock.lock(); defer { lock.unlock() }
+        return outcome?.endedAt
+    }
     func resume() {}
     func abortBeforeResume() {}
     func stop() { terminate(.stopped) }

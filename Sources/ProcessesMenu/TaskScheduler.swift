@@ -145,6 +145,8 @@ final class TaskScheduler {
         let calendar = calendar()
         for task in config.tasks {
             guard var taskState = state.tasks[task.id] else { continue }
+            // Completion accounts for overlaps through the leader's exit time.
+            if running[task.id]?.endedAt != nil { continue }
             // A clock moved far back must not silence the task for days.
             let future = date.addingTimeInterval(86_400)
             if taskState.anchor > future || (taskState.lastDueAt ?? .distantPast) > future {
@@ -156,9 +158,7 @@ final class TaskScheduler {
             switch ScheduleRules.decide(task, state: taskState, now: date, calendar: calendar) {
             case .none: break
             case .skip(let slot, let reason):
-                taskState.lastDueAt = slot
-                taskState.append(RunRecord(id: shortID(), slot: slot, trigger: .scheduled, startedAt: date, duration: 0,
-                                           status: .skipped, summary: reason))
+                recordSkip(in: &taskState, slot: slot, at: date, reason: reason)
                 state.tasks[task.id] = taskState
                 persist()
             case .run(let slot, let catchUp):
@@ -171,6 +171,12 @@ final class TaskScheduler {
         nextWake = wake
         armTimer?(wake)
         notify()
+    }
+
+    private func recordSkip(in taskState: inout TaskRuntimeState, slot: Date, at date: Date, reason: String) {
+        taskState.lastDueAt = slot
+        taskState.append(RunRecord(id: shortID(), slot: slot, trigger: .scheduled, startedAt: date, duration: 0,
+                                   status: .skipped, summary: reason))
     }
 
     private func begin(_ task: TaskDefinition, slot: Date?, trigger: RunTrigger) {
@@ -270,8 +276,13 @@ final class TaskScheduler {
               let current = taskState.current, current.runID == runID else { return }
         running[id] = nil
         let startedAt = current.startedAt ?? current.claimedAt
+        let endedAt = outcome.endedAt ?? now()
+        if configError == nil, let task = config.tasks.first(where: { $0.id == id }),
+           case .skip(let slot, let reason) = ScheduleRules.decide(task, state: taskState, now: endedAt, calendar: calendar()) {
+            recordSkip(in: &taskState, slot: slot, at: endedAt, reason: reason)
+        }
         taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt,
-                                   duration: max(0, now().timeIntervalSince(startedAt)), status: outcome.status,
+                                   duration: max(0, endedAt.timeIntervalSince(startedAt)), status: outcome.status,
                                    exitCode: outcome.exitCode, signal: outcome.signal, summary: outcome.summary,
                                    logPath: current.logPath))
         taskState.current = nil

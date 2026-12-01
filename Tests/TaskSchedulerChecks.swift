@@ -31,6 +31,7 @@ final class FakeRun: RunningTask, @unchecked Sendable {
     private(set) var aborted = false
     var deferStop = false
     private var outcome: RunOutcome?
+    var endedAt: Date? { outcome?.endedAt }
     private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
     init(pid: pid_t, auto: RunOutcome?) { self.pid = pid; self.auto = auto }
     func tail(_ count: Int) -> [String] { ["fake output"] }
@@ -241,6 +242,25 @@ enum TaskSchedulerChecks {
         }
 
         // 7. Crash during a run (process gone): recorded as interrupted, never repeated.
+        for overlap in [true, false] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            launcher.auto = nil
+            let scheduler = makeScheduler(store, launcher, clock)
+            let job = task("Slot boundary", .interval(minutes: 5))
+            try scheduler.add(job)
+            scheduler.runNow(job.id); await settle()
+            let slot = at("2026-12-01 11:05")
+            clock.now = slot.addingTimeInterval(0.5)
+            let exit = slot.addingTimeInterval(overlap ? 0.25 : -0.25)
+            launcher.runs[0].finish(RunOutcome(status: .succeeded, endedAt: exit))
+            if !overlap { scheduler.evaluate() } // timer arrives before the completion callback
+            await settle()
+            let skipped = history(scheduler, job.id).contains { $0.slot == slot && $0.status == .skipped }
+            expect(skipped == overlap && launcher.requests.count == (overlap ? 1 : 2),
+                   "the slot is only skipped when it precedes the leader's exit")
+            if !overlap { launcher.runs[1].finish(RunOutcome(status: .succeeded)); await settle() }
+        }
+
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
             launcher.auto = nil
