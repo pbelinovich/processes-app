@@ -112,6 +112,8 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     /// nil: the default PATH below.
     var path: String? = nil
     var environment: [String: String] = [:]
+    /// Persisted by config edits so a later scheduler can pick up the same schedule anchor.
+    var scheduleRevision: TaskScheduleRevision? = nil
 
     static let defaultPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     var effectivePath: String { (path?.isEmpty == false ? path : nil) ?? Self.defaultPath }
@@ -206,7 +208,7 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
 extension TaskDefinition {
     enum CodingKeys: String, CodingKey {
         case id, name, mode, executable, arguments, script, workingDirectory, schedule, enabled, needsNetwork
-        case timeoutMinutes, catchUpLimitHours, path, environment
+        case timeoutMinutes, catchUpLimitHours, path, environment, scheduleRevision
     }
 
     /// Only name, workingDirectory and schedule are required; everything else has the documented default.
@@ -226,7 +228,13 @@ extension TaskDefinition {
         catchUpLimitHours = try values.decodeIfPresent(Int.self, forKey: .catchUpLimitHours)
         path = try values.decodeIfPresent(String.self, forKey: .path)
         environment = try values.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
+        scheduleRevision = try values.decodeIfPresent(TaskScheduleRevision.self, forKey: .scheduleRevision)
     }
+}
+
+struct TaskScheduleRevision: Codable, Equatable, Sendable {
+    var id = UUID()
+    let effectiveAt: Date
 }
 
 struct TaskConfig: Codable, Equatable, Sendable {
@@ -292,6 +300,7 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
     var current: CurrentRun? = nil
     /// Newest last, at most `historyLimit`.
     var history: [RunRecord] = []
+    var scheduleRevisionID: UUID? = nil
 
     static let historyLimit = 50
 
@@ -302,6 +311,14 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
 
     /// The last attempt that actually tried to run (skips do not hide an earlier failure).
     var lastAttempt: RunRecord? { history.last { $0.status != .skipped } }
+
+    @discardableResult
+    mutating func applyScheduleRevision(of task: TaskDefinition) -> Bool {
+        guard let revision = task.scheduleRevision, scheduleRevisionID != revision.id else { return false }
+        anchor = revision.effectiveAt
+        scheduleRevisionID = revision.id
+        return true
+    }
 }
 
 struct TaskStateFile: Codable, Equatable, Sendable {

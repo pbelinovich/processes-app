@@ -107,7 +107,14 @@ final class TaskScheduler {
         stateActivated = true
         let ids = Set(config.tasks.map(\.id))
         migrateLogs(for: ids, knownIDs: ids.union(state.tasks.keys))
-        for task in config.tasks where state.tasks[task.id] == nil { state.tasks[task.id] = TaskRuntimeState(anchor: wholeSecond(now())) }
+        let anchor = wholeSecond(now())
+        for task in config.tasks {
+            if state.tasks[task.id] == nil {
+                state.tasks[task.id] = TaskRuntimeState(anchor: anchor, scheduleRevisionID: task.scheduleRevision?.id)
+            } else {
+                state.tasks[task.id]?.applyScheduleRevision(of: task)
+            }
+        }
         for id in state.tasks.keys where !ids.contains(id) { state.tasks[id] = nil }
         recover()
         persist()
@@ -309,7 +316,7 @@ final class TaskScheduler {
         guard configError == nil else { throw EditError.configBroken }
         let errors = task.validationErrors
         guard errors.isEmpty else { throw EditError.invalid(errors) }
-        apply(try store.modify { config in
+        apply(try store.modify(now: now()) { config in
             guard !config.tasks.contains(where: { $0.id == task.id }) else { throw EditError.duplicateID }
             config.tasks.append(task)
         })
@@ -319,7 +326,7 @@ final class TaskScheduler {
         guard configError == nil else { throw EditError.configBroken }
         let errors = task.validationErrors
         guard errors.isEmpty else { throw EditError.invalid(errors) }
-        apply(try store.modify { config in
+        apply(try store.modify(now: now()) { config in
             guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else { throw EditError.unknownTask }
             let updated = task.applyingEditorChanges(since: original, to: config.tasks[index])
             let mergedErrors = updated.validationErrors(checkWorkingDirectory: false)
@@ -331,7 +338,7 @@ final class TaskScheduler {
     /// Disabling lets a run in progress finish; use stop() to end it.
     func setEnabled(_ id: String, _ enabled: Bool) throws {
         guard configError == nil else { throw EditError.configBroken }
-        apply(try store.modify { config in
+        apply(try store.modify(now: now()) { config in
             guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw EditError.unknownTask }
             config.tasks[index].enabled = enabled
         })
@@ -382,13 +389,16 @@ final class TaskScheduler {
         config = updated
         let anchor = wholeSecond(now())
         for task in updated.tasks {
-            guard let previous = old.tasks.first(where: { $0.id == task.id }), state.tasks[task.id] != nil else {
-                state.tasks[task.id] = state.tasks[task.id] ?? TaskRuntimeState(anchor: anchor)
+            guard var runtime = state.tasks[task.id] else {
+                state.tasks[task.id] = TaskRuntimeState(anchor: anchor, scheduleRevisionID: task.scheduleRevision?.id)
                 continue
             }
-            // A changed schedule or re-enabling starts counting from now instead of catching up old slots.
-            if previous.schedule != task.schedule || (!previous.enabled && task.enabled) { state.tasks[task.id]?.anchor = anchor }
-            if previous.enabled && !task.enabled, pending[task.id] != nil, running[task.id] == nil {
+            let previous = old.tasks.first { $0.id == task.id }
+            // Legacy definitions edited on disk may lack a revision.
+            if !runtime.applyScheduleRevision(of: task), let previous,
+               previous.schedule != task.schedule || (!previous.enabled && task.enabled) { runtime.anchor = anchor }
+            state.tasks[task.id] = runtime
+            if previous?.enabled == true && !task.enabled, pending[task.id] != nil, running[task.id] == nil {
                 cancelPending(task.id, reason: "Disabled before it started.")
             }
         }

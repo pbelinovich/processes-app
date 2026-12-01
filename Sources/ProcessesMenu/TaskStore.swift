@@ -109,7 +109,7 @@ struct TaskStore: Sendable {
 
     /// Read-modify-write of tasks.json under an exclusive lock shared by the app and the command line,
     /// so concurrent edits never overwrite each other. Refuses to touch a damaged file.
-    func modify(_ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
+    func modify(now: Date = Date(), _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
         try prepareDirectory(directory)
         let fd = open(directory.appendingPathComponent(".tasks.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -121,7 +121,17 @@ struct TaskStore: Sendable {
         case .missing: config = TaskConfig()
         case .broken(let message, _): throw Failure.damaged(message)
         }
+        let previous = Dictionary(uniqueKeysWithValues: config.tasks.map { ($0.id, $0) })
         try change(&config)
+        let effectiveAt = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
+        for index in config.tasks.indices {
+            let task = config.tasks[index]
+            if let old = previous[task.id], old.schedule == task.schedule, old.enabled || !task.enabled {
+                config.tasks[index].scheduleRevision = old.scheduleRevision
+            } else {
+                config.tasks[index].scheduleRevision = TaskScheduleRevision(effectiveAt: effectiveAt)
+            }
+        }
         try save(config)
         return config
     }

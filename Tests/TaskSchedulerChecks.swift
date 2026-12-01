@@ -373,6 +373,30 @@ enum TaskSchedulerChecks {
 
         // 11. Broken config: nothing runs, a copy is kept, editing is blocked until reset.
         do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let scheduler = makeScheduler(store, launcher, clock)
+            let job = task("Offline enable", .interval(minutes: 30))
+            try scheduler.add(job)
+            func edit(_ command: String, at date: Date) {
+                let environment = TaskCLI.Environment(store: store, now: date)
+                let result = TaskCLI.run(["ProcessesMenu", command, job.id], environment: environment)
+                expect(result.code == 0, "offline edit succeeded: \(result.output)")
+            }
+            edit("--disable-task", at: at("2026-12-01 11:05"))
+            edit("--enable-task", at: at("2026-12-01 11:45"))
+            clock.now = at("2026-12-01 11:50")
+            let reopened = makeScheduler(store, launcher, clock)
+            await settle()
+            expect(launcher.requests.isEmpty && reopened.runtime(job.id)?.anchor == at("2026-12-01 11:45")
+                   && reopened.nextRun(job.id) == at("2026-12-01 12:15"), "offline enabling starts a new schedule at the edit time")
+            clock.now = at("2026-12-01 12:20")
+            let later = makeScheduler(store, launcher, clock)
+            await settle()
+            expect(launcher.requests.count == 1 && history(later, job.id).last?.slot == at("2026-12-01 12:15"),
+                   "a missed slot after re-enabling still catches up")
+        }
+
+        do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:10"))
             let job = task("Repaired", .interval(minutes: 10))
             var runtime = TaskRuntimeState(anchor: at("2026-12-01 11:00"), lastDueAt: clock.now)

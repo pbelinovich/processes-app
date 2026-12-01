@@ -53,7 +53,7 @@ enum TaskCLI {
             case "--remove-task", "--enable-task", "--disable-task":
                 guard let id = value else { throw Failure.usage("\(command) needs a task id.") }
                 let removeOffline = command == "--remove-task" && !environment.isAppRunning()
-                _ = try store.modify { config in
+                _ = try store.modify(now: environment.now) { config in
                     guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw Failure.usage("No task with id \(id).") }
                     if removeOffline {
                         if let (state, warning) = try? store.loadState(), warning == nil {
@@ -93,7 +93,7 @@ enum TaskCLI {
         if !updating {
             let task = try decode(input, existing: nil)
             try validate(task)
-            _ = try store.modify { config in
+            _ = try store.modify(now: environment.now) { config in
                 guard !config.tasks.contains(where: { $0.id == task.id }) else {
                     throw Failure.usage("A task with id \(task.id) already exists; use --update-task.")
                 }
@@ -115,7 +115,7 @@ enum TaskCLI {
             let previous = tasks.first { $0.id == task.id }
             try validate(task)
             do {
-                _ = try store.modify { config in
+                _ = try store.modify(now: environment.now) { config in
                     guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else {
                         throw Failure.usage("No task with id \(task.id).")
                     }
@@ -162,7 +162,8 @@ enum TaskCLI {
         var result: [String: Any] = ["id": task.id, "name": task.name, "enabled": task.enabled, "schedule": task.schedule.summary,
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
         guard includeState else { return result }
-        let state = try environment.store.loadState().0.tasks[task.id]
+        var state = try environment.store.loadState().0.tasks[task.id]
+        state?.applyScheduleRevision(of: task)
         if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now, calendar: environment.calendar) {
             result["nextRun"] = localISO.string(from: next)
         }
