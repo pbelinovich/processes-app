@@ -29,13 +29,14 @@ final class FakeRun: RunningTask, @unchecked Sendable {
     let auto: RunOutcome?
     private(set) var resumed = false
     private(set) var aborted = false
+    var deferStop = false
     private var outcome: RunOutcome?
     private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
     init(pid: pid_t, auto: RunOutcome?) { self.pid = pid; self.auto = auto }
     func tail(_ count: Int) -> [String] { ["fake output"] }
     func resume() { resumed = true; if let auto { finish(auto) } }
     func abortBeforeResume() { aborted = true; finish(RunOutcome(status: .launchFailed)) }
-    func stop() { finish(RunOutcome(status: .stopped, signal: SIGTERM)) }
+    func stop() { if !deferStop { finish(RunOutcome(status: .stopped, signal: SIGTERM)) } }
     func finish(_ value: RunOutcome) {
         guard outcome == nil else { return }
         outcome = value
@@ -234,6 +235,26 @@ enum TaskSchedulerChecks {
         }
 
         // 7. Crash during a run (process gone): recorded as interrupted, never repeated.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            launcher.auto = nil
+            let scheduler = makeScheduler(store, launcher, clock)
+            let job = task("Recreated task", .interval(minutes: 10))
+            try scheduler.add(job)
+            scheduler.runNow(job.id); await settle()
+            let oldRun = launcher.runs[0]
+            oldRun.deferStop = true
+            try scheduler.delete(job.id)
+            try scheduler.add(job)
+            scheduler.runNow(job.id); await settle()
+            let newRunID = scheduler.runtime(job.id)?.current?.runID
+            oldRun.finish(RunOutcome(status: .stopped)); await settle()
+            expect(scheduler.isActive(job.id) && newRunID != nil && scheduler.runtime(job.id)?.current?.runID == newRunID
+                   && history(scheduler, job.id).isEmpty, "completion of the removed run leaves the replacement run alone")
+            launcher.runs[1].finish(RunOutcome(status: .succeeded)); await settle()
+            expect(history(scheduler, job.id).last?.id == newRunID, "only the replacement run is recorded")
+        }
+
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
             launcher.auto = nil

@@ -128,7 +128,7 @@ final class TaskScheduler {
                     let remaining = Double(task.timeoutMinutes) * 60 - now().timeIntervalSince(startedAt)
                     if let handle = launcher.adopt(pid: pid, seconds: seconds, microseconds: micro, timeout: max(0, remaining), logURL: logURL) {
                         running[task.id] = handle
-                        watch(task.id, handle: handle)
+                        watch(task.id, runID: current.runID, handle: handle)
                         continue
                     }
                     taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt,
@@ -197,19 +197,18 @@ final class TaskScheduler {
             return
         }
         pending[task.id] = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, state.tasks[task.id]?.current?.runID == runID else { return }
             var notes: [String] = []
             if task.needsNetwork {
                 waitingForNetwork.insert(task.id)
                 notify()
                 let online = await network.waitForNetwork(timeout: networkTimeout)
-                waitingForNetwork.remove(task.id)
                 if !online { notes.append("no network after \(Int(networkTimeout)) s; starting anyway") }
             }
-            guard !Task.isCancelled else { return }
-            launch(task.id, runID: runID, notes: notes)
+            guard !Task.isCancelled, state.tasks[task.id]?.current?.runID == runID else { return }
+            waitingForNetwork.remove(task.id)
             pending[task.id] = nil
-            notify()
+            launch(task.id, runID: runID, notes: notes)
         }
         notify()
     }
@@ -241,7 +240,7 @@ final class TaskScheduler {
             running[id] = handle
             handle.resume() // only now, with the PID saved, may the command run
             store.pruneLogs(id, keep: [logURL.path])
-            watch(id, handle: handle)
+            watch(id, runID: runID, handle: handle)
         } catch {
             let exists = FileManager.default.fileExists(atPath: logURL.path)
             recordLaunchFailure(id, in: taskState, at: startedAt, message: error.localizedDescription,
@@ -261,16 +260,17 @@ final class TaskScheduler {
         persist()
     }
 
-    private func watch(_ id: String, handle: any RunningTask) {
+    private func watch(_ id: String, runID: String, handle: any RunningTask) {
         Task { [weak self] in
             let outcome = await handle.waitForExit()
-            self?.complete(id, outcome: outcome)
+            self?.complete(id, runID: runID, handle: handle, outcome: outcome)
         }
     }
 
-    private func complete(_ id: String, outcome: RunOutcome) {
+    private func complete(_ id: String, runID: String, handle: any RunningTask, outcome: RunOutcome) {
+        guard running[id] === handle, var taskState = state.tasks[id],
+              let current = taskState.current, current.runID == runID else { return }
         running[id] = nil
-        guard var taskState = state.tasks[id], let current = taskState.current else { evaluate(); return }
         let startedAt = current.startedAt ?? current.claimedAt
         taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt,
                                    duration: max(0, now().timeIntervalSince(startedAt)), status: outcome.status,
@@ -376,6 +376,7 @@ final class TaskScheduler {
         for id in Set(old.tasks.map(\.id)).subtracting(ids) {
             pending[id]?.cancel()
             pending[id] = nil
+            waitingForNetwork.remove(id)
             running[id]?.stop()
             running[id] = nil
             state.tasks[id] = nil
