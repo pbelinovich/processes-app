@@ -3,16 +3,44 @@ import AppKit
 @main
 enum RefreshChecks {
     private actor HeldScans {
+        let holdCount: Int
         private(set) var count = 0
         private var waiting: [CheckedContinuation<AttributedSnapshot, Never>] = []
 
+        init(holdCount: Int = .max) { self.holdCount = holdCount }
+
         func capture() async -> AttributedSnapshot {
             count += 1
+            guard count <= holdCount else { return .empty }
             return await withCheckedContinuation { waiting.append($0) }
         }
 
         func complete(_ result: AttributedSnapshot) {
             waiting.removeFirst().resume(returning: result)
+        }
+    }
+
+    private actor RecordedStops {
+        private(set) var trees: [[pid_t]] = []
+
+        func stop(_ tree: [ProcessEntry]) -> StopResult {
+            let pids = tree.map(\.pid)
+            trees.append(pids)
+            return StopResult(stopped: pids, killed: [], failed: [:])
+        }
+    }
+
+    private actor HeldSystemSamples {
+        private(set) var count = 0
+        private var waiting: [CheckedContinuation<SystemInformation, Never>] = []
+
+        func read() async -> SystemInformation {
+            count += 1
+            return await withCheckedContinuation { waiting.append($0) }
+        }
+
+        func complete(cpu: Double) {
+            waiting.removeFirst().resume(returning: SystemInformation(cpuPercent: cpu, memoryBytes: nil, freeDiskBytes: nil, uptime: 0))
         }
     }
 
@@ -31,6 +59,9 @@ enum RefreshChecks {
         private var continuation: CheckedContinuation<SleepControl.CommandResult, Never>?
         private(set) var writes: [Bool] = []
         var isHoldingRead: Bool { continuation != nil }
+
+        init(disabled: Bool = false) { self.disabled = disabled }
+        func setExternally(disabled: Bool) { self.disabled = disabled }
 
         func holdRead() { holdNextRead = true }
 
@@ -128,6 +159,50 @@ enum RefreshChecks {
     }
 
     @MainActor
+    private static func checkExternalSleepChanges() async throws {
+        enum AssertionFailure: Error { case temporarilyUnavailable }
+        let fixture = HeldSleepRead(disabled: true)
+        let sleep = SleepControl(run: { await fixture.run($0, $1) })
+        var assertionHeld = false
+        var releaseAttempts = 0
+        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep,
+                                               setIdleSleepAssertion: { disabled in
+            if !disabled && assertionHeld {
+                releaseAttempts += 1
+                if releaseAttempts == 1 { throw AssertionFailure.temporarilyUnavailable }
+            }
+            assertionHeld = disabled
+        }, sleepVerificationInterval: 0.1)
+        var confirmed: Bool?
+        controller.onSleepState = { confirmed = $0 }
+        controller.startBackgroundUpdating()
+        try await waitUntil { confirmed == true && assertionHeld }
+        await fixture.setExternally(disabled: false)
+        try await waitUntil { confirmed == false && !assertionHeld }
+        precondition(releaseAttempts == 2, "Verification continues while an idle-sleep assertion has not been released")
+        precondition(!controller.isViewLoaded, "Independent sleep verification keeps the popover unloaded")
+
+        let powerFixture = HeldSleepRead(disabled: true)
+        let powerSleep = SleepControl(run: { await powerFixture.run($0, $1) })
+        let powerController = ProcessListController(captureSnapshot: { .empty }, sleepControl: powerSleep, setIdleSleepAssertion: { _ in })
+        confirmed = nil
+        powerController.onSleepState = { confirmed = $0 }
+        powerController.startBackgroundUpdating()
+        try await waitUntil { confirmed == true }
+        await powerFixture.setExternally(disabled: false)
+        powerController.powerSourceDidChange()
+        try await waitUntil { confirmed == false }
+        let writesAfterRestore = await powerFixture.writes
+        precondition(writesAfterRestore.isEmpty, "Power changes must honor a setting restored externally")
+        await powerFixture.setExternally(disabled: true)
+        powerController.powerSourceDidChange()
+        try await waitUntil { confirmed == true }
+        let writesAfterEnable = await powerFixture.writes
+        precondition(writesAfterEnable == [true], "Power changes may reapply the freshly read setting")
+        print("PASS: periodic sleep verification and authoritative power-source checks")
+    }
+
+    @MainActor
     private static func checkCoalescing() async throws {
         let scans = HeldScans()
         let controller = ProcessListController(captureSnapshot: { await scans.capture() })
@@ -153,12 +228,128 @@ enum RefreshChecks {
     }
 
     @MainActor
+    private static func checkConfirmedStops() async throws {
+        let root = UIFixtures.entry(91_100, "still-leftover")
+        let child = UIFixtures.entry(91_101, "confirmed-child", parent: root.pid)
+        let oldBirth = UIFixtures.entry(91_102, "reused-pid", minutes: 25, parent: root.pid)
+        let newBirth = UIFixtures.entry(oldBirth.pid, "replacement", minutes: 1, parent: root.pid)
+        let newChild = UIFixtures.entry(91_103, "unconfirmed-child", parent: root.pid)
+        let resumed = UIFixtures.item(UIFixtures.entry(91_104, "resumed-session"), role: .server)
+        let newLeftover = UIFixtures.item(UIFixtures.entry(91_105, "unconfirmed-leftover"), role: .server)
+        let before = UIFixtures.item(root, role: .server, children: [child, oldBirth])
+        let after = UIFixtures.item(root, role: .server, children: [child, newBirth, newChild])
+        let stale = AttributedSnapshot(liveSessions: [], leftoverSessions: [
+            UIFixtures.session("confirmed", .codex, "fixture", minutes: 30, state: .ended, items: [before, resumed])
+        ], otherServers: [], all: [])
+        let fresh = AttributedSnapshot(liveSessions: [
+            UIFixtures.session("resumed", .codex, "fixture", minutes: 30, items: [resumed])
+        ], leftoverSessions: [
+            UIFixtures.session("confirmed", .codex, "fixture", minutes: 30, state: .ended, items: [after, newLeftover])
+        ], otherServers: [], all: [])
+        let scans = HeldScans(holdCount: 2)
+        let stops = RecordedStops()
+        let controller = ProcessListController(captureSnapshot: { await scans.capture() }, stopProcessTree: { await stops.stop($0) })
+        controller.refreshNow()
+        try await waitUntil { await scans.count == 1 }
+        controller.stopConfirmedLeftovers([before, resumed])
+        try await Task.sleep(for: .milliseconds(30))
+        let countBeforeCompletion = await scans.count
+        precondition(countBeforeCompletion == 1, "Validation must wait for the scan that predates confirmation")
+        await scans.complete(stale)
+        try await waitUntil { await scans.count == 2 }
+        let stopsBeforeRevalidation = await stops.trees
+        precondition(stopsBeforeRevalidation.isEmpty, "The old snapshot must never authorize a stop")
+        await scans.complete(fresh)
+        try await waitUntil { await stops.trees.count == 1 }
+        let trees = await stops.trees
+        precondition(trees == [[root.pid, child.pid]], "Only confirmed process births that are still leftovers can be stopped")
+        print("PASS: Stop All revalidates after confirmation and excludes active, recycled and new processes")
+    }
+
+    @MainActor
+    private static func checkRowUpdates() {
+        let first = UIFixtures.entry(91_110, "unchanged", memory: 64)
+        var second = UIFixtures.entry(91_111, "changes", memory: 8)
+        func snapshot(_ entries: [ProcessEntry]) -> AttributedSnapshot {
+            AttributedSnapshot(liveSessions: [], leftoverSessions: [], otherServers: [], all: entries)
+        }
+        let controller = ProcessListController()
+        controller.selectTab(1)
+        controller.receive(snapshot([first, second]))
+        controller.showCachedRows()
+        let window = NSWindow(contentViewController: controller)
+        window.setContentSize(controller.preferredContentSize)
+        controller.view.layoutSubtreeIfNeeded()
+        controller.table.layoutSubtreeIfNeeded()
+        let table = controller.table
+        let stable = table.view(atColumn: 0, row: 0, makeIfNecessary: true) as! ProcessCell
+        controller.receive(snapshot([first, second]))
+        precondition(table.view(atColumn: 0, row: 0, makeIfNecessary: true) === stable, "An identical snapshot keeps the displayed cell")
+
+        second.residentBytes = 16 * 1_048_576
+        controller.receive(snapshot([first, second]))
+        let updated = table.view(atColumn: 0, row: 1, makeIfNecessary: true) as! ProcessCell
+        precondition(updated.memoryLabel.stringValue == "16 MB", "A changed row receives its new value")
+        precondition(table.view(atColumn: 0, row: 0, makeIfNecessary: true) === stable, "Updating one row must preserve its unchanged neighbor")
+
+        let inserted = UIFixtures.entry(91_112, "new-high-rss", memory: 96)
+        controller.receive(snapshot([first, second, inserted]))
+        precondition(table.numberOfRows == 3 && table.view(atColumn: 0, row: 1, makeIfNecessary: true) === stable,
+                     "An insertion keeps existing rows even when their indexes move")
+
+        controller.setQuery("fixture-no-matches")
+        let message = table.view(atColumn: 0, row: 0, makeIfNecessary: true)
+        controller.receive(snapshot([second]))
+        precondition(message != nil && table.view(atColumn: 0, row: 0, makeIfNecessary: true) === message,
+                     "Changes outside the search results leave the visible message in place")
+        precondition(!window.isVisible)
+        print("PASS: identical and filtered snapshots preserve cells; changed and inserted rows update locally")
+    }
+
+    @MainActor
+    private static func checkSystemSampleCoalescing() async throws {
+        let samples = HeldSystemSamples()
+        let sleep = SleepControl(run: { _, _ in .init(status: 0, output: "") })
+        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep, sampleSystem: { await samples.read() })
+        let label = controller.systemSummary.subviews.compactMap { $0 as? NSTextField }.first!
+        controller.startUpdating()
+        defer { controller.stopUpdating() }
+        try await waitUntil { await samples.count == 1 }
+        for _ in 0..<5 {
+            controller.stopUpdating()
+            controller.startUpdating()
+            controller.refreshNow()
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        let activeCount = await samples.count
+        precondition(activeCount == 1, "Reopening must not overlap a detached system sample")
+        await samples.complete(cpu: 11)
+        try await waitUntil { await samples.count == 2 }
+        precondition(label.stringValue.contains("11 %"))
+        controller.refreshNow()
+        controller.stopUpdating()
+        await samples.complete(cpu: 99)
+        try await Task.sleep(for: .milliseconds(30))
+        let countWhileClosed = await samples.count
+        precondition(countWhileClosed == 2 && label.stringValue.contains("11 %"), "Closing drops the queued sample and leaves the footer alone")
+        controller.startUpdating()
+        try await waitUntil { await samples.count == 3 }
+        await samples.complete(cpu: 44)
+        try await waitUntil { label.stringValue.contains("44 %") }
+        print("PASS: system samples coalesce across reopen and skip hidden footer updates")
+    }
+
+    @MainActor
     static func main() async throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         try await checkCoalescing()
+        try await checkConfirmedStops()
+        checkRowUpdates()
+        try await checkSystemSampleCoalescing()
         try await checkSleepCadence()
         try await checkSleepToggleDuringRead()
+        try await checkExternalSleepChanges()
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
         child.arguments = ["30"]
@@ -174,7 +365,7 @@ enum RefreshChecks {
 
         func representedChild() -> AttributedProcess? {
             controller.rows.compactMap { row -> AttributedProcess? in
-                if case .process(let item, _) = row, item.id == child.processIdentifier { return item }
+                if case .process(let item, _, _) = row, item.id == child.processIdentifier { return item }
                 return nil
             }.first
         }
