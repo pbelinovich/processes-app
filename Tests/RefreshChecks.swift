@@ -2,25 +2,173 @@ import AppKit
 
 @main
 enum RefreshChecks {
+    private actor HeldScans {
+        private(set) var count = 0
+        private var waiting: [CheckedContinuation<AttributedSnapshot, Never>] = []
+
+        func capture() async -> AttributedSnapshot {
+            count += 1
+            return await withCheckedContinuation { waiting.append($0) }
+        }
+
+        func complete(_ result: AttributedSnapshot) {
+            waiting.removeFirst().resume(returning: result)
+        }
+    }
+
+    private actor SleepReads {
+        private(set) var count = 0
+
+        func read() -> SleepControl.CommandResult {
+            count += 1
+            return .init(status: 0, output: "")
+        }
+    }
+
+    private actor HeldSleepRead {
+        private var disabled = false
+        private var holdNextRead = false
+        private var continuation: CheckedContinuation<SleepControl.CommandResult, Never>?
+        private(set) var writes: [Bool] = []
+        var isHoldingRead: Bool { continuation != nil }
+
+        func holdRead() { holdNextRead = true }
+
+        func releaseRead() {
+            let pending = continuation
+            continuation = nil
+            pending?.resume(returning: readResult)
+        }
+
+        private var readResult: SleepControl.CommandResult {
+            .init(status: 0, output: "SleepDisabled \(disabled ? 1 : 0)")
+        }
+
+        func run(_ executable: String, _ arguments: [String]) async -> SleepControl.CommandResult {
+            if executable == "/usr/bin/pmset" {
+                precondition(arguments == ["-g"])
+                if holdNextRead {
+                    holdNextRead = false
+                    return await withCheckedContinuation { continuation = $0 }
+                }
+                return readResult
+            }
+            precondition(executable == "/usr/bin/sudo" && Array(arguments.dropLast()) == ["-k", "-n", "--", "/usr/bin/pmset", "-a", "disablesleep"])
+            disabled = arguments.last == "1"
+            writes.append(disabled)
+            return .init(status: 0, output: "")
+        }
+    }
+
+    @MainActor
+    private static func waitUntil(_ predicate: () async -> Bool) async throws {
+        for _ in 0..<100 {
+            if await predicate() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        preconditionFailure("Timed out waiting for fixture update")
+    }
+
+    @MainActor
+    private static func checkSleepCadence() async throws {
+        let reads = SleepReads()
+        let sleep = SleepControl(run: { executable, arguments in
+            precondition(executable == "/usr/bin/pmset" && arguments == ["-g"], "Read-only sleep fixture")
+            return await reads.read()
+        })
+        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep)
+        var snapshots = 0
+        var sleepUpdates = 0
+        controller.onSnapshot = { _ in snapshots += 1 }
+        controller.onSleepState = { _ in sleepUpdates += 1 }
+        controller.startBackgroundUpdating()
+        try await waitUntil { snapshots == 1 && sleepUpdates == 1 }
+        precondition(!controller.isViewLoaded, "Initial badge updates keep the view unloaded")
+
+        controller.refreshNow()
+        try await waitUntil { snapshots == 2 }
+        let hiddenReads = await reads.count
+        precondition(hiddenReads == 1, "A process refresh does not poll the sleep setting")
+
+        await controller.prepareSleepMenu()
+        precondition(!controller.isViewLoaded && sleepUpdates == 2, "The quick menu verifies sleep without loading the popover")
+        controller.startUpdating()
+        try await waitUntil { sleepUpdates == 3 }
+        controller.stopUpdating()
+        controller.powerSourceDidChange()
+        try await waitUntil { sleepUpdates == 4 }
+        print("PASS: sleep verification is independent of process refreshes")
+    }
+
+    @MainActor
+    private static func checkSleepToggleDuringRead() async throws {
+        let fixture = HeldSleepRead()
+        let sleep = SleepControl(run: { await fixture.run($0, $1) })
+        var idleAssertion: Bool?
+        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep, setIdleSleepAssertion: { idleAssertion = $0 })
+        var confirmed: Bool?
+        controller.onSleepState = { confirmed = $0 }
+        controller.startUpdating()
+        defer { controller.stopUpdating() }
+        try await waitUntil { confirmed == false && controller.preventSleep.isEnabled }
+
+        await fixture.holdRead()
+        controller.powerSourceDidChange()
+        try await waitUntil { await fixture.isHoldingRead }
+        controller.preventSleep.performClick(nil)
+        precondition(controller.preventSleep.state == .on, "The checkbox reflects the queued click immediately")
+        let writesWhileReading = await fixture.writes
+        precondition(writesWhileReading.isEmpty, "The setting must not change until the read finishes")
+        await fixture.releaseRead()
+        try await waitUntil { confirmed == true }
+        let writes = await fixture.writes
+        precondition(writes == [true] && idleAssertion == true && controller.preventSleep.state == .on,
+                     "The queued click applies and verifies exactly once")
+        print("PASS: sleep checkbox queues clicks behind an in-flight read")
+    }
+
+    @MainActor
+    private static func checkCoalescing() async throws {
+        let scans = HeldScans()
+        let controller = ProcessListController(captureSnapshot: { await scans.capture() })
+        var seen: [Int] = []
+        controller.onSnapshot = { seen.append($0.leftoverCount) }
+
+        controller.refreshNow()
+        try await waitUntil { await scans.count == 1 }
+        for _ in 0..<10 { controller.refreshNow() }
+        try await Task.sleep(for: .milliseconds(50))
+        let activeCount = await scans.count
+        precondition(activeCount == 1, "A forced refresh must not overlap an active scan")
+
+        await scans.complete(UIFixtures.agents)
+        try await waitUntil { await scans.count == 2 }
+        precondition(seen == [UIFixtures.agents.leftoverCount], "The first snapshot still publishes")
+        await scans.complete(.empty)
+        try await waitUntil { seen.count == 2 }
+        try await Task.sleep(for: .milliseconds(50))
+        let totalCount = await scans.count
+        precondition(totalCount == 2 && seen.last == 0, "Forced requests coalesce into one published rerun")
+        print("PASS: forced snapshot refreshes coalesce without overlap")
+    }
+
     @MainActor
     static func main() async throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        try await checkCoalescing()
+        try await checkSleepCadence()
+        try await checkSleepToggleDuringRead()
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
         child.arguments = ["30"]
         try child.run()
         defer { if child.isRunning { child.terminate() }; child.waitUntilExit() }
 
-        let controller = ProcessListController()
+        let controller = ProcessListController(sleepControl: SleepControl(run: { _, _ in .init(status: 0, output: "") }))
         let window = NSWindow(contentViewController: controller)
         controller.selectTab(1)
         controller.setQuery(String(child.processIdentifier))
-        controller.view.layoutSubtreeIfNeeded()
-        let mouse = NSEvent.mouseLocation
-        let center = controller.table.convert(NSPoint(x: 150, y: 80), to: nil)
-        let origin = window.convertPoint(toScreen: center)
-        window.setFrameOrigin(NSPoint(x: window.frame.minX + mouse.x - origin.x, y: window.frame.minY + mouse.y - origin.y))
         controller.startUpdating()
         defer { controller.stopUpdating() }
 
@@ -35,6 +183,13 @@ enum RefreshChecks {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         precondition(representedChild() != nil, "Child must appear in all processes")
+        window.setContentSize(controller.preferredContentSize)
+        controller.view.layoutSubtreeIfNeeded()
+        let mouse = NSEvent.mouseLocation
+        let visible = controller.table.visibleRect
+        let center = controller.table.convert(NSPoint(x: visible.midX, y: visible.midY), to: nil)
+        let origin = window.convertPoint(toScreen: center)
+        window.setFrameOrigin(NSPoint(x: window.frame.minX + mouse.x - origin.x, y: window.frame.minY + mouse.y - origin.y))
         precondition(controller.table.visibleRect.contains(controller.table.convert(window.mouseLocationOutsideOfEventStream, from: nil)),
                      "Regression check requires a pointer over the table")
         let cell = controller.tableView(controller.table, viewFor: controller.table.tableColumns.first, row: 0) as! ProcessCell

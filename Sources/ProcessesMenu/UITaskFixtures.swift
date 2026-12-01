@@ -8,10 +8,13 @@ final class FixtureRun: RunningTask, @unchecked Sendable {
     let pidStartSeconds: UInt64 = 1
     let pidStartMicroseconds: UInt64 = 1
     private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
+    private let tailLock = NSLock()
+    private var lines = ["12:00:01   Fetching notes…", "12:00:03   142 notes, 3 changed", "12:00:04   Uploading attachments (2/5)",
+                         "12:00:09 ! warning: slow response from storage", "12:00:12   Uploading attachments (5/5)"]
     func tail(_ count: Int) -> [String] {
-        Array(["12:00:01   Fetching notes…", "12:00:03   142 notes, 3 changed", "12:00:04   Uploading attachments (2/5)",
-               "12:00:09 ! warning: slow response from storage", "12:00:12   Uploading attachments (5/5)"].suffix(count))
+        tailLock.withLock { Array(lines.suffix(count)) }
     }
+    func replaceTail(_ lines: [String]) { tailLock.withLock { self.lines = lines } }
     func resume() {}
     func abortBeforeResume() {}
     func stop() {}
@@ -19,8 +22,9 @@ final class FixtureRun: RunningTask, @unchecked Sendable {
 }
 
 struct FixtureLauncher: TaskLauncher {
+    var run = FixtureRun()
     func launch(_ request: LaunchRequest) throws -> any RunningTask { throw LaunchFailure(message: "Fixtures never launch") }
-    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? { FixtureRun() }
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? { run }
 }
 
 struct FixtureNetwork: NetworkWaiter {
@@ -30,7 +34,8 @@ struct FixtureNetwork: NetworkWaiter {
 enum UITaskFixtures {
     /// Writes tasks.json/state.json into `directory` and returns a started scheduler over them.
     @MainActor
-    static func scheduler(in directory: URL, now: Date = Date()) throws -> TaskScheduler {
+    static func scheduler(in directory: URL, now: Date = Date(), run: FixtureRun = FixtureRun(),
+                          network: any NetworkWaiter = FixtureNetwork()) throws -> TaskScheduler {
         let store = TaskStore(directory: directory)
         func record(_ status: RunStatus, hoursAgo: Double, duration: TimeInterval, exit: Int32? = 0, summary: String? = nil,
                     trigger: RunTrigger = .scheduled, log: String? = nil) -> RunRecord {
@@ -103,7 +108,7 @@ enum UITaskFixtures {
         for key in states.keys { states[key]?.lastDueAt = now }
         try store.save(TaskStateFile(tasks: states))
 
-        let scheduler = TaskScheduler(store: store, launcher: FixtureLauncher(), network: FixtureNetwork(), now: { now })
+        let scheduler = TaskScheduler(store: store, launcher: FixtureLauncher(run: run), network: network, now: { now })
         scheduler.start()
         return scheduler
     }

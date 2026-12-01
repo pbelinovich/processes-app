@@ -5,6 +5,21 @@ import AppKit
 
 @main
 enum TaskUIChecks {
+    private actor HeldNetwork: NetworkWaiter {
+        private var continuation: CheckedContinuation<Bool, Never>?
+        var isWaiting: Bool { continuation != nil }
+
+        func waitForNetwork(timeout: TimeInterval) async -> Bool {
+            await withCheckedContinuation { continuation = $0 }
+        }
+
+        func release() {
+            let pending = continuation
+            continuation = nil
+            pending?.resume(returning: true)
+        }
+    }
+
     @MainActor
     static func main() async throws {
         let app = NSApplication.shared
@@ -22,16 +37,17 @@ enum TaskUIChecks {
         }
 
         var index = 0
-        func controller(dark: Bool, login: Bool = true) throws -> (ProcessListController, NSWindow) {
+        func controller(dark: Bool, login: Bool = true, network: any NetworkWaiter = FixtureNetwork()) throws -> (ProcessListController, NSWindow) {
             index += 1
             let controller = ProcessListController()
-            controller.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("store-\(index)"))
+            controller.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("store-\(index)"), network: network)
             controller.loginItemEnabled = { login }
             let window = NSWindow(contentViewController: controller)
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             controller.view.appearance = window.appearance
             controller.systemSummary.update(SystemInformation(cpuPercent: 23, memoryBytes: 10_737_418_240, freeDiskBytes: 137_438_953_472, uptime: 98_040))
             controller.selectTab(ProcessListController.tasksTab)
+            controller.showCachedRows()
             return (controller, window)
         }
         func layout(_ controller: ProcessListController, _ window: NSWindow) {
@@ -69,7 +85,8 @@ enum TaskUIChecks {
         }
 
         // Interactions and states.
-        let (list, window) = try controller(dark: true, login: false)
+        let network = HeldNetwork()
+        let (list, window) = try controller(dark: true, login: false, network: network)
         layout(list, window)
         precondition(list.openAtLogin.state == .off && list.openAtLogin.title == "Open at login", "login checkbox reflects the system state")
         precondition(!list.openAtLogin.frame.intersects(list.preventSleep.frame) && list.view.bounds.contains(list.openAtLogin.frame)
@@ -82,18 +99,92 @@ enum TaskUIChecks {
         precondition(list.rows.contains { if case .notice(let text, _, _) = $0 { return text.contains("login") }; return false },
                      "a notice explains that missed tasks need the app to open at login")
         precondition(list.rows.filter { if case .task = $0 { return true }; return false }.count == 5, "all five fixture tasks shown")
+        list.stopUpdating()
+        list.scheduler = nil
+        list.tasksDidChange()
+        precondition(list.rows.filter { if case .task = $0 { return true }; return false }.count == 5,
+                     "A hidden Tasks tab skips scheduler-driven row updates")
+        list.showCachedRows()
+        precondition(list.rows.contains { if case .message("Background tasks are not available") = $0 { return true }; return false },
+                     "Reopening Tasks renders the current scheduler state")
+        list.scheduler = scheduler
+        list.tasksDidChange()
         if case .running = scheduler.status("sync") {} else { preconditionFailure("adopted fixture run is shown as running") }
         precondition(Set(scheduler.failedTaskNames) == ["Backup photos", "Long export"], "failed and timed-out tasks drive the indicator")
         list.activateRow(taskRow(list, "sync"))
         let detailIndex = list.rows.firstIndex { if case .taskDetails = $0 { return true }; return false }!
         guard case .taskDetails(let syncModel, _) = list.rows[detailIndex] else { fatalError() }
-        precondition(syncModel.tail.count == 5 && syncModel.running, "live output tail for a running task")
+        precondition(syncModel.tail.count == 5 && syncModel.canStop && syncModel.hasLiveOutput, "live output tail for a running task")
         let details = list.tableView(list.table, viewFor: nil, row: detailIndex) as! TaskDetailsCell
         let titles = details.subviews.compactMap { ($0 as? NSButton)?.title }
         precondition(titles.contains("Stop") && titles.contains("Edit…") && titles.contains("Open log") && titles.contains("Show in Finder") && titles.contains("Delete…"),
                      "details offer stop, edit, log, Finder and delete: \(titles)")
         layout(list, window)
         try cache(list.view, name: "task-running-dark")
+
+        // Size a fresh offscreen window around the expanded row before laying it out.
+        let ticking = ProcessListController()
+        let run = FixtureRun()
+        ticking.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("ticker"), run: run)
+        ticking.selectTab(ProcessListController.tasksTab)
+        ticking.showCachedRows()
+        ticking.toggleTask("sync")
+        let tickerWindow = NSWindow(contentViewController: ticking)
+        layout(ticking, tickerWindow)
+        let runningRow = taskRow(ticking, "sync")
+        let runningDetails = runningRow + 1
+        let visible = ticking.table.rows(in: ticking.table.visibleRect)
+        precondition(NSLocationInRange(runningRow, visible) && NSLocationInRange(runningDetails, visible), "Running task and details must be visible")
+        let runningCell = ticking.table.view(atColumn: 0, row: runningRow, makeIfNecessary: true) as! TaskCell
+        guard case .taskDetails(let runningModel, _) = ticking.rows[runningDetails],
+              case .running(let startedAt) = runningModel.status else { fatalError() }
+        ticking.tickTasks(now: startedAt.addingTimeInterval(61))
+        precondition(runningCell.statusLabel.stringValue == "Running · 1:01"
+                     && ticking.table.view(atColumn: 0, row: runningRow, makeIfNecessary: false) === runningCell,
+                     "The elapsed label changes on the existing row")
+
+        let liveCell = ticking.table.view(atColumn: 0, row: runningDetails, makeIfNecessary: true) as! TaskDetailsCell
+        let newTail = Array(repeating: "new fixture output", count: runningModel.tail.count)
+        run.replaceTail(newTail)
+        ticking.tickTasks()
+        precondition(liveCell.subviews.contains { ($0 as? NSTextField)?.stringValue == newTail.joined(separator: "\n") }
+                     && ticking.table.view(atColumn: 0, row: runningDetails, makeIfNecessary: false) === liveCell,
+                     "Live output updates the existing details cell when the tail changes")
+        let previousHeight = ticking.rows[runningDetails].height
+        run.replaceTail(newTail + ["One more line"])
+        ticking.tickTasks()
+        precondition(ticking.rows[runningDetails].height == previousHeight + 14, "A new output line grows only its details row")
+        ticking.stopUpdating()
+        withExtendedLifetime(tickerWindow) {}
+
+        list.activateRow(taskRow(list, "report"))
+        let completedDetail = taskRow(list, "report") + 1
+        guard case .taskDetails(let originalReport, _) = list.rows[completedDetail],
+              let reportLog = originalReport.logPath else { fatalError() }
+        precondition(!originalReport.tail.isEmpty)
+        try Data("Changed fixture log contents\n".utf8).write(to: URL(fileURLWithPath: reportLog))
+        list.tasksDidChange()
+        list.tickTasks()
+        guard case .taskDetails(let cachedReport, _) = list.rows[completedDetail] else { fatalError() }
+        precondition(cachedReport.tail == originalReport.tail, "A finished run's immutable log tail is cached across redraws")
+
+        scheduler.runNow("report")
+        for _ in 0..<100 {
+            if await network.isWaiting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let waitingForNetwork = await network.isWaiting
+        precondition(waitingForNetwork)
+        list.tasksDidChange()
+        guard case .taskDetails(let pending, _) = list.rows[completedDetail] else { fatalError() }
+        precondition(pending.status == .waitingForNetwork && pending.canStop && pending.tail == cachedReport.tail && pending.logPath == reportLog)
+        let pendingCell = list.tableView(list.table, viewFor: nil, row: completedDetail) as! TaskDetailsCell
+        let pendingLabels = pendingCell.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }.map(\.stringValue)
+        precondition(pendingLabels.contains("Output of the last run") && !pendingLabels.contains("Output (live)"),
+                     "A pending run labels the displayed output and log as belonging to the previous run")
+        scheduler.stop("report")
+        await network.release()
+
         list.activateRow(taskRow(list, "backup"))
         precondition(list.rows.filter { if case .taskDetails = $0 { return true }; return false }.count == 1, "only one task expands at a time")
         guard case .taskDetails(let backupModel, _) = list.rows[taskRow(list, "backup") + 1] else { fatalError() }
