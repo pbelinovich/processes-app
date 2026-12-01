@@ -271,13 +271,18 @@ enum TaskUIChecks {
         precondition(closed && scheduler.tasks.first { $0.id == original.id }?.script == "echo reapplied",
                      "reapplying the command uses the refreshed baseline")
         var unusual = scheduler.tasks.first { $0.id == "backup" }!
-        unusual.arguments = ["one\nargument", "ends", ""]
-        unusual.environment = ["MULTILINE": "one\ntwo=three"]
+        unusual.arguments = ["one\nargument", "ends", #"\e"#, ""]
+        unusual.environment = ["MULTILINE": "one\r\ntwo=three\\", "MODE": "original"]
         let unusualEditor = TaskEditorController(task: unusual)
         _ = unusualEditor.view
         unusualEditor.name.stringValue = "Renamed"
         precondition(unusualEditor.current().arguments == unusual.arguments
                      && unusualEditor.current().environment == unusual.environment, "renaming preserves untouched args and env exactly")
+        unusualEditor.arguments.string = unusualEditor.arguments.string.replacingOccurrences(of: "ends", with: "edited")
+        unusualEditor.environment.string = unusualEditor.environment.string.replacingOccurrences(of: "MODE=original", with: "MODE=edited")
+        precondition(unusualEditor.current().arguments == ["one\nargument", "edited", #"\e"#, ""]
+                     && unusualEditor.current().environment == ["MULTILINE": "one\r\ntwo=three\\", "MODE": "edited"],
+                     "editing one entry preserves newlines, backslashes and trailing empty arguments")
         unusualEditor.arguments.string = "one\nargument\nends"
         unusualEditor.environment.string = "MULTILINE=single"
         precondition(unusualEditor.current().arguments == ["one", "argument", "ends"]

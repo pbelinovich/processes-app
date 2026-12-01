@@ -1,5 +1,46 @@
 import AppKit
 
+private enum TaskEditorText {
+    static func escape(_ value: String) -> String {
+        var result = ""
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\\": result += "\\\\"
+            case "\n": result += "\\n"
+            case "\r": result += "\\r"
+            case "\t": result += "\\t"
+            default: result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
+    }
+
+    static func unescape(_ value: Substring) -> String {
+        var result = ""
+        var escaped = false
+        for scalar in value.unicodeScalars {
+            if escaped {
+                switch scalar {
+                case "\\": result += "\\"
+                case "n": result += "\n"
+                case "r": result += "\r"
+                case "t": result += "\t"
+                default:
+                    result += "\\"
+                    result.unicodeScalars.append(scalar)
+                }
+                escaped = false
+            } else if scalar == "\\" {
+                escaped = true
+            } else {
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        if escaped { result += "\\" }
+        return result
+    }
+}
+
 /// Add / edit form. Shows exactly what will run, as whom, where, with which PATH, before saving.
 @MainActor
 final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextViewDelegate {
@@ -149,6 +190,13 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         let weekdayStack = NSStackView(views: weekdays)
         weekdayStack.spacing = 6
         let argumentsScroll = scrolled(arguments, height: 54)
+        let argumentsHelp = note(#"One per line. Use \e for an empty argument, \n for newline, and \\ for backslash."#)
+        argumentsHelp.preferredMaxLayoutWidth = 380
+        let argumentsStack = NSStackView(views: [argumentsScroll, argumentsHelp])
+        argumentsStack.orientation = .vertical
+        argumentsStack.alignment = .leading
+        argumentsStack.spacing = 2
+        arguments.toolTip = #"Escapes: \\ backslash, \n newline, \r carriage return, \t tab, \e empty argument."#
         let scriptScroll = scrolled(script, height: 54)
         let environmentScroll = scrolled(environment, height: 40)
         let previewScroll = scrolled(preview, height: 112)
@@ -160,7 +208,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             [label("Name"), name],
             [label("Command"), mode],
             [label("Executable"), withButton(executable, "Choose…", #selector(chooseExecutable))],
-            [label("Arguments"), argumentsScroll],
+            [label("Arguments"), argumentsStack],
             [label("Shell command"), scriptScroll],
             [label("Folder"), withButton(folder, "Choose…", #selector(chooseFolder))],
             [label("Schedule"), kind],
@@ -172,7 +220,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             [label("Timeout"), timeoutStack],
             [label("PATH"), path],
             [label("Environment"), environmentScroll],
-            [NSGridCell.emptyContentView, note("One KEY=value per line. Never put passwords or tokens here: let the command read them from Keychain or a protected file.")],
+            [NSGridCell.emptyContentView, note(#"One KEY=value per line. Escape values with \n, \r, \t, or \\. Read secrets from Keychain or a protected file."#)],
             [label("Will run"), previewScroll],
             [NSGridCell.emptyContentView, errors]
         ])
@@ -224,7 +272,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         name.stringValue = task.name
         mode.selectedSegment = task.mode == .shell ? 1 : 0
         executable.stringValue = task.executable
-        arguments.string = task.arguments.joined(separator: "\n")
+        arguments.string = task.arguments.map { $0.isEmpty ? #"\e"# : TaskEditorText.escape($0) }.joined(separator: "\n")
         script.string = task.script
         folder.stringValue = task.workingDirectory
         var hour = 12, minute = 0
@@ -250,7 +298,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         limitEnabled.state = task.catchUpLimitHours == nil ? .off : .on
         limit.stringValue = String(task.catchUpLimitHours ?? 12)
         path.stringValue = task.path ?? ""
-        environment.string = task.environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
+        environment.string = task.environment.sorted { $0.key < $1.key }
+            .map { "\($0.key)=\(TaskEditorText.escape($0.value))" }.joined(separator: "\n")
     }
 
     /// The definition as currently entered.
@@ -266,8 +315,9 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         result.mode = mode.selectedSegment == 1 ? .shell : .direct
         result.executable = executable.stringValue.trimmingCharacters(in: .whitespaces)
         if arguments.string != initialArguments {
-            result.arguments = arguments.string.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            while result.arguments.last?.isEmpty == true { result.arguments.removeLast() }
+            var lines = arguments.string.split(separator: "\n", omittingEmptySubsequences: false)
+            while lines.last?.isEmpty == true { lines.removeLast() }
+            result.arguments = lines.map { $0 == #"\e"# ? "" : TaskEditorText.unescape($0) }
         }
         result.script = script.string
         result.workingDirectory = folder.stringValue.trimmingCharacters(in: .whitespaces)
@@ -291,7 +341,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             var variables: [String: String] = [:]
             for line in environment.string.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
                 let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                variables[String(parts[0]).trimmingCharacters(in: .whitespaces)] = parts.count > 1 ? String(parts[1]) : ""
+                variables[String(parts[0]).trimmingCharacters(in: .whitespaces)] = parts.count > 1 ? TaskEditorText.unescape(parts[1]) : ""
             }
             result.environment = variables
         }
