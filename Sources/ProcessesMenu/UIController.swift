@@ -781,7 +781,7 @@ extension ProcessListController {
                 let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? TaskCell
                 cell?.updateElapsedTime(model, now: now)
             case .taskDetails(var model, let full):
-                guard case .running = model.status,
+                guard model.hasLiveOutput,
                       let tail = scheduler.tail(model.task.id, lines: TaskDetailsCell.tailLines),
                       tail != model.tail else { continue }
                 if tail.count != model.tail.count { changedHeights.insert(row) }

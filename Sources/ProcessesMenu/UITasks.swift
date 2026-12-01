@@ -9,8 +9,9 @@ struct TaskRowModel {
     let history: [RunRecord]
     var tail: [String]
     let commandText: String
-    let running: Bool
-    /// The running run's log, else the newest one that exists.
+    let canStop: Bool
+    let hasLiveOutput: Bool
+    /// Log for the output shown in the expanded details.
     let logPath: String?
 
     @MainActor
@@ -21,15 +22,13 @@ struct TaskRowModel {
         let runtime = scheduler.runtime(task.id)
         history = runtime?.history ?? []
         lastAttempt = runtime?.lastAttempt
-        running = scheduler.isActive(task.id)
-        let completedRun = expanded ? history.last { $0.logPath != nil } : nil
-        logPath = expanded ? ((running ? runtime?.current?.logPath : nil) ?? completedRun?.logPath) : nil
+        canStop = scheduler.isActive(task.id)
+        let liveTail = expanded ? scheduler.tail(task.id, lines: TaskDetailsCell.tailLines) : nil
+        let completedRun = expanded && liveTail == nil ? history.last { $0.logPath != nil } : nil
+        hasLiveOutput = liveTail != nil
+        logPath = hasLiveOutput ? runtime?.current?.logPath : completedRun?.logPath
         commandText = expanded ? TaskDetailsCell.commandText(task) : ""
-        if expanded {
-            tail = scheduler.tail(task.id, lines: TaskDetailsCell.tailLines) ?? completedRun.map(completedTail) ?? []
-        } else {
-            tail = []
-        }
+        tail = liveTail ?? completedRun.map(completedTail) ?? []
     }
 }
 
@@ -268,10 +267,10 @@ final class TaskDetailsCell: NSTableCellView {
             addSubview(label)
             addSubview(text)
         }
-        let primary = model.running
+        let primary = model.canStop
             ? PointerButton(title: "Stop", target: self, action: #selector(stopRun))
             : PointerButton(title: "Run now", target: self, action: #selector(runNow))
-        if model.running {
+        if model.canStop {
             primary.attributedTitle = NSAttributedString(string: "Stop", attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.systemRed])
         }
         let log = PointerButton(title: "Open log", target: self, action: #selector(openLog))
@@ -289,7 +288,7 @@ final class TaskDetailsCell: NSTableCellView {
             button.font = .systemFont(ofSize: 11)
             addSubview(button)
         }
-        outputTitle.stringValue = model.running ? "Output (live)" : "Output of the last run"
+        outputTitle.stringValue = model.hasLiveOutput ? "Output (live)" : "Output of the last run"
         outputTitle.font = .systemFont(ofSize: 11)
         outputTitle.textColor = .secondaryLabelColor
         output.font = Self.mono

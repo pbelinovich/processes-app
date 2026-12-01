@@ -5,6 +5,21 @@ import AppKit
 
 @main
 enum TaskUIChecks {
+    private actor HeldNetwork: NetworkWaiter {
+        private var continuation: CheckedContinuation<Bool, Never>?
+        var isWaiting: Bool { continuation != nil }
+
+        func waitForNetwork(timeout: TimeInterval) async -> Bool {
+            await withCheckedContinuation { continuation = $0 }
+        }
+
+        func release() {
+            let pending = continuation
+            continuation = nil
+            pending?.resume(returning: true)
+        }
+    }
+
     @MainActor
     static func main() async throws {
         let app = NSApplication.shared
@@ -22,10 +37,11 @@ enum TaskUIChecks {
         }
 
         var index = 0
-        func controller(dark: Bool, login: Bool = true, run: FixtureRun = FixtureRun()) throws -> (ProcessListController, NSWindow) {
+        func controller(dark: Bool, login: Bool = true, run: FixtureRun = FixtureRun(),
+                        network: any NetworkWaiter = FixtureNetwork()) throws -> (ProcessListController, NSWindow) {
             index += 1
             let controller = ProcessListController()
-            controller.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("store-\(index)"), run: run)
+            controller.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("store-\(index)"), run: run, network: network)
             controller.loginItemEnabled = { login }
             let window = NSWindow(contentViewController: controller)
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -71,7 +87,8 @@ enum TaskUIChecks {
 
         // Interactions and states.
         let run = FixtureRun()
-        let (list, window) = try controller(dark: true, login: false, run: run)
+        let network = HeldNetwork()
+        let (list, window) = try controller(dark: true, login: false, run: run, network: network)
         layout(list, window)
         precondition(list.openAtLogin.state == .off && list.openAtLogin.title == "Open at login", "login checkbox reflects the system state")
         precondition(!list.openAtLogin.frame.intersects(list.preventSleep.frame) && list.view.bounds.contains(list.openAtLogin.frame)
@@ -99,7 +116,7 @@ enum TaskUIChecks {
         list.activateRow(taskRow(list, "sync"))
         let detailIndex = list.rows.firstIndex { if case .taskDetails = $0 { return true }; return false }!
         guard case .taskDetails(let syncModel, _) = list.rows[detailIndex] else { fatalError() }
-        precondition(syncModel.tail.count == 5 && syncModel.running, "live output tail for a running task")
+        precondition(syncModel.tail.count == 5 && syncModel.canStop && syncModel.hasLiveOutput, "live output tail for a running task")
         let details = list.tableView(list.table, viewFor: nil, row: detailIndex) as! TaskDetailsCell
         let titles = details.subviews.compactMap { ($0 as? NSButton)?.title }
         precondition(titles.contains("Stop") && titles.contains("Edit…") && titles.contains("Open log") && titles.contains("Show in Finder") && titles.contains("Delete…"),
@@ -139,6 +156,23 @@ enum TaskUIChecks {
         list.tickTasks()
         guard case .taskDetails(let cachedReport, _) = list.rows[completedDetail] else { fatalError() }
         precondition(cachedReport.tail == originalReport.tail, "A finished run's immutable log tail is cached across redraws")
+
+        scheduler.runNow("report")
+        for _ in 0..<100 {
+            if await network.isWaiting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let waitingForNetwork = await network.isWaiting
+        precondition(waitingForNetwork)
+        list.tasksDidChange()
+        guard case .taskDetails(let pending, _) = list.rows[completedDetail] else { fatalError() }
+        precondition(pending.status == .waitingForNetwork && pending.canStop && pending.tail == cachedReport.tail && pending.logPath == reportLog)
+        let pendingCell = list.tableView(list.table, viewFor: nil, row: completedDetail) as! TaskDetailsCell
+        let pendingLabels = pendingCell.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }.map(\.stringValue)
+        precondition(pendingLabels.contains("Output of the last run") && !pendingLabels.contains("Output (live)"),
+                     "A pending run labels the displayed output and log as belonging to the previous run")
+        scheduler.stop("report")
+        await network.release()
 
         list.activateRow(taskRow(list, "backup"))
         precondition(list.rows.filter { if case .taskDetails = $0 { return true }; return false }.count == 1, "only one task expands at a time")
