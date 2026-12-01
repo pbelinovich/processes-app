@@ -22,6 +22,7 @@ enum AttributionChecks {
         checkNoiseAndApplicationExclusion()
         checkDetachedHosts()
         try checkSessionFileCache()
+        checkDeepAttributionAndGroupOrder()
         let liveClaude = Attribution.build(from: [
             entry(100, "claude"),
             entry(101, "npm exec", parent: 100, command: "npm exec @playwright/mcp --browser chrome", marker: claude),
@@ -150,6 +151,46 @@ enum AttributionChecks {
         precondition(cyclic.leftoverSessions[0].processes.flatMap(\.tree).count == 2)
         print("PASS: live Claude/MCP, orphan Codex/server wrappers, daemon mtime, manual server, browser helpers, CLI ancestry, session isolation, project fallback, cyclic parents")
     }
+    static func checkDeepAttributionAndGroupOrder() {
+        let root: pid_t = 100_000
+        let count: pid_t = 6_000
+        let wrappers = (1..<count).map { offset in
+            entry(root + offset, "sh", parent: root + offset - 1, marker: codex)
+        }
+        let server = entry(root + count, "node", parent: root + count - 1, ports: ["8080"])
+        let processes = [entry(root, "codex")] + wrappers + [server]
+        let snapshot = Attribution.build(from: processes, now: now)
+        precondition(snapshot.leftoverSessions.isEmpty && snapshot.liveSessions.count == 1)
+        let items = snapshot.liveSessions[0].processes
+        precondition(items.map(\.id) == [server.pid])
+        precondition(items[0].tree.map(\.pid) == Array((root + 1)...server.pid))
+
+        let ordered = Attribution.grouped([
+            entry(110_000, "node", ports: ["8080"]),
+            entry(110_001, "worker", parent: 110_000),
+            entry(110_002, "chrome", parent: 110_000),
+            entry(110_003, "sh", parent: 110_000),
+            entry(110_004, "worker", parent: 110_000)
+        ].reversed())
+        precondition(ordered.map(\.id) == [110_000, 110_002])
+        precondition(ordered[0].tree.map(\.pid) == [110_000, 110_001, 110_003, 110_004])
+        let tied = Attribution.grouped([
+            entry(120_000, "sh"),
+            entry(120_001, "worker", parent: 120_000),
+            entry(120_002, "node", parent: 120_000, ports: ["8080"]),
+            entry(120_003, "node", parent: 120_001, ports: ["8081"])
+        ])
+        precondition(tied.map(\.id) == [120_002, 120_003])
+        precondition(tied[1].tree.map(\.pid) == [120_000, 120_001, 120_003])
+        let cycle = [
+            entry(130_002, "worker", parent: 130_001, marker: codex),
+            entry(130_001, "worker", parent: 130_002, marker: codex)
+        ]
+        precondition(Attribution.grouped(cycle).first?.id == 130_002)
+        precondition(Attribution.build(from: cycle, now: now).leftoverSessions.first?.processes.first?.id == 130_001)
+        print("PASS: deep iterative ancestry and grouping, preserved subtree and equal-rank wrapper order")
+    }
+
     static func checkSessionFileCache() throws {
         let manager = FileManager.default
         let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)

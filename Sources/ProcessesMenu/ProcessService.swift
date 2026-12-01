@@ -54,23 +54,26 @@ enum ProcessService {
     /// Nested agents can inherit another agent's markers. Prefer the nearest live agent's kind;
     /// without ancestry, a Codex thread identifier takes priority over a general session identifier.
     static func resolvingMarkers(_ entries: [ProcessEntry], candidates: [pid_t: [AgentMarker]]) -> [ProcessEntry] {
+        let mixedKinds = candidates.compactMapValues { markers -> Set<AgentKind>? in
+            let kinds = Set(markers.map(\.kind))
+            return kinds.count > 1 ? kinds : nil
+        }
+        guard !mixedKinds.isEmpty else { return entries }
         let byPID = Dictionary(entries.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        let ancestry = ProcessAncestry(byPID)
+        let agents = byPID.compactMapValues { entry in
+            Attribution.isAgentHelper(entry) ? nil : Attribution.agentKind(entry)
+        }
+        var nearest: [Set<AgentKind>: [pid_t: AgentKind]] = [:]
+        for kinds in Set(mixedKinds.values) {
+            nearest[kinds] = ancestry.nearest(agents.filter { kinds.contains($0.value) })
+        }
         return entries.map { entry in
-            let markers = candidates[entry.pid] ?? []
-            guard Set(markers.map(\.kind)).count > 1 else { return entry }
-            var current: ProcessEntry? = entry
-            var seen: Set<pid_t> = []
-            while let ancestor = current, ancestor.uid == entry.uid, seen.insert(ancestor.pid).inserted {
-                guard ancestor.startedSeconds <= entry.startedSeconds else { break }
-                if let kind = Attribution.agentKind(ancestor), !Attribution.isAgentHelper(ancestor),
-                   let marker = markers.first(where: { $0.kind == kind }) {
-                    var resolved = entry
-                    resolved.agentMarker = marker
-                    return resolved
-                }
-                current = byPID[ancestor.parentPID]
-            }
-            return entry
+            guard let kinds = mixedKinds[entry.pid], let kind = nearest[kinds]?[entry.pid],
+                  let marker = candidates[entry.pid]?.first(where: { $0.kind == kind }) else { return entry }
+            var resolved = entry
+            resolved.agentMarker = marker
+            return resolved
         }
     }
 

@@ -44,19 +44,20 @@ enum Attribution {
             agentKind(entry).map { (entry.pid, $0) }
         }, uniquingKeysWith: { first, _ in first })
 
-        func ancestry(_ entry: ProcessEntry) -> [ProcessEntry] {
-            var result: [ProcessEntry] = []
-            var seen: Set<pid_t> = [entry.pid]
-            var parent = entry.parentPID
-            while parent > 1, seen.insert(parent).inserted, let next = byPID[parent] {
-                // A reused parent PID cannot be the ancestor of an older child.
-                guard next.startedSeconds <= entry.startedSeconds else { break }
-                result.append(next)
-                parent = next.parentPID
-            }
-            return result
+        let ancestry = ProcessAncestry(byPID)
+        let liveAgents = agents.filter { !isAgentHelper(byPID[$0.key]!) }
+        let liveAgentPIDs = Dictionary(uniqueKeysWithValues: liveAgents.keys.map { ($0, $0) })
+        let nearestAgent = ancestry.nearest(liveAgentPIDs)
+        let explicitMarkers = byPID.compactMapValues(\.agentMarker)
+        let nearestMarker = ancestry.nearest(explicitMarkers)
+        let markerKinds = Set(explicitMarkers.values.map(\.kind))
+        var nearestAgentOfKind: [AgentKind: [pid_t: pid_t]] = [:]
+        for kind in markerKinds {
+            let matching = Dictionary(uniqueKeysWithValues: liveAgents.compactMap { pid, value in
+                value == kind ? (pid, pid) : nil
+            })
+            nearestAgentOfKind[kind] = ancestry.nearest(matching)
         }
-        let ancestors = Dictionary(owned.map { ($0.pid, ancestry($0)) }, uniquingKeysWith: { first, _ in first })
         // An agent often sets its session marker only in its children's environment.
         var agentMarkers: [pid_t: Set<AgentMarker>] = [:]
         var markerAgents: [AgentMarker: ProcessEntry] = [:]
@@ -64,9 +65,8 @@ enum Attribution {
         for entry in owned {
             guard let rawMarker = entry.agentMarker else { continue }
             let marker = sessionIdentity(rawMarker)
-            let chain = [entry] + (ancestors[entry.pid] ?? [])
             // Code mode hosts are implementation helpers, not proof that a CLI session is alive.
-            if let agent = chain.first(where: { agents[$0.pid] == marker.kind && !isAgentHelper($0) }) {
+            if let pid = nearestAgentOfKind[marker.kind]?[entry.pid], let agent = byPID[pid] {
                 if markerAgents[marker] == nil || agent.pid < markerAgents[marker]!.pid {
                     markerAgents[marker] = agent
                 }
@@ -91,13 +91,11 @@ enum Attribution {
         var members: [String: [ProcessEntry]] = [:]
         var assigned: Set<pid_t> = []
         for entry in owned {
-            let chain = [entry] + (ancestors[entry.pid] ?? [])
             let identity: Identity?
-            if let rawMarker = chain.first(where: { $0.agentMarker != nil })?.agentMarker {
+            if let rawMarker = nearestMarker[entry.pid] {
                 let marker = sessionIdentity(rawMarker)
                 identity = Identity(kind: marker.kind, marker: marker, agent: markerAgents[marker])
-            } else if let agent = chain.first(where: { agents[$0.pid] != nil && !isAgentHelper($0) }),
-                      let kind = agents[agent.pid] {
+            } else if let pid = nearestAgent[entry.pid], let agent = byPID[pid], let kind = liveAgents[pid] {
                 let markers = agentMarkers[agent.pid] ?? []
                 // A Codex daemon's unmarked children can be shared across threads.
                 let marker = !isCodexDaemon(agent) && markers.count == 1 ? markers.first : nil
@@ -128,7 +126,7 @@ enum Attribution {
                     state = age.map { $0 <= 600 ? .active : .idle(seconds: Int($0)) } ?? .active
                 } else { state = .active }
             } else { state = .ended }
-            let items = grouped(entries).filter { item in
+            let items = grouped(pidSorted: entries, cycleOrder: entries).filter { item in
                 guard state == .active, item.role == .other || item.role == .helper,
                       item.entry.listeningPorts.isEmpty else { return true }
                 let started = Double(item.entry.startedSeconds) + Double(item.entry.startedMicroseconds) / 1_000_000
@@ -209,51 +207,118 @@ enum Attribution {
         }
     }
 
+    private struct IndexList {
+        var first = -1
+        var last = -1
+
+        mutating func append(_ other: Self, links: inout [Int]) {
+            guard other.first >= 0 else { return }
+            if last >= 0 { links[last] = other.first }
+            else { first = other.first }
+            last = other.last
+        }
+
+        mutating func prepend(_ index: Int, links: inout [Int]) {
+            links[index] = first
+            first = index
+            if last < 0 { last = index }
+        }
+
+        mutating func removeFirst(links: inout [Int]) -> Int {
+            let index = first
+            first = links[index]
+            if first < 0 { last = -1 }
+            links[index] = -1
+            return index
+        }
+    }
+
     /// Collapse wrappers into their meaningful child and keep browser helpers in one tree.
-    /// Distinct servers/browsers/MCP branches remain individually stoppable.
+    /// Traverse iteratively, then stitch group and member lists without copying subtrees.
     static func grouped(_ entries: [ProcessEntry]) -> [AttributedProcess] {
+        grouped(pidSorted: entries.sorted { $0.pid < $1.pid }, cycleOrder: entries)
+    }
+
+    private static func grouped(pidSorted entries: [ProcessEntry], cycleOrder: [ProcessEntry]) -> [AttributedProcess] {
         let pids = Set(entries.map(\.pid))
-        let children = Dictionary(grouping: entries, by: \.parentPID)
+        let children = Dictionary(grouping: entries.indices, by: { entries[$0].parentPID })
         var visited: Set<pid_t> = []
-        struct Group {
-            var entry: ProcessEntry
-            var role: ProcessRole
-            var tree: [ProcessEntry]
-        }
-        func walk(_ entry: ProcessEntry) -> [Group] {
-            guard visited.insert(entry.pid).inserted else { return [] }
-            let ownRole = role(entry)
-            var groups = (children[entry.pid] ?? []).sorted { $0.pid < $1.pid }.flatMap { walk($0) }
-            if ownRole == .other && groups.allSatisfy({ $0.role == .other || $0.role == .helper }) {
-                return [Group(entry: entry, role: ownRole, tree: [entry] + groups.flatMap(\.tree))]
+        var preorder: [Int] = []
+        var nodesByEntry = [Int](repeating: -1, count: entries.count)
+        var branches: [[Int]] = []
+        var roots: Set<Int> = []
+        func visit(from root: Int) {
+            var pending = [(entry: root, parent: -1)]
+            while let (entry, parent) = pending.popLast() {
+                let pid = entries[entry].pid
+                guard visited.insert(pid).inserted else { continue }
+                let node = preorder.count
+                preorder.append(entry)
+                nodesByEntry[entry] = node
+                branches.append([])
+                if parent >= 0 { branches[parent].append(node) }
+                else { roots.insert(node) }
+                for child in (children[pid] ?? []).reversed() { pending.append((child, node)) }
             }
-            if ownRole == .helper || ownRole == .other {
-                if !groups.isEmpty {
-                    // Prefer a listening application over its npm/sh/node wrapper.
-                    let best = groups.indices.min { rank(groups[$0].role) < rank(groups[$1].role) }!
-                    groups[best].tree.insert(entry, at: 0)
-                    return groups
+        }
+        for entry in entries.indices where !pids.contains(entries[entry].parentPID) { visit(from: entry) }
+        // Preserve every PID in malformed or cyclic parent graphs, too.
+        if visited.count < pids.count {
+            let sortedIndexByPID = Dictionary(entries.indices.map { (entries[$0].pid, $0) },
+                                              uniquingKeysWith: { first, _ in first })
+            for entry in cycleOrder where !visited.contains(entry.pid) { visit(from: sortedIndexByPID[entry.pid]!) }
+        }
+
+        let roles = preorder.map { role(entries[$0]) }
+        let ranks = roles.map(rank)
+        let roleCount = rank(.agent) + 1
+        let ordinary = [rank(.other), rank(.helper)]
+        var branchGroups: [Int: [IndexList]] = [:]
+        var groupLinks = [Int](repeating: -1, count: preorder.count)
+        var members = [IndexList](repeating: IndexList(), count: preorder.count)
+        var memberLinks = groupLinks
+        for node in preorder.indices.reversed() {
+            var groups = [IndexList](repeating: IndexList(), count: roleCount)
+            for child in branches[node] {
+                let childGroups = branchGroups.removeValue(forKey: child)!
+                for index in groups.indices { groups[index].append(childGroups[index], links: &groupLinks) }
+            }
+            let ownRole = roles[node]
+            let ownRank = ranks[node]
+            let best = groups.firstIndex { $0.first >= 0 }
+            let onlyOrdinary = groups.indices.allSatisfy { groups[$0].first < 0 || ordinary.contains($0) }
+            if let best, ownRole == .helper || (ownRole == .other && !onlyOrdinary) {
+                // The first group of the best rank gets the wrapper.
+                members[groups[best].first].prepend(node, links: &memberLinks)
+            } else {
+                members[node].prepend(node, links: &memberLinks)
+                if ownRole != .helper {
+                    let mergeRanks = ownRole == .browser || ownRole == .mcp ? ordinary + [ownRank] : ordinary
+                    // Merge matching groups in the original preorder, even across different roles.
+                    while let next = mergeRanks.map({ groups[$0].first }).filter({ $0 >= 0 }).min() {
+                        let group = groups[ranks[next]].removeFirst(links: &groupLinks)
+                        members[node].append(members[group], links: &memberLinks)
+                        members[group] = IndexList()
+                    }
                 }
-                return [Group(entry: entry, role: ownRole, tree: [entry])]
+                groups[ownRank].prepend(node, links: &groupLinks)
             }
-            var current = Group(entry: entry, role: ownRole, tree: [entry])
-            var separate: [Group] = []
-            for group in groups {
-                if group.role == .helper || group.role == .other || (ownRole == .browser && group.role == .browser) ||
-                    (ownRole == .mcp && group.role == .mcp) {
-                    current.tree += group.tree
-                } else { separate.append(group) }
-            }
-            return [current] + separate
+            if !roots.contains(node) { branchGroups[node] = groups }
         }
-        var groups: [Group] = []
-        for entry in entries.filter({ !pids.contains($0.parentPID) }).sorted(by: { $0.pid < $1.pid }) { groups += walk(entry) }
-        // A malformed/cyclic synthetic parent graph must still preserve each process once.
-        for entry in entries where !visited.contains(entry.pid) { groups += walk(entry) }
-        return groups.sorted {
-            let left = rank($0.role), right = rank($1.role)
-            return left == right ? $0.entry.pid < $1.entry.pid : left < right
-        }.map { AttributedProcess(entry: $0.entry, role: $0.role, depth: 0, tree: $0.tree) }
+
+        var result = [[AttributedProcess]](repeating: [], count: roleCount)
+        for entry in entries.indices {
+            let node = nodesByEntry[entry]
+            guard node >= 0, members[node].first >= 0 else { continue }
+            var tree: [ProcessEntry] = []
+            var current = members[node].first
+            while current >= 0 {
+                tree.append(entries[preorder[current]])
+                current = memberLinks[current]
+            }
+            result[ranks[node]].append(AttributedProcess(entry: entries[entry], role: roles[node], depth: 0, tree: tree))
+        }
+        return result.flatMap { $0 }
     }
 
     /// Claude replaces '/' with '-'. Resolve existing directories to preserve hyphens in names;
@@ -372,6 +437,33 @@ enum Attribution {
             }
             return matches
         }
+    }
+}
+
+/// A single validated parent edge per process. Values propagate from the nearest anchor toward its descendants.
+struct ProcessAncestry {
+    private let children: [pid_t: [pid_t]]
+
+    init(_ entries: [pid_t: ProcessEntry]) {
+        var children: [pid_t: [pid_t]] = [:]
+        for entry in entries.values {
+            guard entry.parentPID > 1, let parent = entries[entry.parentPID],
+                  parent.uid == entry.uid, parent.startedSeconds <= entry.startedSeconds else { continue }
+            children[parent.pid, default: []].append(entry.pid)
+        }
+        self.children = children
+    }
+
+    func nearest<Value>(_ anchors: [pid_t: Value]) -> [pid_t: Value] {
+        var matches = anchors
+        var pending = Array(anchors.keys)
+        while let parent = pending.popLast(), let match = matches[parent] {
+            for child in children[parent] ?? [] where matches[child] == nil {
+                matches[child] = match
+                pending.append(child)
+            }
+        }
+        return matches
     }
 }
 
