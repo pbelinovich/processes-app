@@ -168,6 +168,14 @@ enum ProcessServiceChecks {
             shell.waitUntilExit()
         }
         precondition(tree.count == 3)
+        let leader = tree.first { $0.pid == shell.processIdentifier }!
+        func capturedTree(seconds: UInt64, microseconds: UInt64) -> [ProcessEntry] {
+            ProcessService.taskTree(leader: leader.pid, startedSeconds: seconds, startedMicroseconds: microseconds)
+        }
+        let captured = capturedTree(seconds: leader.startedSeconds, microseconds: leader.startedMicroseconds)
+        precondition(Set(captured.map(\.pid)) == ownPIDs)
+        precondition(capturedTree(seconds: leader.startedSeconds + 1, microseconds: leader.startedMicroseconds).isEmpty)
+        precondition(capturedTree(seconds: leader.startedSeconds, microseconds: leader.startedMicroseconds + 1).isEmpty)
         // Input order deliberately does not encode the parent tree's depth.
         let result = await ProcessService.stop(tree.sorted { $0.pid < $1.pid }, grace: 1)
         precondition(result.failed.isEmpty && result.killed.isEmpty && Set(result.stopped) == ownPIDs)
@@ -175,6 +183,8 @@ enum ProcessServiceChecks {
         for entry in tree {
             precondition(ProcessService.details(entry.pid).map { $0.pbi_status == UInt32(SZOMB) } ?? true)
         }
+        precondition(capturedTree(seconds: leader.startedSeconds, microseconds: leader.startedMicroseconds).isEmpty)
+        print("PASS: verified task tree rejects stale and exited leader identities")
 
         let stubborn = Process()
         stubborn.executableURL = URL(fileURLWithPath: "/bin/sh")

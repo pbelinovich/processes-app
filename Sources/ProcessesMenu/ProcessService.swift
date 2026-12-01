@@ -9,17 +9,58 @@ enum ProcessService {
         return info
     }
 
-    static func snapshot() -> [ProcessEntry] {
-        let ports = listeningPorts()
+    private static func processIDs() -> ArraySlice<pid_t> {
         // Leave room for processes created between the two calls.
         let capacity = max(Int(proc_listallpids(nil, 0)) + 256, 1024)
         var pids = [pid_t](repeating: 0, count: capacity)
         let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
-        guard count > 0 else { return [] }
+        return pids.prefix(Int(max(0, count)))
+    }
+
+    /// Captures group members and descendants only while the task leader matches its stored birth.
+    /// An empty result means the leader could not be verified throughout the scan.
+    static func taskTree(leader: pid_t, startedSeconds: UInt64, startedMicroseconds: UInt64) -> [ProcessEntry] {
+        guard leader > 1, leader != getpid(), startedSeconds > 0 else { return [] }
+        let uid = getuid()
+        func isLeader(_ info: proc_bsdinfo) -> Bool {
+            info.pbi_uid == uid && info.pbi_start_tvsec == startedSeconds &&
+                info.pbi_start_tvusec == startedMicroseconds && info.pbi_status != UInt32(SZOMB)
+        }
+        guard let before = details(leader), isLeader(before) else { return [] }
+        var entries: [pid_t: ProcessEntry] = [:]
+        var hasLeader = false
+        for pid in processIDs() where pid > 1 {
+            guard let info = details(pid) else { continue }
+            if pid == leader {
+                guard isLeader(info) else { return [] }
+                hasLeader = true
+            }
+            entries[pid] = ProcessEntry(pid: pid, name: "", owner: "", uid: info.pbi_uid,
+                                        startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
+                                        parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid))
+        }
+        guard hasLeader, let after = details(leader), isLeader(after) else { return [] }
+
+        let children = Dictionary(grouping: entries.values, by: \.parentPID)
+        var tree = entries.values.filter { $0.processGroup == leader || $0.pid == leader }
+        var seen = Set(tree.map(\.pid))
+        var index = 0
+        while index < tree.count {
+            let parent = tree[index].pid
+            index += 1
+            for child in children[parent] ?? [] where seen.insert(child.pid).inserted { tree.append(child) }
+        }
+        return tree
+    }
+
+    static func snapshot() -> [ProcessEntry] {
+        let ports = listeningPorts()
+        let pids = processIDs()
+        guard !pids.isEmpty else { return [] }
         var owners: [uid_t: String] = [:]
         var argumentBuffer = [UInt8](repeating: 0, count: argumentBufferCapacity())
         var markerCandidates: [pid_t: [AgentMarker]] = [:]
-        let entries = pids.prefix(Int(count)).compactMap { pid -> ProcessEntry? in
+        let entries = pids.compactMap { pid -> ProcessEntry? in
             guard pid > 0, var info = details(pid) else { return nil }
             let name = withUnsafePointer(to: &info.pbi_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
