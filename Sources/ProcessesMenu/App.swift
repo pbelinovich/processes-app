@@ -88,6 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         var leftoverCount: Int
         var sleepDisabled: Bool?
         var taskFailed: Bool
+
+        var color: NSColor { leftoverCount > 0 ? .systemOrange : dark ? .white : .black }
     }
 
     /// Status bars ignore contentTintColor for template symbols once the button has a title,
@@ -96,19 +98,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let button = item?.button else { return }
         let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let state = ButtonState(dark: dark, leftoverCount: leftoverCount, sleepDisabled: sleepDisabled, taskFailed: !failedTasks.isEmpty)
-        guard state != drawnButtonState else { return }
-        drawnButtonState = state
-        let color: NSColor = leftoverCount > 0 ? .systemOrange : dark ? .white : .black
-        button.image = StatusIcon.make(color: color, sleepDisabled: sleepDisabled == true, taskFailed: !failedTasks.isEmpty)
-        button.attributedTitle = NSAttributedString(string: leftoverCount > 0 ? " \(leftoverCount)" : "", attributes: [
-            .foregroundColor: color,
-            .font: NSFont.menuBarFont(ofSize: 0)
-        ])
-        let tasks = leftoverCount > 0 ? "Left behind by agents: \(leftoverCount)" : "Processes · no processes left behind by agents"
-        let sleep = sleepDisabled.map { $0 ? "Mac sleep disabled" : "Normal Mac sleep" } ?? "Sleep status unknown"
-        let failures = failedTasks.isEmpty ? "" : "\nTask failed: " + failedTasks.joined(separator: ", ")
-        button.toolTip = tasks + "\n" + sleep + failures
-        button.setAccessibilityLabel(button.toolTip)
+        renderButton(button, state: state, failedTaskNames: failedTasks)
+    }
+
+    func renderButton(_ button: NSButton, state: ButtonState, failedTaskNames: [String]) {
+        if state != drawnButtonState {
+            let previous = drawnButtonState
+            drawnButtonState = state
+            if previous?.color != state.color || (previous?.sleepDisabled == true) != (state.sleepDisabled == true)
+                || previous?.taskFailed != state.taskFailed {
+                button.image = StatusIcon.make(color: state.color, sleepDisabled: state.sleepDisabled == true, taskFailed: state.taskFailed)
+            }
+            if previous?.leftoverCount != state.leftoverCount {
+                button.attributedTitle = NSAttributedString(string: state.leftoverCount > 0 ? " \(state.leftoverCount)" : "", attributes: [
+                    .foregroundColor: state.color,
+                    .font: NSFont.menuBarFont(ofSize: 0)
+                ])
+            }
+        }
+        let tasks = state.leftoverCount > 0 ? "Left behind by agents: \(state.leftoverCount)" : "Processes · no processes left behind by agents"
+        let sleep = state.sleepDisabled.map { $0 ? "Mac sleep disabled" : "Normal Mac sleep" } ?? "Sleep status unknown"
+        let failures = failedTaskNames.isEmpty ? "" : "\nTask failed: " + failedTaskNames.joined(separator: ", ")
+        let tooltip = tasks + "\n" + sleep + failures
+        if button.toolTip != tooltip {
+            button.toolTip = tooltip
+            button.setAccessibilityLabel(tooltip)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
