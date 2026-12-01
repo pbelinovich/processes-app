@@ -33,7 +33,7 @@ enum ProcessService {
             var task = proc_taskinfo()
             let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
             let hasMemory = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, taskSize) == taskSize
-            let arguments = info.pbi_uid == getuid() ? processArguments(pid, buffer: &argumentBuffer) : Arguments(command: "", markers: [])
+            let arguments = info.pbi_uid == getuid() ? processArguments(pid, buffer: &argumentBuffer) : .empty
             markerCandidates[pid] = arguments.markers
             return ProcessEntry(pid: pid, name: name.isEmpty ? fallback : name,
                                 owner: owners[info.pbi_uid]!, uid: info.pbi_uid,
@@ -86,14 +86,16 @@ enum ProcessService {
         }
     }
 
-    /// KERN_ARGMAX is shared by the snapshot; each owned process needs only one PROCARGS2 call.
-    static func argumentBufferCapacity() -> Int {
+    /// Most processes fit in the starting buffer and need only one PROCARGS2 call.
+    static func argumentBufferCapacity() -> Int { argumentMaximum }
+
+    private static let argumentMaximum: Int = {
         var maximum: Int32 = 0
         var size = MemoryLayout<Int32>.size
         var mib: [Int32] = [CTL_KERN, KERN_ARGMAX]
         guard sysctl(&mib, 2, &maximum, &size, nil, 0) == 0, maximum > 0 else { return 262_144 }
         return Int(maximum)
-    }
+    }()
 
     static func commandLine(_ pid: pid_t) -> String {
         guard details(pid)?.pbi_uid == getuid() else { return "" }
@@ -106,18 +108,37 @@ enum ProcessService {
         /// PROCESSES_TASK_RUN: set on processes started by a background task of this app.
         var taskRun: String? = nil
         var marker: AgentMarker? { markers.first }
+        static let empty = Arguments(command: "", markers: [])
     }
 
     static func processArguments(_ pid: pid_t, capacity: Int) -> Arguments {
-        var bytes = [UInt8](repeating: 0, count: capacity)
+        let limit = argumentMaximum + MemoryLayout<Int32>.size
+        var bytes = [UInt8](repeating: 0, count: min(limit, max(0, capacity)))
         return processArguments(pid, buffer: &bytes)
     }
 
     static func processArguments(_ pid: pid_t, buffer bytes: inout [UInt8]) -> Arguments {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = bytes.count
-        let result = bytes.withUnsafeMutableBytes { sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }
-        guard result == 0 else { return Arguments(command: "", markers: []) }
+        let headerSize = MemoryLayout<Int32>.size
+        // Darwin caps the argument area at ARG_MAX, excluding the leading argc.
+        let limit = argumentMaximum + headerSize
+        let capacity = min(bytes.count, limit)
+        if capacity > headerSize {
+            var size = capacity
+            let status = bytes.withUnsafeMutableBytes { sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }
+            if status == 0 && size < capacity { return parseArguments(bytes.prefix(size)) }
+            guard status == 0 || errno == ENOMEM else { return .empty }
+        }
+
+        // A successful reply at capacity can be shifted: the kernel copied the tail of the stack.
+        var needed = 0
+        guard sysctl(&mib, 3, nil, &needed, nil, 0) == 0, needed > headerSize, needed <= limit else { return .empty }
+        let retryCapacity = min(limit, max(capacity + 1, needed + 1))
+        guard retryCapacity > capacity else { return .empty }
+        if bytes.count < retryCapacity { bytes = [UInt8](repeating: 0, count: retryCapacity) }
+        var size = retryCapacity
+        let status = bytes.withUnsafeMutableBytes { sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }
+        guard status == 0, size < retryCapacity else { return .empty }
         return parseArguments(bytes.prefix(size))
     }
 
@@ -156,10 +177,10 @@ enum ProcessService {
     static func parseArguments(_ bytes: ArraySlice<UInt8>) -> Arguments {
         bytes.withUnsafeBytes { buffer in
             guard buffer.count > MemoryLayout<Int32>.size, let base = buffer.baseAddress else {
-                return Arguments(command: "", markers: [])
+                return .empty
             }
             let argc = buffer.loadUnaligned(as: Int32.self)
-            guard argc > 0, argc < buffer.count else { return Arguments(command: "", markers: []) }
+            guard argc > 0, argc < buffer.count else { return .empty }
             func endOfString(_ start: Int) -> Int {
                 guard start < buffer.count,
                       let end = memchr(base.advanced(by: start), 0, buffer.count - start) else { return buffer.count }
@@ -169,13 +190,14 @@ enum ProcessService {
                 String(decoding: UnsafeBufferPointer(start: base.advanced(by: start).assumingMemoryBound(to: UInt8.self),
                                                      count: end - start), as: UTF8.self)
             }
-            var offset = endOfString(MemoryLayout<Int32>.size)
+            let pathStart = MemoryLayout<Int32>.size
+            var offset = endOfString(pathStart)
+            guard offset > pathStart, offset < buffer.count else { return .empty }
             while offset < buffer.count && buffer[offset] == 0 { offset += 1 }
             var arguments: [String] = []
             for _ in 0..<argc {
-                guard offset < buffer.count else { return Arguments(command: arguments.joined(separator: " "), markers: []) }
                 let end = endOfString(offset)
-                guard end < buffer.count else { return Arguments(command: arguments.joined(separator: " "), markers: []) }
+                guard end < buffer.count else { return .empty }
                 let argument = decode(offset, end)
                 arguments.append(argument.contains(where: { $0.isWhitespace }) ? "\"\(argument)\"" : argument)
                 offset = end + 1
@@ -185,6 +207,7 @@ enum ProcessService {
             var taskRun: String?
             while offset < buffer.count {
                 let end = endOfString(offset)
+                guard end < buffer.count else { return .empty }
                 if end == offset { break } // environment terminator, before Apple's trailing strings
                 for (priority, key) in environmentKeys.enumerated() where end - offset > key.bytes.count {
                     let matches = key.bytes.withUnsafeBytes { expected in

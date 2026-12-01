@@ -58,6 +58,7 @@ enum ProcessServiceChecks {
             precondition(child.terminationStatus == (force ? SIGKILL : SIGTERM))
         }
         checkMessagingSocketParser()
+        checkIncompleteArguments()
         try await checkMarkersAndStopping()
         print("PASS: RSS, parent PID, PGID, command, cwd, TCP listener, whitelist parser, self/stale identity protection, inherited marker, child-first tree stop, TERM-to-KILL escalation")
     }
@@ -105,6 +106,8 @@ enum ProcessServiceChecks {
         precondition(unrestrictedEntry.agentMarker == marker || unrestrictedEntry.agentMarker == expectedClaude)
         let inherited = ProcessService.processArguments(unrestrictedEntry.pid, capacity: ProcessService.argumentBufferCapacity())
         precondition(inherited.markers.first { $0.kind == .claude }?.hostPID == getpid())
+        let retried = ProcessService.processArguments(unrestrictedEntry.pid, capacity: 36)
+        precondition(retried.command == inherited.command && retried.markers == inherited.markers)
         let staleChild = ProcessEntry(pid: unrestrictedEntry.pid, name: "stale", owner: "synthetic", uid: getuid(),
                                       startedSeconds: unrestrictedEntry.startedSeconds + 1, startedMicroseconds: 0)
         let staleStop = await ProcessService.stop([staleChild], grace: 0)
@@ -159,6 +162,27 @@ enum ProcessServiceChecks {
 
         let protected = await ProcessService.stop([ProcessService.snapshot().first { $0.pid == getpid() }!], grace: 0)
         precondition(protected.failed[getpid()] != nil && protected.stopped.isEmpty && protected.killed.isEmpty)
+    }
+
+    static func checkIncompleteArguments() {
+        func parse(_ argc: Int32, _ body: String) -> ProcessService.Arguments {
+            let bytes = withUnsafeBytes(of: argc) { Array($0) } + Array(body.utf8)
+            return ProcessService.parseArguments(bytes[...])
+        }
+        let argv = "/bin/sleep\0\0/bin/sleep\0"
+        for incomplete in [
+            parse(1, "/bin/sleep"),
+            parse(2, argv + "60"),
+            parse(2, argv),
+            parse(1, argv + "CODEX_THREAD_ID=synthetic"),
+            parse(1, argv + "CODEX_THREAD_ID=synthetic\0CLAUDE_CODE_MESSAGING_SOCKET=/tmp/123.sock"),
+            parse(1, argv + "PROCESSES_TASK_RUN=task/run")
+        ] {
+            precondition(incomplete.command.isEmpty && incomplete.markers.isEmpty && incomplete.taskRun == nil)
+        }
+        let complete = parse(1, argv + "CODEX_THREAD_ID=synthetic\0PROCESSES_TASK_RUN=task/run\0")
+        precondition(complete.command == "/bin/sleep" && complete.marker?.sessionID == "synthetic" && complete.taskRun == "task/run")
+        print("PASS: incomplete PROCARGS2 path, arguments, and environment fail closed")
     }
 
     static func checkMessagingSocketParser() {
