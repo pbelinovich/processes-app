@@ -31,12 +31,6 @@ Set `PROCESSES_SUPPORT_DIR=/absolute/path` when running a development build so i
 - Every repeating timer has a tolerance; `layout`/`draw` only place and paint, never change state that relayouts.
 - Check idle CPU of a release build (`PROCESSES_SUPPORT_DIR` set) after UI or timer changes: it should stay ~0%.
 
-### Known open review items (2026-12-01)
+### Open review items
 
-- Task config writes, state saves and task launch preparation run on the main actor; a stalled network folder or
-  a CLI holding the config lock can briefly freeze the menu (UI-2, UI-R2-6, TASK-R2-10). Fix = serial background
-  executor for store transactions and launch preparation, keeping the claim/PID durability gates.
-- Minor: DST fall-back `nextRun` points at the repeated hour; log retention orders by wall-clock names; a lost
-  distributed notification leaves the app on stale config until the next change; PID-reuse races between the
-  birth check and `kill`; quotes in executable names can leak positional arguments into short labels; a task added
-  by the CLI while the app is closed does not catch up slots before the app's first load.
+See `RUNBOOK.md`: open findings from the 2026-12-01 review loop and where to continue.
