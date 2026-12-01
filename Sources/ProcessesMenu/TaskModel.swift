@@ -142,6 +142,7 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     /// Problems that block saving. Secrets must not be stored in the config.
     var validationErrors: [String] {
         var errors: [String] = []
+        if id.isEmpty { errors.append("Task id must not be empty.") }
         if name.trimmingCharacters(in: .whitespaces).isEmpty { errors.append("Enter a name.") }
         switch mode {
         case .direct where executable.trimmingCharacters(in: .whitespaces).isEmpty: errors.append("Enter an executable.")

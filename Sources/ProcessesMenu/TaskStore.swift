@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 /// Files under ~/Library/Application Support/Processes: tasks.json (definitions), state.json (runtime)
 /// and Logs/<task id>/<start>-<run>.log. Directories are 0700, files 0600, writes are atomic.
@@ -18,7 +19,12 @@ struct TaskStore: Sendable {
     var configURL: URL { directory.appendingPathComponent("tasks.json") }
     var stateURL: URL { directory.appendingPathComponent("state.json") }
     var logsURL: URL { directory.appendingPathComponent("Logs", isDirectory: true) }
-    func logDirectory(_ taskID: String) -> URL { logsURL.appendingPathComponent(Self.safeComponent(taskID), isDirectory: true) }
+    func logDirectory(_ taskID: String) -> URL {
+        // The full digest fits within NAME_MAX and the key is longer than any legacy key.
+        // Normalize just as Swift String equality does for canonically equivalent Unicode ids.
+        let key = Self.digest(Data(taskID.precomposedStringWithCanonicalMapping.utf8))
+        return logsURL.appendingPathComponent("task-\(key)", isDirectory: true)
+    }
 
     static let logsPerTask = 50
 
@@ -38,6 +44,7 @@ struct TaskStore: Sendable {
             let config = try Self.decoder.decode(TaskConfig.self, from: data)
             guard config.version == 1 else { throw Failure.unsupportedVersion(config.version) }
             let ids = config.tasks.map(\.id)
+            guard ids.allSatisfy({ !$0.isEmpty }) else { throw Failure.emptyID }
             guard Set(ids).count == ids.count else { throw Failure.duplicateIDs }
             guard config.tasks.allSatisfy({ $0.schedule.isValid }) else { throw Failure.invalidSchedule }
             return .loaded(config)
@@ -122,7 +129,48 @@ struct TaskStore: Sendable {
     }
 
     func removeLogs(_ taskID: String) {
+        guard !taskID.isEmpty else { return }
         try? FileManager.default.removeItem(at: logDirectory(taskID))
+    }
+
+    /// Move legacy folders only when the old key identifies one known task. Keys with replacement
+    /// characters or truncation can't establish ownership, so move only that task's recorded files.
+    func migrateLogs(for taskID: String, knownIDs: Set<String>, runtime: inout TaskRuntimeState?) {
+        guard !taskID.isEmpty else { return }
+        let oldKey = Self.legacyLogKey(taskID)
+        let old = logsURL.appendingPathComponent(oldKey, isDirectory: true)
+        let new = logDirectory(taskID)
+        let equivalent = knownIDs.filter {
+            Self.legacyLogKey($0).precomposedStringWithCanonicalMapping.lowercased() ==
+                oldKey.precomposedStringWithCanonicalMapping.lowercased()
+        }
+        let shared = old.appendingPathComponent(".shared-legacy")
+        let files = FileManager.default
+        if equivalent.count > 1, files.fileExists(atPath: old.path) {
+            let fd = open(shared.path, O_WRONLY | O_CREAT | O_CLOEXEC, 0o600)
+            if fd >= 0 { close(fd) }
+            return
+        }
+        guard !files.fileExists(atPath: shared.path) else { return }
+        let canMoveFolder = !oldKey.contains("_") && oldKey.count < 64 && oldKey.utf8.count <= 64
+        if canMoveFolder { _ = renamex_np(old.path, new.path, UInt32(RENAME_EXCL)) }
+
+        func moveLog(_ path: String?) -> String? {
+            guard let path else { return nil }
+            let source = URL(fileURLWithPath: path)
+            guard source.deletingLastPathComponent().path == old.path else { return path }
+            let target = new.appendingPathComponent(source.lastPathComponent)
+            if !canMoveFolder, files.fileExists(atPath: source.path) {
+                guard (try? prepareDirectory(new)) != nil else { return path }
+                _ = renamex_np(source.path, target.path, UInt32(RENAME_EXCL))
+            }
+            return files.fileExists(atPath: target.path) && !files.fileExists(atPath: source.path) ? target.path : path
+        }
+        if var state = runtime {
+            if let current = state.current { state.current?.logPath = moveLog(current.logPath) }
+            for index in state.history.indices { state.history[index].logPath = moveLog(state.history[index].logPath) }
+            runtime = state
+        }
     }
 
     private func backup(_ url: URL) -> String? {
@@ -132,9 +180,13 @@ struct TaskStore: Sendable {
         return copy.path
     }
 
-    static func safeComponent(_ value: String) -> String {
+    private static func legacyLogKey(_ value: String) -> String {
         let allowed = value.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" ? Character($0) : "_" }
         return String(allowed.prefix(64))
+    }
+
+    private static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     static func describe(_ error: Error) -> String {
@@ -148,11 +200,12 @@ struct TaskStore: Sendable {
     }
 
     enum Failure: LocalizedError {
-        case unsupportedVersion(Int), duplicateIDs, invalidSchedule, damaged(String)
+        case unsupportedVersion(Int), duplicateIDs, emptyID, invalidSchedule, damaged(String)
         var errorDescription: String? {
             switch self {
             case .unsupportedVersion(let version): "unsupported version \(version)"
             case .duplicateIDs: "two tasks share an id"
+            case .emptyID: "a task has an empty id"
             case .invalidSchedule: "a task has an invalid schedule"
             case .damaged(let message): message + " Fix or reset it in the app first."
             }

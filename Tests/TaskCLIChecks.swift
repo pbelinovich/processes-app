@@ -110,7 +110,33 @@ enum TaskCLIChecks {
         scheduler.reloadFromDisk()
         expect(Set(scheduler.tasks.map(\.id)) == ["hello", "app"] && scheduler.runtime("cli") == nil, "removal applied")
 
+        var migration = saved
+        migration.id = "legacy"
+        var dot = saved
+        dot.id = "a.b"
+        var underscore = saved
+        underscore.id = "a_b"
+        expect(store.logDirectory(dot.id) != store.logDirectory(underscore.id), "legacy aliases have distinct log directories")
+        let legacyLog = store.logsURL.appendingPathComponent("legacy/old.log")
+        let sharedLog = store.logsURL.appendingPathComponent("a_b/shared.log")
+        for log in [legacyLog, sharedLog] { try store.write(Data("old".utf8), to: log) }
+        try store.save(TaskConfig(tasks: [migration, dot, underscore]))
+        scheduler.reloadFromDisk()
+        let migrated = store.logDirectory(migration.id).appendingPathComponent("old.log")
+        expect(FileManager.default.fileExists(atPath: migrated.path), "a unique legacy folder is migrated")
+        try store.write(Data("other".utf8), to: store.logDirectory(underscore.id).appendingPathComponent("other.log"))
+        try scheduler.delete(dot.id)
+        try scheduler.delete(underscore.id)
+        store.removeLogs("")
+        expect(FileManager.default.fileExists(atPath: sharedLog.path) && FileManager.default.fileExists(atPath: migrated.path),
+               "removing task ids cannot delete ambiguous or unrelated logs")
+
         var invalid = saved
+        invalid.id = ""
+        expect(invalid.validationErrors.contains { $0.contains("id") }, "empty ids are refused")
+        try store.save(TaskConfig(tasks: [invalid]))
+        guard case .broken = store.loadConfig() else { fatalError("empty persisted id accepted") }
+        invalid.id = saved.id
         invalid.schedule = .weekly(weekdays: [Int.max], hour: 0, minute: 0)
         try store.write(TaskStore.encoder.encode(TaskConfig(tasks: [invalid])), to: store.configURL)
         guard case .broken(let message, _) = store.loadConfig() else { fatalError("invalid persisted schedule accepted") }

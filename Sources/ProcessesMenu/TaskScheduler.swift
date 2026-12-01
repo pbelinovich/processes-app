@@ -89,6 +89,7 @@ final class TaskScheduler {
         warning = stateWarning
         guard configError == nil else { notify(); return }
         let ids = Set(config.tasks.map(\.id))
+        migrateLogs(for: ids, knownIDs: ids.union(state.tasks.keys))
         for task in config.tasks where state.tasks[task.id] == nil { state.tasks[task.id] = TaskRuntimeState(anchor: wholeSecond(now())) }
         for id in state.tasks.keys where !ids.contains(id) { state.tasks[id] = nil }
         recover()
@@ -320,6 +321,9 @@ final class TaskScheduler {
     /// Brings runtime state in line with a new set of definitions.
     private func apply(_ updated: TaskConfig) {
         let old = config
+        let ids = Set(updated.tasks.map(\.id))
+        let knownIDs = ids.union(old.tasks.map(\.id)).union(state.tasks.keys)
+        migrateLogs(for: ids.union(old.tasks.map(\.id)), knownIDs: knownIDs)
         config = updated
         let anchor = wholeSecond(now())
         for task in updated.tasks {
@@ -333,7 +337,6 @@ final class TaskScheduler {
                 cancelPending(task.id, reason: "Disabled before it started.")
             }
         }
-        let ids = Set(updated.tasks.map(\.id))
         for id in Set(old.tasks.map(\.id)).subtracting(ids) {
             pending[id]?.cancel()
             pending[id] = nil
@@ -415,6 +418,14 @@ final class TaskScheduler {
     }
 
     // MARK: Helpers
+
+    private func migrateLogs(for ids: Set<String>, knownIDs: Set<String>) {
+        for id in ids {
+            var runtime = state.tasks[id]
+            store.migrateLogs(for: id, knownIDs: knownIDs, runtime: &runtime)
+            state.tasks[id] = runtime
+        }
+    }
 
     private func persist() {
         do { try store.save(state) }
