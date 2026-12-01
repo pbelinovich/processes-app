@@ -64,8 +64,11 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var sleepSettingInFlight: Bool?
     private var pendingSleepChange: (disabled: Bool, onError: ((String) -> Void)?)?
     private var confirmedSleepDisabled = false
+    private var idleSleepAssertionHeld = false
     private var sleepSettingAvailable = false
     private var powerSourceChangePending = false
+    private let sleepVerificationInterval: TimeInterval
+    private var sleepVerificationTimer: Timer?
     private var snapshot: AttributedSnapshot = .empty
     private var projectByPID: [pid_t: String]?
     private(set) var rows: [ProcessRow] = []
@@ -91,10 +94,12 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     init(captureSnapshot: @escaping @Sendable () async -> AttributedSnapshot = {
         await Task.detached(priority: .utility) { Attribution.snapshot() }.value
-    }, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil) {
+    }, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil,
+       sleepVerificationInterval: TimeInterval = 60) {
         self.captureSnapshot = captureSnapshot
         self.sleepControl = sleepControl
         self.setIdleSleepAssertion = setIdleSleepAssertion ?? IdleSleepAssertion().setEnabled
+        self.sleepVerificationInterval = sleepVerificationInterval
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -200,9 +205,26 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     private func refreshSleepState() {
         guard sleepTask == nil else { return }
-        let reapply = powerSourceChangePending && confirmedSleepDisabled
+        let reapply = powerSourceChangePending
         powerSourceChangePending = false
-        updateSleepState(setting: reapply ? true : nil, allowAuthorization: false)
+        updateSleepState(setting: nil, allowAuthorization: false, reapplyAfterRead: reapply)
+    }
+
+    private func updateSleepVerificationTimer() {
+        guard confirmedSleepDisabled || idleSleepAssertionHeld else {
+            sleepVerificationTimer?.invalidate()
+            sleepVerificationTimer = nil
+            return
+        }
+        guard sleepVerificationTimer == nil else { return }
+        let timer = Timer(timeInterval: sleepVerificationInterval, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                if let self { self.refreshSleepState() } else { timer.invalidate() }
+            }
+        }
+        timer.tolerance = sleepVerificationInterval / 6
+        RunLoop.main.add(timer, forMode: .common)
+        sleepVerificationTimer = timer
     }
 
     func powerSourceDidChange() {
@@ -214,6 +236,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private func updateSleepState(
         setting: Bool?,
         allowAuthorization: Bool,
+        reapplyAfterRead: Bool = false,
         onError: ((String) -> Void)? = nil
     ) {
         sleepSettingInFlight = setting
@@ -228,11 +251,20 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             }
             guard let self else { return }
             do {
-                let disabled = try await sleepControl.read()
+                var disabled = try await sleepControl.read()
+                if reapplyAfterRead, disabled, pendingSleepChange == nil {
+                    do {
+                        try await sleepControl.setDisabled(true, allowAuthorization: false)
+                    } catch {
+                        message = error.localizedDescription
+                        disabled = try await sleepControl.read()
+                    }
+                }
                 confirmedSleepDisabled = disabled
                 sleepSettingAvailable = true
                 do {
                     try setIdleSleepAssertion(disabled)
+                    idleSleepAssertionHeld = disabled
                 } catch {
                     message = error.localizedDescription
                 }
@@ -242,6 +274,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
                 onSleepState?(nil)
                 message = "Could not read the sleep setting: \(error.localizedDescription)"
             }
+            updateSleepVerificationTimer()
             if let message {
                 statusMessage = message
                 rebuildRows()

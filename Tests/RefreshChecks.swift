@@ -32,6 +32,9 @@ enum RefreshChecks {
         private(set) var writes: [Bool] = []
         var isHoldingRead: Bool { continuation != nil }
 
+        init(disabled: Bool = false) { self.disabled = disabled }
+        func setExternally(disabled: Bool) { self.disabled = disabled }
+
         func holdRead() { holdNextRead = true }
 
         func releaseRead() {
@@ -128,6 +131,41 @@ enum RefreshChecks {
     }
 
     @MainActor
+    private static func checkExternalSleepChanges() async throws {
+        let fixture = HeldSleepRead(disabled: true)
+        let sleep = SleepControl(run: { await fixture.run($0, $1) })
+        var assertionHeld = false
+        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep,
+                                               setIdleSleepAssertion: { assertionHeld = $0 }, sleepVerificationInterval: 0.1)
+        var confirmed: Bool?
+        controller.onSleepState = { confirmed = $0 }
+        controller.startBackgroundUpdating()
+        try await waitUntil { confirmed == true && assertionHeld }
+        await fixture.setExternally(disabled: false)
+        try await waitUntil { confirmed == false && !assertionHeld }
+        precondition(!controller.isViewLoaded, "Independent sleep verification keeps the popover unloaded")
+
+        let powerFixture = HeldSleepRead(disabled: true)
+        let powerSleep = SleepControl(run: { await powerFixture.run($0, $1) })
+        let powerController = ProcessListController(captureSnapshot: { .empty }, sleepControl: powerSleep, setIdleSleepAssertion: { _ in })
+        confirmed = nil
+        powerController.onSleepState = { confirmed = $0 }
+        powerController.startBackgroundUpdating()
+        try await waitUntil { confirmed == true }
+        await powerFixture.setExternally(disabled: false)
+        powerController.powerSourceDidChange()
+        try await waitUntil { confirmed == false }
+        let writesAfterRestore = await powerFixture.writes
+        precondition(writesAfterRestore.isEmpty, "Power changes must honor a setting restored externally")
+        await powerFixture.setExternally(disabled: true)
+        powerController.powerSourceDidChange()
+        try await waitUntil { confirmed == true }
+        let writesAfterEnable = await powerFixture.writes
+        precondition(writesAfterEnable == [true], "Power changes may reapply the freshly read setting")
+        print("PASS: periodic sleep verification and authoritative power-source checks")
+    }
+
+    @MainActor
     private static func checkCoalescing() async throws {
         let scans = HeldScans()
         let controller = ProcessListController(captureSnapshot: { await scans.capture() })
@@ -159,6 +197,7 @@ enum RefreshChecks {
         try await checkCoalescing()
         try await checkSleepCadence()
         try await checkSleepToggleDuringRead()
+        try await checkExternalSleepChanges()
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
         child.arguments = ["30"]
