@@ -279,37 +279,99 @@ enum Attribution {
         return resolve(0, "") ?? encoded.replacingOccurrences(of: "-", with: "/")
     }
 
-    /// Only path and mtime are inspected. Session file contents are never opened.
+    private static let sessionFileCache = SessionFileCache(home: FileManager.default.homeDirectoryForCurrentUser)
+
     static func sessionFiles(for processes: [ProcessEntry]) -> [AgentMarker: SessionFile] {
-        let wanted = Set(processes.compactMap { $0.agentMarker.map(sessionIdentity) })
-        guard !wanted.isEmpty else { return [:] }
-        let manager = FileManager.default
-        let home = manager.homeDirectoryForCurrentUser
-        let knownPaths = Array(Set(processes.filter { $0.uid == getuid() }.map(\.workingDirectory).filter { !$0.isEmpty }))
-        var result: [AgentMarker: SessionFile] = [:]
-        for (kind, relative) in [(AgentKind.codex, ".codex/sessions"), (.claude, ".claude/projects")] {
-            let markers = wanted.filter { $0.kind == kind }
-            guard !markers.isEmpty,
-                  let files = manager.enumerator(at: home.appendingPathComponent(relative),
-                                                 includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
-                                                 options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
-            for case let url as URL in files {
-                guard url.pathExtension == "jsonl" else { continue }
-                let filename = url.deletingPathExtension().lastPathComponent
-                guard let marker = markers.first(where: {
-                    kind == .codex ? filename.hasSuffix("-" + $0.sessionID) : filename == $0.sessionID
-                }), let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
-                   values.isRegularFile == true, let modified = values.contentModificationDate else { continue }
-                let project = kind == .claude ? claudeProjectPath(url.deletingLastPathComponent().lastPathComponent, knownPaths: knownPaths) { path in
-                    var directory: ObjCBool = false
-                    return manager.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue
-                } : ""
-                if result[marker].map({ $0.modifiedAt < modified }) ?? true {
-                    result[marker] = SessionFile(modifiedAt: modified, projectPath: project)
+        sessionFileCache.files(for: processes)
+    }
+
+    /// Cache paths for markers present in the process snapshot. Only matching files are statted;
+    /// file contents are never opened. Missing paths share a per-archive discovery cooldown.
+    final class SessionFileCache: @unchecked Sendable {
+        private let home: URL
+        private let lock = NSLock()
+        private var paths: [AgentMarker: [String]] = [:]
+        private var nextDiscovery: [AgentKind: ContinuousClock.Instant] = [:]
+
+        init(home: URL) { self.home = home }
+
+        func files(for processes: [ProcessEntry], now: ContinuousClock.Instant = .now) -> [AgentMarker: SessionFile] {
+            let owned = processes.filter { $0.uid == getuid() }
+            let wanted = Set(owned.compactMap { $0.agentMarker.map(Attribution.sessionIdentity) })
+            lock.lock()
+            defer { lock.unlock() }
+            paths = paths.filter { wanted.contains($0.key) }
+            guard !wanted.isEmpty else { return [:] }
+
+            var newest: [AgentMarker: (path: String, modifiedAt: Date)] = [:]
+            func statMatches(_ candidates: [String], for marker: AgentMarker) {
+                let valid = candidates.filter { path in
+                    // Create a fresh URL so no resource values from a previous scan are reused.
+                    guard let values = try? URL(fileURLWithPath: path).resourceValues(
+                        forKeys: [.contentModificationDateKey, .isRegularFileKey]),
+                        values.isRegularFile == true, let modified = values.contentModificationDate else { return false }
+                    if newest[marker].map({ $0.modifiedAt < modified }) ?? true {
+                        newest[marker] = (path, modified)
+                    }
+                    return true
+                }
+                paths[marker] = valid.isEmpty ? nil : valid
+            }
+            for marker in wanted {
+                if let cached = paths[marker] { statMatches(cached, for: marker) }
+            }
+
+            for (kind, directory) in [(AgentKind.codex, ".codex/sessions"), (.claude, ".claude/projects")] {
+                let missing = Set(wanted.filter { $0.kind == kind && newest[$0] == nil }.map(\.sessionID))
+                guard !missing.isEmpty, nextDiscovery[kind].map({ now >= $0 }) ?? true else { continue }
+                nextDiscovery[kind] = now.advanced(by: .seconds(60))
+                for (sessionID, candidates) in discover(missing, kind: kind, directory: directory) {
+                    statMatches(candidates, for: AgentMarker(kind: kind, sessionID: sessionID))
                 }
             }
+
+            var projectPaths: [String: String] = [:]
+            if newest.keys.contains(where: { $0.kind == .claude }) {
+                for path in Set(owned.map(\.workingDirectory)).filter({ !$0.isEmpty }).sorted() {
+                    let encoded = path.replacingOccurrences(of: "/", with: "-")
+                    if projectPaths[encoded] == nil { projectPaths[encoded] = path }
+                }
+            }
+            var result: [AgentMarker: SessionFile] = [:]
+            for (marker, match) in newest {
+                var project = ""
+                if marker.kind == .claude {
+                    let encoded = URL(fileURLWithPath: match.path).deletingLastPathComponent().lastPathComponent
+                    project = projectPaths[encoded] ?? Attribution.claudeProjectPath(encoded) { path in
+                        var directory: ObjCBool = false
+                        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue
+                    }
+                    projectPaths[encoded] = project
+                }
+                result[marker] = SessionFile(modifiedAt: match.modifiedAt, projectPath: project)
+            }
+            return result
         }
-        return result
+
+        private func discover(_ missing: Set<String>, kind: AgentKind, directory: String) -> [String: [String]] {
+            guard let files = FileManager.default.enumerator(at: home.appendingPathComponent(directory),
+                includingPropertiesForKeys: [], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [:] }
+            var matches: [String: [String]] = [:]
+            for case let url as URL in files {
+                guard url.pathExtension == "jsonl" else { continue }
+                let name = url.deletingPathExtension().lastPathComponent
+                if kind == .codex {
+                    // Check suffixes at hyphens against the wanted IDs, even when those IDs contain hyphens.
+                    for index in name.indices where name[index] == "-" {
+                        let id = String(name[name.index(after: index)...])
+                        if missing.contains(id) { matches[id, default: []].append(url.path) }
+                    }
+                } else if missing.contains(name) {
+                    matches[name, default: []].append(url.path)
+                }
+            }
+            return matches
+        }
     }
 }
 

@@ -17,10 +17,11 @@ enum AttributionChecks {
                      workingDirectory: cwd, agentMarker: marker)
     }
 
-    static func main() {
+    static func main() throws {
         checkDisplayNames()
         checkNoiseAndApplicationExclusion()
         checkDetachedHosts()
+        try checkSessionFileCache()
         let liveClaude = Attribution.build(from: [
             entry(100, "claude"),
             entry(101, "npm exec", parent: 100, command: "npm exec @playwright/mcp --browser chrome", marker: claude),
@@ -149,6 +150,47 @@ enum AttributionChecks {
         precondition(cyclic.leftoverSessions[0].processes.flatMap(\.tree).count == 2)
         print("PASS: live Claude/MCP, orphan Codex/server wrappers, daemon mtime, manual server, browser helpers, CLI ancestry, session isolation, project fallback, cyclic parents")
     }
+    static func checkSessionFileCache() throws {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: home) }
+        let cache = Attribution.SessionFileCache(home: home)
+        let start = ContinuousClock.now
+        let second = AgentMarker(kind: .codex, sessionID: "other-thread")
+        let processes = [
+            entry(40_001, "worker", marker: codex),
+            entry(40_002, "worker", marker: second),
+            entry(40_003, "worker", marker: claude, cwd: "/archive/with-hyphen")
+        ]
+        func create(_ relative: String, modified: Date) throws -> URL {
+            let url = home.appendingPathComponent(relative)
+            try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: url)
+            try manager.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+            return url
+        }
+        let first = try create(".codex/sessions/2026/rollout-2026-12-01-\(codex.sessionID).jsonl", modified: now)
+        let duplicate = try create(".codex/sessions/2025/rollout-2025-12-01-\(codex.sessionID).jsonl",
+                                   modified: now.addingTimeInterval(-10))
+        _ = try create(".claude/projects/-archive-with-hyphen/\(claude.sessionID).jsonl", modified: now)
+        let initial = cache.files(for: processes, now: start)
+        precondition(initial[codex]?.modifiedAt == now && initial[second] == nil)
+        precondition(initial[claude]?.projectPath == "/archive/with-hyphen")
+        _ = try create(".codex/sessions/2026/rollout-2026-12-01-\(second.sessionID).jsonl", modified: now)
+        let updated = now.addingTimeInterval(10)
+        try manager.setAttributes([.modificationDate: updated], ofItemAtPath: duplicate.path)
+        let cached = cache.files(for: processes, now: start.advanced(by: .seconds(5)))
+        precondition(cached[codex]?.modifiedAt == updated && cached[second] == nil)
+        try manager.removeItem(at: duplicate)
+        try manager.removeItem(at: first)
+        _ = try create(".codex/sessions/2026/rollout-next-\(codex.sessionID).jsonl", modified: updated)
+        let removed = cache.files(for: processes, now: start.advanced(by: .seconds(10)))
+        precondition(removed[codex] == nil && removed[second] == nil && removed[claude] != nil)
+        let rediscovered = cache.files(for: processes, now: start.advanced(by: .seconds(60)))
+        precondition(rediscovered[codex]?.modifiedAt == updated && rediscovered[second]?.modifiedAt == now)
+        print("PASS: session archive discovery cooldown, fresh matched-file metadata, duplicate paths, deletion and rediscovery, Claude project decode")
+    }
+
     static func checkDisplayNames() {
         let cases: [(String, String, String)] = [
             ("node", "node --env-file=.env ./node_modules/.bin/vite --host 127.0.0.1 --port 8000", "vite"),
