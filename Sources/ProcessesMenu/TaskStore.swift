@@ -7,6 +7,10 @@ struct TaskStore: Sendable {
     let directory: URL
 
     static var standard: TaskStore {
+        // Development runs can point elsewhere so checks never touch the real task list.
+        if let override = ProcessInfo.processInfo.environment["PROCESSES_SUPPORT_DIR"], override.hasPrefix("/") {
+            return TaskStore(directory: URL(fileURLWithPath: override, isDirectory: true))
+        }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return TaskStore(directory: base.appendingPathComponent("Processes", isDirectory: true))
     }
