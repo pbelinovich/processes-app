@@ -42,7 +42,8 @@ enum ProcessService {
                                 parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid),
                                 residentBytes: hasMemory ? task.pti_resident_size : nil,
                                 command: arguments.command, listeningPorts: ports[pid] ?? [],
-                                workingDirectory: workingDirectory(pid), agentMarker: arguments.marker)
+                                workingDirectory: workingDirectory(pid), agentMarker: arguments.marker,
+                                backgroundTaskRun: arguments.taskRun)
         }.sorted {
             let comparison = $0.name.localizedCaseInsensitiveCompare($1.name)
             return comparison == .orderedSame ? $0.pid < $1.pid : comparison == .orderedAscending
@@ -99,6 +100,8 @@ enum ProcessService {
     struct Arguments {
         let command: String
         let markers: [AgentMarker]
+        /// PROCESSES_TASK_RUN: set on processes started by a background task of this app.
+        var taskRun: String? = nil
         var marker: AgentMarker? { markers.first }
     }
 
@@ -124,6 +127,7 @@ enum ProcessService {
 
     // This whitelisted value is never decoded: retain only the numeric socket basename.
     private static let messagingSocketKey = Array("CLAUDE_CODE_MESSAGING_SOCKET=".utf8)
+    private static let taskRunKey = Array("PROCESSES_TASK_RUN=".utf8)
 
     private static func messagingHostPID(_ value: UnsafeRawBufferPointer) -> pid_t? {
         let suffix = Array(".sock".utf8)
@@ -175,6 +179,7 @@ enum ProcessService {
             }
             var markers: [Int: AgentMarker] = [:]
             var messagingHost: pid_t?
+            var taskRun: String?
             while offset < buffer.count {
                 let end = endOfString(offset)
                 if end == offset { break } // environment terminator, before Apple's trailing strings
@@ -195,6 +200,12 @@ enum ProcessService {
                                                                              count: end - offset - messagingSocketKey.count))
                     }
                 }
+                if end - offset > taskRunKey.count {
+                    let matches = taskRunKey.withUnsafeBytes { expected in
+                        memcmp(base.advanced(by: offset), expected.baseAddress!, taskRunKey.count) == 0
+                    }
+                    if matches { taskRun = String(decode(offset + taskRunKey.count, end).prefix(128)) }
+                }
                 offset = end + 1
             }
             let ordered = markers.keys.sorted().compactMap { key -> AgentMarker? in
@@ -202,7 +213,7 @@ enum ProcessService {
                 if marker.kind == .claude { marker.hostPID = messagingHost }
                 return marker
             }
-            return Arguments(command: arguments.joined(separator: " "), markers: ordered)
+            return Arguments(command: arguments.joined(separator: " "), markers: ordered, taskRun: taskRun)
         }
     }
 

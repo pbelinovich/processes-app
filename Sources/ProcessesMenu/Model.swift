@@ -19,6 +19,8 @@ struct ProcessEntry: Identifiable, Sendable {
     var workingDirectory: String = ""
     /// Agent identity read from a whitelist of environment keys (see Attribution). Never other env values.
     var agentMarker: AgentMarker? = nil
+    /// "<task id>/<run id>" when a background task of this app started the process (PROCESSES_TASK_RUN).
+    var backgroundTaskRun: String? = nil
     var id: pid_t { pid }
     var canTerminate: Bool { pid > 1 && pid != getpid() && uid == getuid() }
     var memoryLabel: String {
