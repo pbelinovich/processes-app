@@ -160,17 +160,26 @@ enum RefreshChecks {
 
     @MainActor
     private static func checkExternalSleepChanges() async throws {
+        enum AssertionFailure: Error { case temporarilyUnavailable }
         let fixture = HeldSleepRead(disabled: true)
         let sleep = SleepControl(run: { await fixture.run($0, $1) })
         var assertionHeld = false
+        var releaseAttempts = 0
         let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep,
-                                               setIdleSleepAssertion: { assertionHeld = $0 }, sleepVerificationInterval: 0.1)
+                                               setIdleSleepAssertion: { disabled in
+            if !disabled && assertionHeld {
+                releaseAttempts += 1
+                if releaseAttempts == 1 { throw AssertionFailure.temporarilyUnavailable }
+            }
+            assertionHeld = disabled
+        }, sleepVerificationInterval: 0.1)
         var confirmed: Bool?
         controller.onSleepState = { confirmed = $0 }
         controller.startBackgroundUpdating()
         try await waitUntil { confirmed == true && assertionHeld }
         await fixture.setExternally(disabled: false)
         try await waitUntil { confirmed == false && !assertionHeld }
+        precondition(releaseAttempts == 2, "Verification continues while an idle-sleep assertion has not been released")
         precondition(!controller.isViewLoaded, "Independent sleep verification keeps the popover unloaded")
 
         let powerFixture = HeldSleepRead(disabled: true)
