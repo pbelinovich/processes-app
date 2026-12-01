@@ -88,9 +88,18 @@ enum TaskRunnerChecks {
         let flood = request(["/bin/sh", "-c", "i=0; while [ $i -lt 20000 ]; do echo line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; echo 'STATUS: done'"], limit: 64 * 1024)
         outcome = await (try start(flood)).waitForExit()
         let size = (try FileManager.default.attributesOfItem(atPath: flood.logURL.path)[.size] as? Int) ?? 0
-        expect(outcome.status == .succeeded && size < 64 * 1024 + 4096, "log is capped near the limit (\(size) bytes)")
-        expect(log(flood).contains("output exceeded"), "truncation is noted")
+        expect(outcome.status == .succeeded && size <= 64 * 1024, "log file never exceeds the limit (\(size) bytes)")
+        expect(log(flood).contains("output exceeded") && log(flood).contains("succeeded, exit 0"),
+               "the capped file retains both the truncation and outcome notes")
         expect(outcome.summary == "done", "STATUS still read after truncation")
+        let oversizedName = TaskDefinition(name: String(repeating: "é", count: 200_000), executable: "/bin/echo",
+                                           workingDirectory: work.path, schedule: .interval(minutes: 60))
+        let cappedHeader = request(["/bin/echo", "captured"], limit: 8192, task: oversizedName)
+        outcome = await (try start(cappedHeader)).waitForExit()
+        let headerSize = try Data(contentsOf: cappedHeader.logURL).count
+        let cappedText = log(cappedHeader)
+        expect(outcome.status == .succeeded && headerSize <= 8192 && cappedText.contains("…")
+               && cappedText.contains("captured") && cappedText.contains("succeeded, exit 0"), "long headers leave room for output and the footer")
 
         // Timeout.
         let started = Date()

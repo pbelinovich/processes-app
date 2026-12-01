@@ -11,7 +11,8 @@ struct LaunchRequest: Sendable {
     let environment: [String: String]
     let timeout: TimeInterval
     let logURL: URL
-    var maxLogBytes = 5 * 1_048_576
+    static let defaultMaxLogBytes = 5 * 1_048_576
+    var maxLogBytes = Self.defaultMaxLogBytes
     /// Extra header lines, e.g. a network wait that timed out.
     var notes: [String] = []
 
@@ -122,6 +123,10 @@ final class TaskLogWriter: @unchecked Sendable {
     private var fd: Int32
     private var written = 0
     private let limit: Int
+    private let footerReserve: Int
+    private let truncationNote: String
+    private let truncationReserve: Int
+    private var noteBudget: Int
     private var truncated = false
     private var tailLines: [String] = []
     /// Last non-empty line per stream: the two pipes are read independently, so their relative order is approximate.
@@ -131,8 +136,12 @@ final class TaskLogWriter: @unchecked Sendable {
         try TaskStore.prepareDirectory(url.deletingLastPathComponent())
         fd = open(url.path, O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_EXCL), 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        if append { written = Int(lseek(fd, 0, SEEK_END)) }
-        self.limit = limit
+        if append { written = max(0, Int(lseek(fd, 0, SEEK_END))) }
+        self.limit = max(0, limit)
+        footerReserve = min(512, self.limit / 4)
+        noteBudget = min(16 * 1024, self.limit / 4)
+        truncationNote = "output exceeded \(self.limit / 1_048_576) MB; the rest of this run's output was not saved"
+        truncationReserve = min(truncationNote.utf8.count + 3, self.limit / 4)
     }
 
     static func timestamp(_ date: Date = Date()) -> String {
@@ -144,10 +153,17 @@ final class TaskLogWriter: @unchecked Sendable {
                       parts.tm_hour, parts.tm_min, parts.tm_sec, millis)
     }
 
-    /// Header and footer lines bypass the size limit so the outcome is always recorded.
     func note(_ text: String) {
         lock.lock(); defer { lock.unlock() }
-        raw("# " + text + "\n")
+        let available = min(4096, noteBudget, limit - written - footerReserve - truncationReserve)
+        let before = written
+        writeNote(text, available: available)
+        noteBudget -= written - before
+    }
+
+    func footer(_ text: String) {
+        lock.lock(); defer { lock.unlock() }
+        writeNote(text, available: min(footerReserve, limit - written))
     }
 
     func line(_ text: String, stream: String) {
@@ -158,13 +174,12 @@ final class TaskLogWriter: @unchecked Sendable {
         if !clean.trimmingCharacters(in: .whitespaces).isEmpty { lastLines[stream] = clean }
         guard !truncated else { return }
         let entry = "\(Self.timestamp()) \(stream) \(clean)\n"
-        if written + entry.utf8.count > limit {
+        if entry.utf8.count > limit - written - footerReserve - truncationReserve {
             truncated = true
-            raw("# output exceeded \(limit / 1_048_576) MB; the rest of this run's output was not saved\n")
+            writeNote(truncationNote, available: min(truncationReserve, limit - written - footerReserve))
             return
         }
         raw(entry)
-        written += entry.utf8.count
     }
 
     func tail(_ count: Int) -> [String] {
@@ -185,16 +200,30 @@ final class TaskLogWriter: @unchecked Sendable {
         if fd >= 0 { Darwin.close(fd); fd = -1 }
     }
 
+    private func writeNote(_ text: String, available: Int) {
+        guard available >= 3 else { return }
+        let bytes = text.utf8
+        let bodyBudget = available - 3 // "# " and newline
+        if bytes.count <= bodyBudget {
+            raw("# " + text + "\n")
+            return
+        }
+        let suffix = bodyBudget >= 3 ? "…" : ""
+        var end = bytes.index(bytes.startIndex, offsetBy: bodyBudget - suffix.utf8.count)
+        while end > bytes.startIndex && bytes[end] & 0xc0 == 0x80 { end = bytes.index(before: end) }
+        raw("# " + String(decoding: bytes[..<end], as: UTF8.self) + suffix + "\n")
+    }
+
     private func raw(_ text: String) {
         guard fd >= 0 else { return }
-        var data = Array(text.utf8)
+        let data = Array(text.utf8)
         var offset = 0
         while offset < data.count {
-            let result = data.withUnsafeMutableBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), $0.count - offset) }
-            if result < 0 { if errno == EINTR { continue }; return }
+            let result = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), $0.count - offset) }
+            if result <= 0 { if result < 0 && errno == EINTR { continue }; return }
+            written += result
             offset += result
         }
-        data.removeAll()
     }
 }
 
@@ -246,7 +275,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         // Environment values are never written to the log.
 
         func fail(_ message: String) -> LaunchFailure {
-            log.note("could not start: \(message)")
+            log.footer("could not start: \(message)")
             log.close()
             return LaunchFailure(message: message)
         }
@@ -445,7 +474,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         result.endedAt = endedAt
         let duration = (endedAt ?? Date()).timeIntervalSince(started)
         let detail = result.exitCode.map { ", exit \($0)" } ?? result.signal.map { ", signal \($0)" } ?? ", exit code unknown"
-        log.note("finished \(TaskLogWriter.timestamp()) after \(String(format: "%.1f", duration)) s: \(result.status.rawValue)"
+        log.footer("finished \(TaskLogWriter.timestamp()) after \(String(format: "%.1f", duration)) s: \(result.status.rawValue)"
                  + detail)
         log.close()
         lock.lock()
@@ -552,7 +581,7 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         pidStartSeconds = seconds
         pidStartMicroseconds = microseconds
         self.grace = grace
-        log = logURL.flatMap { try? TaskLogWriter(url: $0, limit: Int.max, append: true) }
+        log = logURL.flatMap { try? TaskLogWriter(url: $0, limit: LaunchRequest.defaultMaxLogBytes, append: true) }
         log?.note("\(TaskLogWriter.timestamp()) the app restarted; output after this point was not captured")
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
         source.setEventHandler { [weak self] in self?.check() }
@@ -586,7 +615,7 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         source?.cancel()
         poll?.cancel()
         lock.unlock()
-        log?.note("finished \(TaskLogWriter.timestamp()): \(result.status.rawValue) (exit code unknown)")
+        log?.footer("finished \(TaskLogWriter.timestamp()): \(result.status.rawValue) (exit code unknown)")
         log?.close()
         pending.forEach { $0.resume(returning: result) }
     }
