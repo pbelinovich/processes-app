@@ -378,7 +378,7 @@ enum TaskSchedulerChecks {
             let job = task("Offline enable", .interval(minutes: 30))
             try scheduler.add(job)
             func edit(_ command: String, at date: Date) {
-                let environment = TaskCLI.Environment(store: store, now: date)
+                let environment = TaskCLI.Environment(store: store, now: { date })
                 let result = TaskCLI.run(["ProcessesMenu", command, job.id], environment: environment)
                 expect(result.code == 0, "offline edit succeeded: \(result.output)")
             }
@@ -481,7 +481,7 @@ enum TaskSchedulerChecks {
             await settle()
             let waiting = await network.count
             expect(waiting == 1, "the claimed run waits for its network")
-            _ = try store.modify(now: clock.now) { config in
+            _ = try store.modify(now: { clock.now }) { config in
                 switch edit {
                 case "disable": config.tasks[0].enabled = false
                 case "remove": config.tasks.removeAll()

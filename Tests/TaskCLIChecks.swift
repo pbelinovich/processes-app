@@ -73,6 +73,15 @@ enum TaskCLIChecks {
         scheduler.reloadFromDisk()
         expect(scheduler.tasks.map(\.id) == ["hello"] && scheduler.runtime("hello") != nil && scheduler.nextRun("hello") != nil,
                "the running app picks up the new task with a schedule")
+        var editTime = Date(timeIntervalSince1970: 1_800_000_000)
+        var datedEdit = TaskCLI.Environment(store: store, now: { editTime })
+        datedEdit.readInput = { _ in
+            editTime += 601
+            return Data(#"{"id":"hello","schedule":{"interval":{"minutes":1}}}"#.utf8)
+        }
+        expect(TaskCLI.run(["ProcessesMenu", "--update-task", "-"], environment: datedEdit).code == 0, "delayed input edit succeeded")
+        guard case .loaded(let stamped) = store.loadConfig() else { fatalError() }
+        expect(stamped.tasks[0].scheduleRevision?.effectiveAt == editTime, "the edit is dated after input arrives")
         let saved = scheduler.tasks[0]
         expect(saved.timeoutMinutes == 15 && saved.enabled && !saved.needsNetwork && saved.mode == .direct, "documented defaults")
 

@@ -144,11 +144,11 @@ struct TaskStore: Sendable {
     }
 
     /// Read-modify-write of tasks.json under the same lock used for reset.
-    func modify(now: Date = Date(), _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
+    func modify(now: () -> Date = Date.init, _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
         try withConfigLock { try modifyLocked(now: now, change) }
     }
 
-    private func modifyLocked(now: Date, _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
+    private func modifyLocked(now: () -> Date, _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
         var config: TaskConfig
         switch loadConfig() {
         case .loaded(let loaded): config = loaded
@@ -157,7 +157,7 @@ struct TaskStore: Sendable {
         }
         let previous = Dictionary(uniqueKeysWithValues: config.tasks.map { ($0.id, $0) })
         try change(&config)
-        let effectiveAt = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
+        let effectiveAt = Date(timeIntervalSince1970: floor(now().timeIntervalSince1970))
         for index in config.tasks.indices {
             let task = config.tasks[index]
             if let old = previous[task.id], old.schedule == task.schedule, old.enabled || !task.enabled {

@@ -13,7 +13,7 @@ enum TaskCLI {
 
     struct Environment {
         var store: TaskStore
-        var now: Date = Date()
+        var now: () -> Date = Date.init
         var calendar: Calendar = .current
         var readInput: (String) throws -> Data = { argument in
             argument == "-" ? FileHandle.standardInput.readDataToEndOfFile() : try Data(contentsOf: URL(fileURLWithPath: argument))
@@ -175,7 +175,7 @@ enum TaskCLI {
         guard let snapshot else { return result }
         var state = snapshot.tasks[task.id]
         state?.applyScheduleRevision(of: task)
-        if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now, calendar: environment.calendar) {
+        if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now(), calendar: environment.calendar) {
             result["nextRun"] = localISO.string(from: next)
         }
         if let last = state?.history.last {

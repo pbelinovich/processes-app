@@ -322,7 +322,7 @@ final class TaskScheduler {
         guard configError == nil else { throw EditError.configBroken }
         let errors = task.validationErrors
         guard errors.isEmpty else { throw EditError.invalid(errors) }
-        apply(try store.modify(now: now()) { config in
+        apply(try store.modify(now: now) { config in
             guard !config.tasks.contains(where: { $0.id == task.id }) else { throw EditError.duplicateID }
             config.tasks.append(task)
         })
@@ -332,7 +332,7 @@ final class TaskScheduler {
         guard configError == nil else { throw EditError.configBroken }
         let errors = task.validationErrors
         guard errors.isEmpty else { throw EditError.invalid(errors) }
-        apply(try store.modify(now: now()) { config in
+        apply(try store.modify(now: now) { config in
             guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else { throw EditError.unknownTask }
             let updated = task.applyingEditorChanges(since: original, to: config.tasks[index])
             let mergedErrors = updated.validationErrors(checkWorkingDirectory: false)
@@ -344,7 +344,7 @@ final class TaskScheduler {
     /// Disabling lets a run in progress finish; use stop() to end it.
     func setEnabled(_ id: String, _ enabled: Bool) throws {
         guard configError == nil else { throw EditError.configBroken }
-        apply(try store.modify(now: now()) { config in
+        apply(try store.modify(now: now) { config in
             guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw EditError.unknownTask }
             config.tasks[index].enabled = enabled
         })
