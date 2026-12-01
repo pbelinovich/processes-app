@@ -353,6 +353,24 @@ enum TaskSchedulerChecks {
 
         // 11. Broken config: nothing runs, a copy is kept, editing is blocked until reset.
         do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:10"))
+            let job = task("Repaired", .interval(minutes: 10))
+            var runtime = TaskRuntimeState(anchor: at("2026-12-01 11:00"), lastDueAt: clock.now)
+            runtime.current = CurrentRun(runID: "unowned", slot: clock.now, trigger: .scheduled, claimedAt: clock.now)
+            try store.save(TaskStateFile(tasks: [job.id: runtime]))
+            try store.write(Data("{bad".utf8), to: store.configURL)
+            let scheduler = makeScheduler(store, launcher, clock)
+            expect(scheduler.configError != nil && scheduler.runtime(job.id)?.current != nil, "startup cannot recover until config is valid")
+            try store.save(TaskConfig(tasks: [job]))
+            scheduler.reloadFromDisk()
+            expect(scheduler.configError == nil && scheduler.runtime(job.id)?.current == nil
+                   && history(scheduler, job.id).last?.status == .interrupted, "repair activates recovery for persisted claims")
+            clock.now = at("2026-12-01 11:20")
+            scheduler.evaluate(); await settle()
+            expect(launcher.requests.count == 1, "future slots run after repairing startup damage")
+        }
+
+        do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
             try store.write(Data("{ \"version\": 1, \"tasks\": [ {\"name\": ".utf8), to: store.configURL)
             let scheduler = makeScheduler(store, launcher, clock)

@@ -58,6 +58,7 @@ final class TaskScheduler {
     private(set) var configError: (message: String, backup: String?)?
     private(set) var warning: String?
     private var stateReadFailed = false
+    private var stateActivated = false
     private(set) var nextWake: Date?
     private var running: [String: any RunningTask] = [:]
     private var pending: [String: Task<Void, Never>] = [:]
@@ -103,6 +104,7 @@ final class TaskScheduler {
     }
 
     private func activateLoadedState() {
+        stateActivated = true
         let ids = Set(config.tasks.map(\.id))
         migrateLogs(for: ids, knownIDs: ids.union(state.tasks.keys))
         for task in config.tasks where state.tasks[task.id] == nil { state.tasks[task.id] = TaskRuntimeState(anchor: wholeSecond(now())) }
@@ -356,9 +358,9 @@ final class TaskScheduler {
 
     /// Brings runtime state in line with a new set of definitions.
     private func apply(_ updated: TaskConfig) {
-        if stateReadFailed {
+        if !stateActivated {
             config = updated
-            loadState()
+            if stateReadFailed { loadState() }
             if stateReadFailed { notify() } else { activateLoadedState() }
             return
         }
@@ -420,9 +422,7 @@ final class TaskScheduler {
         guard configError != nil else { return }
         try store.save(TaskConfig())
         configError = nil
-        config = TaskConfig()
-        started = false
-        start()
+        apply(TaskConfig())
     }
 
     // MARK: Queries
