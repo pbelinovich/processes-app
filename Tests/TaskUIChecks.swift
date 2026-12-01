@@ -242,20 +242,53 @@ enum TaskUIChecks {
         precondition(editor.preview.enclosingScrollView?.hasVerticalScroller == true, "the preview has a vertical scroller")
         precondition(previewHeight != nil && editor.preview.enclosingScrollView?.frame.height == previewHeight, "the preview viewport stays fixed")
         precondition(editor.preview.string.contains("echo preview-end"), "the preview includes the end of the script")
+        editor.environment.string = (1...85).map { "export FIELD\($0)=example" }.joined(separator: "\n")
+        editor.saveTask()
+        editor.view.layoutSubtreeIfNeeded()
+        precondition(editor.errors.stringValue.hasPrefix("85 problems")
+                     && editor.errors.stringValue.split(separator: "\n").count == 4
+                     && editor.view.fittingSize.height < longHeight + 100, "a large error list fits above the action buttons")
         withExtendedLifetime(previewWindow) {}
         editor.kind.selectItem(at: 0)
         editor.unit.selectItem(at: 1)
         editor.every.stringValue = String(Int.max)
         editor.changed()
         precondition(!editor.current().schedule.isValid, "an oversized hourly interval is rejected in preview and on save")
+        let original = scheduler.tasks.first { $0.id == "backup" }!
+        let conflictingEditor = TaskEditorController(task: original)
+        _ = conflictingEditor.view
+        var closed = false
+        conflictingEditor.onClose = { closed = true }
+        conflictingEditor.onSave = { try scheduler.update($0, original: $1!) }
+        conflictingEditor.executable.stringValue = "/usr/bin/false"
+        conflictingEditor.changed()
+        precondition(conflictingEditor.preview.string.contains("/usr/bin/false"), "the editor previews its pending direct command")
+        _ = try scheduler.store.modify { config in
+            let index = config.tasks.firstIndex { $0.id == original.id }!
+            config.tasks[index].mode = .shell
+            config.tasks[index].script = "echo latest"
+        }
+        conflictingEditor.saveTask()
+        precondition(!closed && conflictingEditor.errors.stringValue.contains("command changed")
+                     && conflictingEditor.current().argv() == ["/bin/zsh", "-c", "echo latest"]
+                     && conflictingEditor.preview.string.contains("echo latest"), "a command conflict refreshes the form and refuses the save")
+        conflictingEditor.script.string = "echo reapplied"
+        conflictingEditor.saveTask()
+        precondition(closed && scheduler.tasks.first { $0.id == original.id }?.script == "echo reapplied",
+                     "reapplying the command uses the refreshed baseline")
         var unusual = scheduler.tasks.first { $0.id == "backup" }!
-        unusual.arguments = ["one\nargument", "ends", ""]
-        unusual.environment = ["MULTILINE": "one\ntwo=three"]
+        unusual.arguments = ["one\nargument", "ends", #"\e"#, ""]
+        unusual.environment = ["MULTILINE": "one\r\ntwo=three\\", "MODE": "original"]
         let unusualEditor = TaskEditorController(task: unusual)
         _ = unusualEditor.view
         unusualEditor.name.stringValue = "Renamed"
         precondition(unusualEditor.current().arguments == unusual.arguments
                      && unusualEditor.current().environment == unusual.environment, "renaming preserves untouched args and env exactly")
+        unusualEditor.arguments.string = unusualEditor.arguments.string.replacingOccurrences(of: "ends", with: "edited")
+        unusualEditor.environment.string = unusualEditor.environment.string.replacingOccurrences(of: "MODE=original", with: "MODE=edited")
+        precondition(unusualEditor.current().arguments == ["one\nargument", "edited", #"\e"#, ""]
+                     && unusualEditor.current().environment == ["MULTILINE": "one\r\ntwo=three\\", "MODE": "edited"],
+                     "editing one entry preserves newlines, backslashes and trailing empty arguments")
         unusualEditor.arguments.string = "one\nargument\nends"
         unusualEditor.environment.string = "MULTILINE=single"
         precondition(unusualEditor.current().arguments == ["one", "argument", "ends"]

@@ -689,7 +689,9 @@ extension ProcessListController {
         guard let scheduler else { rows.append(.message("Background tasks are not available")); return }
         if let error = scheduler.configError {
             let copy = error.backup.map { " A copy is at \(($0 as NSString).abbreviatingWithTildeInPath)." } ?? ""
-            rows.append(.notice("⚠ \(error.message) Nothing will run.\(copy)", "Start over…") { [weak self] in self?.confirmResetTasks() })
+            rows.append(.notice("⚠ \(error.message) Nothing will run.\(copy)", error.backup == nil ? nil : "Start over…") { [weak self] in
+                if let backup = error.backup { self?.confirmResetTasks(backup: backup) }
+            })
         }
         if let warning = scheduler.warning { rows.append(.notice("⚠ " + warning, nil) {}) }
         if !loginItemEnabled() {
@@ -812,8 +814,8 @@ extension ProcessListController {
             return
         }
         let editor = TaskEditorController(task: task)
-        editor.onSave = { [weak self] value in
-            if let task { try scheduler.update(value, original: task) } else { try scheduler.add(value) }
+        editor.onSave = { [weak self] value, original in
+            if let original { try scheduler.update(value, original: original) } else { try scheduler.add(value) }
             self?.statusMessage = nil
             self?.expandedTask = value.id
             self?.rebuildRows()
@@ -838,15 +840,15 @@ extension ProcessListController {
         rebuildRows()
     }
 
-    private func confirmResetTasks() {
+    private func confirmResetTasks(backup: String) {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Start over with an empty task list?"
-        alert.informativeText = "The damaged tasks.json was already copied aside; you can restore tasks from that copy later."
+        alert.informativeText = "The app will replace tasks.json only if it still matches the backup shown in the Tasks tab."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Start over")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        do { try scheduler?.resetBrokenConfig() } catch { statusMessage = error.localizedDescription }
+        do { try scheduler?.resetBrokenConfig(backup: backup) } catch { statusMessage = error.localizedDescription }
         rebuildRows()
     }
 }

@@ -54,6 +54,9 @@ enum TaskCLIChecks {
         expect(help.code == 0 && help.output.contains("--add-task") && help.output.contains("\"weekly\""), "guide printed")
         expect(TaskCLI.isInvocation(["ProcessesMenu", "--list-task"]) && cli("--list-task").code == 2,
                "a misspelled task option is a CLI usage error")
+        for option in ["--list-taks", "--unknown", "--enable-login-itme"] {
+            expect(TaskCLI.isInvocation(["ProcessesMenu", option]) && cli(option).code == 2, "unknown long options cannot reach GUI startup")
+        }
         expect(cli("--list-tasks", "extra").code == 2 && cli("--wrong", "--list-tasks").code == 2,
                "only the expected task arguments are accepted")
         expect(!TaskCLI.isInvocation(["ProcessesMenu", "--enable-login-item"]), "other app options keep their own dispatch")
@@ -73,6 +76,15 @@ enum TaskCLIChecks {
         scheduler.reloadFromDisk()
         expect(scheduler.tasks.map(\.id) == ["hello"] && scheduler.runtime("hello") != nil && scheduler.nextRun("hello") != nil,
                "the running app picks up the new task with a schedule")
+        var editTime = Date(timeIntervalSince1970: 1_800_000_000)
+        var datedEdit = TaskCLI.Environment(store: store, now: { editTime })
+        datedEdit.readInput = { _ in
+            editTime += 601
+            return Data(#"{"id":"hello","schedule":{"interval":{"minutes":1}}}"#.utf8)
+        }
+        expect(TaskCLI.run(["ProcessesMenu", "--update-task", "-"], environment: datedEdit).code == 0, "delayed input edit succeeded")
+        guard case .loaded(let stamped) = store.loadConfig() else { fatalError() }
+        expect(stamped.tasks[0].scheduleRevision?.effectiveAt == editTime, "the edit is dated after input arrives")
         let saved = scheduler.tasks[0]
         expect(saved.timeoutMinutes == 15 && saved.enabled && !saved.needsNetwork && saved.mode == .direct, "documented defaults")
 
@@ -83,6 +95,7 @@ enum TaskCLIChecks {
             (#"{"name":"x","executable":"/bin/echo","environment":{"GH_TOKEN":"1"},"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "secret"),
             (#"{"name":"x","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":25,"minute":0}}}"#, "schedule"),
             (#"{"name":"x","executable":"/bin/echo","workingDirectory":"/no/such/folder","schedule":{"daily":{"hour":1,"minute":0}}}"#, "folder"),
+            (#"{"name":"x","executable":"/bin/echo","workingDirectory":".","schedule":{"daily":{"hour":1,"minute":0}}}"#, "absolute path"),
             (#"{"name":"x","executable":"/bin/echo","arguments":["left\u0000right"],"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "NUL"),
             (#"{"name":"x","executable":"/bin/echo","environment":{"MODE":"left\u0000right"},"workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#, "NUL"),
             (#"{"name":"x","workingDirectory":"/tmp"}"#, "schedule"),
@@ -161,11 +174,13 @@ enum TaskCLIChecks {
         scheduler.reloadFromDisk()
         expect(Set(scheduler.tasks.map(\.id)) == ["hello", "app"] && scheduler.runtime("cli") == nil, "removal applied")
 
-        var migration = saved
+        var legacy = saved
+        legacy.creationID = nil
+        var migration = legacy
         migration.id = "legacy"
-        var dot = saved
+        var dot = legacy
         dot.id = "a.b"
-        var underscore = saved
+        var underscore = legacy
         underscore.id = "a_b"
         expect(store.logDirectory(dot.id) != store.logDirectory(underscore.id), "legacy aliases have distinct log directories")
         let legacyLog = store.logsURL.appendingPathComponent("legacy/old.log")
@@ -182,9 +197,9 @@ enum TaskCLIChecks {
         expect(FileManager.default.fileExists(atPath: sharedLog.path) && FileManager.default.fileExists(atPath: migrated.path),
                "removing task ids cannot delete ambiguous or unrelated logs")
 
-        var upper = saved
+        var upper = legacy
         upper.id = "LegacyCase"
-        var lower = saved
+        var lower = legacy
         lower.id = upper.id.lowercased()
         let caseLog = store.logsURL.appendingPathComponent("LegacyCase/case.log")
         try store.write(Data("case".utf8), to: caseLog)
@@ -241,6 +256,24 @@ enum TaskCLIChecks {
         let secondBytes = try Data(contentsOf: URL(fileURLWithPath: secondBackup))
         expect(repeatedBackup == firstBackup && firstBackup != secondBackup && firstBytes == Data("{broken".utf8)
                && secondBytes == Data("{different damage".utf8), "each distinct damaged snapshot is backed up once, including rapid edits")
+        func refuseReset(_ backup: String?, bytes: Data) throws {
+            do {
+                try store.resetBrokenConfig(backup: backup)
+                fatalError("unsafe reset succeeded")
+            } catch {}
+            if chmod(store.configURL.path, 0o600) != 0 { fatalError("restore readability") }
+            let kept = try Data(contentsOf: store.configURL)
+            expect(kept == bytes, "reset must leave the current file intact")
+        }
+        try refuseReset(secondBackup, bytes: firstBytes)
+        expect(chmod(store.configURL.path, 0) == 0, "make config unreadable")
+        try refuseReset(firstBackup, bytes: firstBytes)
+        try store.write(secondBytes, to: URL(fileURLWithPath: firstBackup!))
+        try refuseReset(firstBackup, bytes: firstBytes)
+        guard case .broken(_, nil) = store.loadConfig() else { fatalError("mismatched backup advertised") }
+        let repaired = try TaskStore.encoder.encode(TaskConfig(tasks: [saved]))
+        try store.write(repaired, to: store.configURL)
+        try refuseReset(firstBackup, bytes: repaired)
         print("PASS: task CLI (help, minimal JSON with defaults, refusals, partial update, locked merge with app edits, enable/disable/remove, list, run request, damaged file untouched, live reload)")
     }
 }

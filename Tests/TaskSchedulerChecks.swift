@@ -378,7 +378,7 @@ enum TaskSchedulerChecks {
             let job = task("Offline enable", .interval(minutes: 30))
             try scheduler.add(job)
             func edit(_ command: String, at date: Date) {
-                let environment = TaskCLI.Environment(store: store, now: date)
+                let environment = TaskCLI.Environment(store: store, now: { date })
                 let result = TaskCLI.run(["ProcessesMenu", command, job.id], environment: environment)
                 expect(result.code == 0, "offline edit succeeded: \(result.output)")
             }
@@ -423,7 +423,7 @@ enum TaskSchedulerChecks {
             expect(scheduler.configError?.backup.map { FileManager.default.fileExists(atPath: $0) } == true, "a copy of the damaged file is kept")
             expect((try? String(contentsOf: store.configURL, encoding: .utf8))?.contains("\"name\"") == true, "the original is not overwritten")
             do { try scheduler.add(task("New", .interval(minutes: 5))); expect(false, "editing a damaged config must fail") } catch {}
-            try scheduler.resetBrokenConfig()
+            try scheduler.resetBrokenConfig(backup: scheduler.configError?.backup)
             try scheduler.add(task("New", .interval(minutes: 5)))
             expect(scheduler.tasks.count == 1, "reset allows editing again")
             var info = stat()
@@ -436,7 +436,98 @@ enum TaskSchedulerChecks {
             expect(fresh.warning?.contains("damaged") == true && fresh.tasks.count == 1, "damaged state resets with a warning")
         }
 
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let scheduler = makeScheduler(store, launcher, clock)
+            let job = task("New schedule", .interval(minutes: 5))
+            try scheduler.add(job)
+            clock.now = at("2026-12-01 11:05")
+            scheduler.evaluate(); await settle()
+            expect(scheduler.runtime(job.id)?.lastDueAt == clock.now, "old revision consumed its slot")
+            clock.now = at("2026-12-01 10:05")
+            var edited = job
+            edited.schedule = .interval(minutes: 2)
+            try scheduler.update(edited, original: job)
+            expect(scheduler.runtime(job.id)?.lastDueAt == nil && scheduler.nextWake == at("2026-12-01 10:07"),
+                   "an old revision's slot does not delay the new schedule after a clock change")
+        }
+
+        // Recreating a CLI id while the app is offline does not inherit its prior state.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Old task", .interval(minutes: 30))
+            try store.save(TaskConfig(tasks: [job])) // existing definition predates creation IDs
+            var runtime = TaskRuntimeState(anchor: clock.now)
+            runtime.append(RunRecord(id: "old", slot: nil, trigger: .manual, startedAt: clock.now, duration: 2, status: .failed))
+            runtime.current = CurrentRun(runID: "survivor", slot: nil, trigger: .manual, claimedAt: clock.now,
+                                         pid: 31_338, pidStartSeconds: 5, pidStartMicroseconds: 6)
+            try store.save(TaskStateFile(tasks: [job.id: runtime]))
+            var environment = TaskCLI.Environment(store: store, now: { clock.now })
+            var replacement = job
+            replacement.name = "New task"
+            let data = try TaskStore.encoder.encode(replacement)
+            environment.readInput = { _ in data }
+            expect(TaskCLI.run(["ProcessesMenu", "--remove-task", job.id], environment: environment).code == 0, "old task removed")
+            expect(TaskCLI.run(["ProcessesMenu", "--add-task", "-"], environment: environment).code == 0, "same id recreated")
+            let listing = TaskCLI.run(["ProcessesMenu", "--list-tasks"], environment: environment)
+            let rows = try JSONSerialization.jsonObject(with: Data(listing.output.utf8)) as? [[String: Any]]
+            expect(listing.code == 0 && rows?.first?["lastRun"] == nil && rows?.first?["running"] as? Bool == false,
+                   "CLI hides runtime for the former task before scheduler startup")
+            let scheduler = makeScheduler(store, launcher, clock)
+            expect(launcher.adopted.isEmpty && scheduler.runtime(job.id)?.current == nil && history(scheduler, job.id).isEmpty,
+                   "the replacement has fresh runtime and never adopts the old run")
+        }
+
+        // Decodable but unreasonable runtime values never reach the timer or formatters.
+        for damagedAnchor in [true, false] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Damaged runtime", .interval(minutes: 5))
+            try store.save(TaskConfig(tasks: [job]))
+            var runtime = TaskRuntimeState(anchor: damagedAnchor ? Date(timeIntervalSince1970: -1e25) : clock.now)
+            if !damagedAnchor {
+                runtime.append(RunRecord(id: "bad", trigger: .manual, startedAt: clock.now, duration: 1e25, status: .succeeded))
+            }
+            try store.save(TaskStateFile(tasks: [job.id: runtime]))
+            let scheduler = makeScheduler(store, launcher, clock)
+            expect(scheduler.warning?.contains("damaged") == true && scheduler.runtime(job.id)?.history.isEmpty == true,
+                   "out-of-range dates or durations are treated as damaged state")
+            expect(scheduler.nextWake == clock.now.addingTimeInterval(300), "damaged state cannot re-arm a past slot")
+        }
+
         // 12. Network: waits, and starts anyway after the timeout with a note.
+        for edit in ["disable", "remove", "reschedule", "command", "manual"] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
+            scheduler.start()
+            var job = task("Pending configuration", .interval(minutes: 10))
+            job.needsNetwork = true
+            try scheduler.add(job)
+            clock.now = clock.now.addingTimeInterval(edit == "manual" ? 1 : 600)
+            if edit == "manual" { scheduler.runNow(job.id) } else { scheduler.evaluate() }
+            await settle()
+            let waiting = await network.count
+            expect(waiting == 1, "the claimed run waits for its network")
+            _ = try store.modify(now: { clock.now }) { config in
+                switch edit {
+                case "disable": config.tasks[0].enabled = false
+                case "remove": config.tasks.removeAll()
+                case "reschedule": config.tasks[0].schedule = .interval(minutes: 60)
+                case "manual":
+                    config.tasks[0].enabled = false
+                    config.tasks[0].schedule = .interval(minutes: 60)
+                    config.tasks[0].arguments = ["updated"]
+                default: config.tasks[0].arguments = ["updated"]
+                }
+            }
+            await network.allowFirst()
+            await settle()
+            if edit == "command" || edit == "manual" {
+                expect(launcher.requests.map(\.argv) == [["/bin/echo", "updated"]], "pending run uses latest argv")
+            } else {
+                expect(launcher.requests.isEmpty && !scheduler.isActive(job.id), "stale scheduled claim cannot launch after \(edit)")
+            }
+        }
+
         for reload in [true, false] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
             let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
@@ -497,8 +588,11 @@ enum TaskSchedulerChecks {
             expect(chmod(store.stateURL.path, 0o600) == 0, "restore state readability")
             let preserved = try Data(contentsOf: store.stateURL)
             expect(preserved == original, "unreadable state was not replaced")
-            scheduler.reloadFromDisk()
-            expect(scheduler.warning == nil && scheduler.nextWake != nil, "scheduling recovers when state is readable again")
+            clock.now = clock.now.addingTimeInterval(300)
+            scheduler.evaluate(retryState: true)
+            await settle()
+            expect(scheduler.warning == nil && scheduler.nextWake != nil && launcher.requests.count == 1,
+                   "waking after the state is readable again activates scheduling and catches up")
         }
 
         do {

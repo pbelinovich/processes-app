@@ -18,7 +18,7 @@ enum ProcessesMenuApp {
             if result.code == 0 { print(result.output) } else { fputs(result.output + "\n", stderr) }
             exit(result.code)
         }
-        if CommandLine.arguments.contains("--enable-login-item") {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--enable-login-item"]) {
             do {
                 try SMAppService.mainApp.register()
                 guard SMAppService.mainApp.status == .enabled else {
@@ -214,13 +214,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // Wall-clock timers already fire after sleep; these cover wake, clock and time zone changes explicitly.
         let workspace = NSWorkspace.shared.notificationCenter
         systemObservers.append(workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.scheduler.evaluate() }
+            MainActor.assumeIsolated { self?.scheduler.evaluate(retryState: true) }
         })
         for name in [Notification.Name.NSSystemClockDidChange, .NSSystemTimeZoneDidChange] {
             systemObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     NSTimeZone.resetSystemTimeZone()
-                    self?.scheduler.evaluate()
+                    self?.scheduler.evaluate(retryState: true)
                 }
             })
         }
@@ -245,8 +245,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func armTaskTimer(_ date: Date?) {
         taskTimer?.cancel()
         taskTimer = nil
-        guard let date else { return }
+        guard let date, date.isTaskTimestamp else { return }
         let fire = date.timeIntervalSince1970 + 0.5
+        guard fire > Date().timeIntervalSince1970 else {
+            Task { @MainActor [weak self] in self?.scheduler.evaluate() }
+            return
+        }
         let deadline = DispatchWallTime(timespec: timespec(tv_sec: Int(fire), tv_nsec: Int((fire - floor(fire)) * 1_000_000_000)))
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(wallDeadline: deadline, leeway: .seconds(1))

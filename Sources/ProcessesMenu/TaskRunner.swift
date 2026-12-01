@@ -103,6 +103,7 @@ final class TaskLogWriter: @unchecked Sendable {
     private let truncationReserve: Int
     private var noteBudget: Int
     private var truncated = false
+    private var writeFailure: String?
     private var tailLines: [String] = []
     /// Pipes are read independently, so ordering across stdout and stderr is best effort.
     private var lastLine: String?
@@ -149,7 +150,7 @@ final class TaskLogWriter: @unchecked Sendable {
             if tailLines.count > 200 { tailLines.removeFirst(tailLines.count - 200) }
         }
         lastLine = clean
-        guard !truncated else { return }
+        guard !truncated, writeFailure == nil else { return }
         let entry = "\(Self.timestamp()) \(stream) \(clean)\n"
         if entry.utf8.count > limit - written - footerReserve - truncationReserve {
             truncated = true
@@ -175,8 +176,15 @@ final class TaskLogWriter: @unchecked Sendable {
         if fd >= 0 { Darwin.close(fd); fd = -1 }
     }
 
+    func summary(addingFailureTo summary: String?) -> String? {
+        lock.withLock {
+            guard let writeFailure else { return summary }
+            return [summary, writeFailure].compactMap { $0 }.joined(separator: "\n")
+        }
+    }
+
     private func writeNote(_ text: String, available: Int) {
-        guard available >= 3 else { return }
+        guard available >= 3, writeFailure == nil else { return }
         let bytes = text.utf8
         let bodyBudget = available - 3 // "# " and newline
         if bytes.count <= bodyBudget {
@@ -190,12 +198,17 @@ final class TaskLogWriter: @unchecked Sendable {
     }
 
     private func raw(_ text: String) {
-        guard fd >= 0 else { return }
+        guard fd >= 0, writeFailure == nil else { return }
         let data = Array(text.utf8)
         var offset = 0
         while offset < data.count {
             let result = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), $0.count - offset) }
-            if result <= 0 { if result < 0 && errno == EINTR { continue }; return }
+            if result <= 0 {
+                let failure = result == 0 ? EIO : errno
+                if failure == EINTR { continue }
+                writeFailure = "Could not write the run log: \(String(cString: strerror(failure)))."
+                return
+            }
             written += result
             offset += result
         }
@@ -252,11 +265,12 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         func fail(_ message: String) -> LaunchFailure {
             log.footer("could not start: \(message)")
             log.close()
-            return LaunchFailure(message: message)
+            return LaunchFailure(message: log.summary(addingFailureTo: message) ?? message)
         }
         guard let executable = request.argv.first, executable.hasPrefix("/") else {
             throw fail("“\(request.argv.first ?? "")” was not found in PATH.")
         }
+        guard request.workingDirectory.hasPrefix("/") else { throw fail("Use an absolute path for the working folder.") }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: request.workingDirectory, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw fail("The working folder \(request.workingDirectory) does not exist.")
@@ -445,13 +459,13 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         case .none: result = RunOutcome(status: .failed)
         }
         if exited { result.exitCode = code } else { result.signal = signal }
-        result.summary = log.statusLine
         result.endedAt = endedAt
         let duration = (endedAt ?? Date()).timeIntervalSince(started)
         let detail = result.exitCode.map { ", exit \($0)" } ?? result.signal.map { ", signal \($0)" } ?? ", exit code unknown"
         log.footer("finished \(TaskLogWriter.timestamp()) after \(String(format: "%.1f", duration)) s: \(result.status.rawValue)"
                  + detail)
         log.close()
+        result.summary = log.summary(addingFailureTo: log.statusLine)
         lock.lock()
         outcome = result
         let pending = waiters
@@ -581,17 +595,18 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         guard !alive else { return }
         lock.lock()
         guard outcome == nil else { lock.unlock(); return }
-        let result = RunOutcome(status: reason ?? .interrupted,
+        var result = RunOutcome(status: reason ?? .interrupted,
                                 summary: reason == nil ? "The app restarted during this run; the exit code is unknown." : nil,
                                 endedAt: Date())
+        log?.footer("finished \(TaskLogWriter.timestamp()): \(result.status.rawValue) (exit code unknown)")
+        log?.close()
+        result.summary = log?.summary(addingFailureTo: result.summary) ?? result.summary
         outcome = result
         let pending = waiters
         waiters = []
         source?.cancel()
         poll?.cancel()
         lock.unlock()
-        log?.footer("finished \(TaskLogWriter.timestamp()): \(result.status.rawValue) (exit code unknown)")
-        log?.close()
         pending.forEach { $0.resume(returning: result) }
     }
 

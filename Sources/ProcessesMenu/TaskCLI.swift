@@ -13,7 +13,7 @@ enum TaskCLI {
 
     struct Environment {
         var store: TaskStore
-        var now: Date = Date()
+        var now: () -> Date = Date.init
         var calendar: Calendar = .current
         var readInput: (String) throws -> Data = { argument in
             argument == "-" ? FileHandle.standardInput.readDataToEndOfFile() : try Data(contentsOf: URL(fileURLWithPath: argument))
@@ -34,7 +34,8 @@ enum TaskCLI {
     }
 
     static func isInvocation(_ arguments: [String]) -> Bool {
-        arguments.dropFirst().contains { $0.hasPrefix("--") && $0.lowercased().contains("task") }
+        let options = arguments.dropFirst()
+        return options.elementsEqual(["--enable-login-item"]) == false && options.contains { $0.hasPrefix("--") }
     }
 
     static func run(_ arguments: [String], environment: Environment) -> Result {
@@ -65,7 +66,7 @@ enum TaskCLI {
                 let removeOffline = command == "--remove-task" && !environment.isAppRunning()
                 _ = try store.modify(now: environment.now) { config in
                     guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw Failure.usage("No task with id \(id).") }
-                    if removeOffline {
+                    if removeOffline, config.tasks[index].creationID == nil {
                         if let (snapshot, warning) = try? store.loadState(), warning == nil {
                             var runtime = snapshot
                             store.migrateLogs(for: [id], otherIDs: Set(config.tasks.map(\.id)), state: &runtime)
@@ -174,13 +175,14 @@ enum TaskCLI {
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
         guard let snapshot else { return result }
         var state = snapshot.tasks[task.id]
+        if state?.creationID != task.creationID { state = nil }
         state?.applyScheduleRevision(of: task)
-        if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now, calendar: environment.calendar) {
+        if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now(), calendar: environment.calendar) {
             result["nextRun"] = localISO.string(from: next)
         }
         if let last = state?.history.last {
             var run: [String: Any] = ["status": last.status.rawValue, "startedAt": localISO.string(from: last.startedAt),
-                                      "durationSeconds": Int(last.duration.rounded())]
+                                      "durationSeconds": RunRecord.displaySeconds(last.duration) ?? 0]
             if let code = last.exitCode { run["exitCode"] = Int(code) }
             if let summary = last.summary { run["summary"] = summary }
             if let log = last.logPath { run["log"] = log }
@@ -236,7 +238,7 @@ enum TaskCLI {
         "name": "Daily report",
         "executable": "gh",                      // absolute path or a name found in PATH; no shell involved
         "arguments": ["workflow", "run", "report.yml"],   // one array element per argument
-        "workingDirectory": "~/projects/reports",
+        "workingDirectory": "~/projects/reports",   // absolute path; ~ expands to the home folder
         "schedule": {"daily": {"hour": 12, "minute": 0}},
         "needsNetwork": true,                    // optional, default false: waits up to 60 s for a network
         "timeoutMinutes": 15,                    // optional, default 15 (1–1440)

@@ -31,12 +31,13 @@ enum TaskSchedule: Codable, Equatable, Sendable {
 
     /// First slot strictly after `date`. Interval slots are anchor + k·interval, k ≥ 1.
     func nextSlot(after date: Date, anchor: Date, calendar: Calendar) -> Date? {
-        guard isValid else { return nil }
+        guard isValid, date.isTaskTimestamp, anchor.isTaskTimestamp else { return nil }
         switch self {
         case .interval(let minutes):
             let step = Double(minutes) * 60
             let k = max(1, floor(date.timeIntervalSince(anchor) / step) + 1)
-            return anchor.addingTimeInterval(k * step)
+            let slot = anchor.addingTimeInterval(k * step)
+            return slot > date && slot.isTaskTimestamp ? slot : nil
         case .daily(let hour, let minute):
             return calendar.nextDate(after: date, matching: DateComponents(hour: hour, minute: minute, second: 0),
                                      matchingPolicy: .nextTime, repeatedTimePolicy: .first, direction: .forward)
@@ -51,14 +52,14 @@ enum TaskSchedule: Codable, Equatable, Sendable {
     /// The most recent slot `s` with `after < s <= now`, or nil. Several missed slots collapse into this one,
     /// which is what makes catch-up run exactly once.
     func latestSlot(after: Date, upTo now: Date, anchor: Date, calendar: Calendar) -> Date? {
-        guard isValid, now > after else { return nil }
+        guard isValid, now > after, now.isTaskTimestamp, after.isTaskTimestamp, anchor.isTaskTimestamp else { return nil }
         switch self {
         case .interval(let minutes):
             let step = Double(minutes) * 60
             let k = floor(now.timeIntervalSince(anchor) / step)
             guard k >= 1 else { return nil }
             let slot = anchor.addingTimeInterval(k * step)
-            return slot > after ? slot : nil
+            return slot > after && slot <= now ? slot : nil
         case .daily, .weekly:
             // Walk forward with the same policy as nextSlot so DST gaps and repeats resolve identically.
             // Bound the walk: anything older than ~400 days still collapses to the latest slot.
@@ -114,6 +115,8 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     var environment: [String: String] = [:]
     /// Persisted by config edits so a later scheduler can pick up the same schedule anchor.
     var scheduleRevision: TaskScheduleRevision? = nil
+    /// Stable across edits to a task. Legacy definitions and their runtime have no creation ID.
+    var creationID: UUID? = nil
 
     static let defaultPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     var effectivePath: String { (path?.isEmpty == false ? path : nil) ?? Self.defaultPath }
@@ -159,15 +162,21 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         case .shell where script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty: errors.append("Enter a shell command.")
         default: break
         }
-        let words = mode == .direct
-            ? ([executable] + arguments).map { ($0 as NSString).lastPathComponent }
-            : script.split(whereSeparator: { $0.isWhitespace || ";|&()`$".contains($0) }).map(String.init)
-        if words.contains(where: { ["sudo", "doas"].contains($0) }) {
-            errors.append("Tasks run without administrator rights; sudo is not allowed.")
+        let words = mode == .direct ? [executable] + arguments :
+            script.split(whereSeparator: { $0.isWhitespace || ";|&()`$'\"<>".contains($0) }).map(String.init)
+        let quotes = CharacterSet(charactersIn: "'\"")
+        if words.contains(where: {
+            let basename = ($0.trimmingCharacters(in: quotes) as NSString).lastPathComponent
+            return basename == "sudo" || basename == "doas"
+        }) {
+            errors.append("Tasks run without administrator rights; sudo and doas are not allowed.")
         }
         var isDirectory: ObjCBool = false
-        if checkWorkingDirectory,
-           !FileManager.default.fileExists(atPath: expandedWorkingDirectory, isDirectory: &isDirectory) || !isDirectory.boolValue {
+        let workingFolder = expandedWorkingDirectory
+        if !workingFolder.hasPrefix("/") {
+            errors.append("Use an absolute path for the working folder.")
+        } else if checkWorkingDirectory,
+                  !FileManager.default.fileExists(atPath: workingFolder, isDirectory: &isDirectory) || !isDirectory.boolValue {
             errors.append("The working folder does not exist.")
         }
         if !schedule.isValid { errors.append("Check the schedule.") }
@@ -180,6 +189,10 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
             }
         }
         return errors
+    }
+
+    func hasSameCommand(as other: Self) -> Bool {
+        mode == other.mode && executable == other.executable && arguments == other.arguments && script == other.script
     }
 
     /// Applies just the editable fields that differ from the editor's original snapshot.
@@ -215,10 +228,17 @@ extension String {
     var containsNUL: Bool { utf8.contains(0) }
 }
 
+extension Date {
+    var isTaskTimestamp: Bool {
+        // Years 1900 through 2199, well within wall-clock timer and calendar arithmetic limits.
+        (-2_208_988_800..<7_258_118_400).contains(timeIntervalSince1970)
+    }
+}
+
 extension TaskDefinition {
     enum CodingKeys: String, CodingKey {
         case id, name, mode, executable, arguments, script, workingDirectory, schedule, enabled, needsNetwork
-        case timeoutMinutes, catchUpLimitHours, path, environment, scheduleRevision
+        case timeoutMinutes, catchUpLimitHours, path, environment, scheduleRevision, creationID
     }
 
     /// Only name, workingDirectory and schedule are required; everything else has the documented default.
@@ -239,6 +259,7 @@ extension TaskDefinition {
         path = try values.decodeIfPresent(String.self, forKey: .path)
         environment = try values.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
         scheduleRevision = try values.decodeIfPresent(TaskScheduleRevision.self, forKey: .scheduleRevision)
+        creationID = try values.decodeIfPresent(UUID.self, forKey: .creationID)
     }
 }
 
@@ -261,6 +282,16 @@ enum RunStatus: String, Codable, Sendable {
 enum RunTrigger: String, Codable, Sendable { case scheduled, catchUp, manual }
 
 struct RunRecord: Codable, Equatable, Sendable, Identifiable {
+    static let maxDuration: TimeInterval = 366 * 86_400
+
+    static func displaySeconds(_ duration: TimeInterval) -> Int? {
+        guard (0...maxDuration).contains(duration) else { return nil }
+        return Int(duration.rounded())
+    }
+
+    var hasValidValues: Bool {
+        startedAt.isTaskTimestamp && slot?.isTaskTimestamp != false && Self.displaySeconds(duration) != nil
+    }
     var id: String
     var slot: Date?
     var trigger: RunTrigger
@@ -298,6 +329,10 @@ struct CurrentRun: Codable, Equatable, Sendable {
     var pidStartSeconds: UInt64? = nil
     var pidStartMicroseconds: UInt64? = nil
     var logPath: String? = nil
+
+    var hasValidTimestamps: Bool {
+        claimedAt.isTaskTimestamp && slot?.isTaskTimestamp != false && startedAt?.isTaskTimestamp != false
+    }
 }
 
 struct TaskRuntimeState: Codable, Equatable, Sendable {
@@ -311,8 +346,14 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
     /// Newest last, at most `historyLimit`.
     var history: [RunRecord] = []
     var scheduleRevisionID: UUID? = nil
+    var creationID: UUID? = nil
 
     static let historyLimit = 50
+
+    var hasValidValues: Bool {
+        anchor.isTaskTimestamp && lastDueAt?.isTaskTimestamp != false && lastStartedAt?.isTaskTimestamp != false &&
+            current?.hasValidTimestamps != false && history.allSatisfy(\.hasValidValues)
+    }
 
     mutating func append(_ record: RunRecord) {
         history.append(record)
@@ -326,6 +367,7 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
     mutating func applyScheduleRevision(of task: TaskDefinition) -> Bool {
         guard let revision = task.scheduleRevision, scheduleRevisionID != revision.id else { return false }
         anchor = revision.effectiveAt
+        lastDueAt = nil
         scheduleRevisionID = revision.id
         return true
     }
@@ -361,6 +403,8 @@ enum ScheduleRules {
     static func nextRun(_ task: TaskDefinition, state: TaskRuntimeState, now: Date, calendar: Calendar) -> Date? {
         guard task.enabled else { return nil }
         let after = max(now, state.lastDueAt ?? state.anchor, state.anchor)
-        return task.schedule.nextSlot(after: after, anchor: state.anchor, calendar: calendar)
+        guard let slot = task.schedule.nextSlot(after: after, anchor: state.anchor, calendar: calendar),
+              slot > after, slot.isTaskTimestamp else { return nil }
+        return slot
     }
 }
