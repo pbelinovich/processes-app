@@ -50,6 +50,8 @@ protocol RunningTask: AnyObject, Sendable {
     func tail(_ count: Int) -> [String]
     /// Runs start suspended so their PID is saved before any user code executes; this lets them go.
     func resume()
+    /// Kill and reap a just-launched child without letting its command execute.
+    func abortBeforeResume()
     /// Polite signal to the whole group, then force after the grace period.
     func stop()
     func waitForExit() async -> RunOutcome
@@ -227,19 +229,23 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     let pidStartMicroseconds: UInt64
     private let log: TaskLogWriter
     private let grace: TimeInterval
+    private let timeout: TimeInterval
     private let started = Date()
     private let lock = NSLock()
+    private let leaderReaped = DispatchGroup()
     private var reason: RunStatus?
     /// While false the leader is at most a zombie, so its PID (and group ID) cannot be reused.
     private var reaped = false
     private var outcome: RunOutcome?
     private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
     private var stopping = false
+    private var resumed = false
 
-    private init(pid: pid_t, log: TaskLogWriter, grace: TimeInterval) {
+    private init(pid: pid_t, log: TaskLogWriter, grace: TimeInterval, timeout: TimeInterval) {
         self.pid = pid
         self.log = log
         self.grace = grace
+        self.timeout = timeout
         let info = ProcessService.details(pid)
         pidStartSeconds = info?.pbi_start_tvsec ?? 0
         pidStartMicroseconds = info?.pbi_start_tvusec ?? 0
@@ -311,12 +317,13 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
             throw fail("\(executable): \(String(cString: strerror(result)))")
         }
         log.note("pid \(pid)")
-        let process = LiveTaskProcess(pid: pid, log: log, grace: grace)
-        process.run(out: outPipe[0], err: errPipe[0], timeout: request.timeout)
+        let process = LiveTaskProcess(pid: pid, log: log, grace: grace, timeout: request.timeout)
+        process.run(out: outPipe[0], err: errPipe[0])
         return process
     }
 
-    private func run(out: Int32, err: Int32, timeout: TimeInterval) {
+    private func run(out: Int32, err: Int32) {
+        leaderReaped.enter()
         var wakePipe: [Int32] = [-1, -1]
         _ = pipe(&wakePipe)
         let wake = wakePipe
@@ -350,6 +357,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
                 if result == pid || (result < 0 && error != EINTR) {
                     reaped = true
                     lock.unlock()
+                    leaderReaped.leave()
                     break
                 }
                 lock.unlock()
@@ -362,9 +370,6 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         }
         waiter.name = "task-wait-\(pid)"
         waiter.start()
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-            self?.terminate(reason: .timedOut)
-        }
     }
 
     private static func read(out: Int32, err: Int32, wake: Int32, log: TaskLogWriter) {
@@ -436,14 +441,27 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
 
     func resume() {
         lock.lock(); defer { lock.unlock() }
-        if !reaped { kill(pid, SIGCONT) }
+        guard !reaped, !resumed else { return }
+        resumed = true
+        kill(pid, SIGCONT)
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.terminate(reason: .timedOut)
+        }
+    }
+
+    func abortBeforeResume() {
+        lock.lock()
+        guard !resumed else { lock.unlock(); return }
+        if !reaped { kill(pid, SIGKILL) }
+        lock.unlock()
+        leaderReaped.wait()
     }
 
     func stop() { terminate(reason: .stopped) }
 
     private func terminate(reason: RunStatus) {
         lock.lock()
-        guard outcome == nil, !stopping else { lock.unlock(); return }
+        guard resumed, outcome == nil, !stopping else { lock.unlock(); return }
         stopping = true
         self.reason = reason
         let tree = TaskTermination.tree(leader: pid)
@@ -541,6 +559,7 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
 
     func tail(_ count: Int) -> [String] { ["Output is not available: the app restarted during this run."] }
     func resume() {}
+    func abortBeforeResume() {}
     func stop() { terminate(.stopped) }
 
     private func terminate(_ reason: RunStatus) {

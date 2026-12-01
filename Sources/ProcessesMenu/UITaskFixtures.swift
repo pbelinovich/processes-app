@@ -13,6 +13,7 @@ final class FixtureRun: RunningTask, @unchecked Sendable {
                "12:00:09 ! warning: slow response from storage", "12:00:12   Uploading attachments (5/5)"].suffix(count))
     }
     func resume() {}
+    func abortBeforeResume() {}
     func stop() {}
     func waitForExit() async -> RunOutcome { await withCheckedContinuation { waiters.append($0) } }
 }

@@ -191,7 +191,11 @@ final class TaskScheduler {
         taskState.current = CurrentRun(runID: runID, slot: slot, trigger: trigger, claimedAt: now(), previousDueAt: taskState.lastDueAt)
         if let slot { taskState.lastDueAt = slot }
         state.tasks[task.id] = taskState
-        persist() // write-ahead: the claim exists before any process does
+        guard persist() else {
+            recordLaunchFailure(task.id, in: taskState, at: now(), message: warning ?? "Could not save the run claim.")
+            notify()
+            return
+        }
         pending[task.id] = Task { [weak self] in
             guard let self else { return }
             var notes: [String] = []
@@ -211,8 +215,8 @@ final class TaskScheduler {
     }
 
     private func launch(_ id: String, runID: String, notes: [String]) {
-        guard let task = config.tasks.first(where: { $0.id == id }), var taskState = state.tasks[id],
-              let current = taskState.current, current.runID == runID else { return }
+        guard let task = config.tasks.first(where: { $0.id == id }), let taskState = state.tasks[id],
+              taskState.current?.runID == runID else { return }
         let startedAt = now()
         let logURL = store.logDirectory(id).appendingPathComponent("\(TaskStore.stampFormatter.string(from: startedAt))-\(runID).log")
         var request = LaunchRequest(taskID: id, runID: runID, name: task.name, argv: task.argv(),
@@ -220,30 +224,41 @@ final class TaskScheduler {
                                     environment: LaunchRequest.environment(for: task, runID: runID),
                                     timeout: Double(task.timeoutMinutes) * 60, logURL: logURL)
         request.notes = notes
-        taskState.lastStartedAt = startedAt
         do {
             let handle = try launcher.launch(request)
-            taskState.current?.startedAt = startedAt
-            taskState.current?.pid = handle.pid
-            taskState.current?.pidStartSeconds = handle.pidStartSeconds
-            taskState.current?.pidStartMicroseconds = handle.pidStartMicroseconds
-            taskState.current?.logPath = logURL.path
-            state.tasks[id] = taskState
-            persist()
+            var launched = taskState
+            launched.lastStartedAt = startedAt
+            launched.current?.startedAt = startedAt
+            launched.current?.pid = handle.pid
+            launched.current?.pidStartSeconds = handle.pidStartSeconds
+            launched.current?.pidStartMicroseconds = handle.pidStartMicroseconds
+            launched.current?.logPath = logURL.path
+            state.tasks[id] = launched
+            guard persist() else {
+                handle.abortBeforeResume()
+                throw LaunchFailure(message: warning ?? "Could not save the process identity.")
+            }
             running[id] = handle
             handle.resume() // only now, with the PID saved, may the command run
             store.pruneLogs(id, keep: [logURL.path])
             watch(id, handle: handle)
         } catch {
-            taskState.current = nil
             let exists = FileManager.default.fileExists(atPath: logURL.path)
-            taskState.append(RunRecord(id: runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt, duration: 0,
-                                       status: .launchFailed, summary: error.localizedDescription, logPath: exists ? logURL.path : nil))
-            state.tasks[id] = taskState
-            persist()
+            recordLaunchFailure(id, in: taskState, at: startedAt, message: error.localizedDescription,
+                                logPath: exists ? logURL.path : nil)
             store.pruneLogs(id)
         }
         notify()
+    }
+
+    private func recordLaunchFailure(_ id: String, in snapshot: TaskRuntimeState, at date: Date, message: String, logPath: String? = nil) {
+        guard let current = snapshot.current else { return }
+        var taskState = snapshot
+        taskState.current = nil
+        taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: date, duration: 0,
+                                   status: .launchFailed, summary: message, logPath: logPath))
+        state.tasks[id] = taskState
+        persist()
     }
 
     private func watch(_ id: String, handle: any RunningTask) {
@@ -448,10 +463,16 @@ final class TaskScheduler {
         }
     }
 
-    private func persist() {
-        guard !stateReadFailed else { return }
-        do { try store.save(state) }
-        catch { warning = "Could not save task state: \(error.localizedDescription)" }
+    @discardableResult
+    private func persist() -> Bool {
+        guard !stateReadFailed else { return false }
+        do {
+            try store.save(state)
+            return true
+        } catch {
+            warning = "Could not save task state: \(error.localizedDescription)"
+            return false
+        }
     }
 
     private func notify() { onChange?() }

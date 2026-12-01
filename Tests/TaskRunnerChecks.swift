@@ -139,6 +139,12 @@ enum TaskRunnerChecks {
 
         // Suspended start: nothing runs before resume(); a crash leftover is found by argv and discarded.
         let marker = work.appendingPathComponent("ran-\(UUID().uuidString)").path
+        let neverStarted = try launcher.launch(request(["/usr/bin/touch", marker], timeout: 0.05))
+        try await Task.sleep(nanoseconds: 150_000_000)
+        neverStarted.abortBeforeResume()
+        expect(!alive(neverStarted.pid) && !FileManager.default.fileExists(atPath: marker),
+               "aborting before resume kills and reaps without executing the command, even after its timeout")
+        _ = await neverStarted.waitForExit()
         let suspendedRequest = request(["/usr/bin/touch", marker])
         let claimed = Date()
         let suspended = try launcher.launch(suspendedRequest)

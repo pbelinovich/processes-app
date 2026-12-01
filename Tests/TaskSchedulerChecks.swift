@@ -28,11 +28,13 @@ final class FakeRun: RunningTask, @unchecked Sendable {
     let pidStartMicroseconds: UInt64 = 7
     let auto: RunOutcome?
     private(set) var resumed = false
+    private(set) var aborted = false
     private var outcome: RunOutcome?
     private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
     init(pid: pid_t, auto: RunOutcome?) { self.pid = pid; self.auto = auto }
     func tail(_ count: Int) -> [String] { ["fake output"] }
     func resume() { resumed = true; if let auto { finish(auto) } }
+    func abortBeforeResume() { aborted = true; finish(RunOutcome(status: .launchFailed)) }
     func stop() { finish(RunOutcome(status: .stopped, signal: SIGTERM)) }
     func finish(_ value: RunOutcome) {
         guard outcome == nil else { return }
@@ -58,12 +60,14 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
     var adopted: [pid_t] = []
     var resumedBeforeLaunchSaved = false
     var store: TaskStore?
+    var afterSpawn: (() throws -> Void)?
 
     func launch(_ request: LaunchRequest) throws -> any RunningTask {
         if failLaunch { throw LaunchFailure(message: "“tool” was not found in PATH.") }
         requests.append(request)
         let run = FakeRun(pid: pid_t(40_000 + requests.count), auto: auto)
         runs.append(run)
+        try afterSpawn?()
         return run
     }
     func findUnstarted(argv: [String], claimedAt: Date) -> (pid: pid_t, seconds: UInt64, microseconds: UInt64)? { unstarted }
@@ -379,6 +383,28 @@ enum TaskSchedulerChecks {
         }
 
         // 13. Launch failure shows in the indicator; environment and argv are passed as given.
+        for failClaim in [true, false] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let scheduler = makeScheduler(store, launcher, clock)
+            let job = task("Write barrier", .interval(minutes: 30))
+            try scheduler.add(job)
+            func blockSave() throws {
+                try FileManager.default.removeItem(at: store.stateURL)
+                try FileManager.default.createDirectory(at: store.stateURL, withIntermediateDirectories: false)
+            }
+            if failClaim { try blockSave() } else { launcher.afterSpawn = blockSave }
+            scheduler.runNow(job.id)
+            await settle()
+            expect(history(scheduler, job.id).last?.status == .launchFailed && scheduler.runtime(job.id)?.current == nil,
+                   "failed write is reported as a launch failure")
+            if failClaim {
+                expect(launcher.runs.isEmpty, "a failed claim write prevents spawning")
+            } else {
+                expect(launcher.runs.count == 1 && launcher.runs[0].aborted && !launcher.runs[0].resumed,
+                       "a failed PID write aborts the child before it resumes")
+            }
+        }
+
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
             launcher.failLaunch = true
