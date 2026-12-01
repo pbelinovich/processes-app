@@ -44,12 +44,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let quickSleepItem = NSMenuItem(title: "Keep Mac awake", action: nil, keyEquivalent: "")
     private var quickMenuTask: Task<Void, Never>?
     private var powerSourceNotification: CFRunLoopSource?
+    /// Inputs of the last drawn button. Assigning an image or title makes the status item
+    /// re-render its replicants, which re-announces effectiveAppearance; redrawing on every
+    /// announcement kept one core busy forever.
+    private var drawnButtonState: ButtonState?
+
+    struct ButtonState: Equatable {
+        var dark: Bool
+        var leftoverCount: Int
+        var sleepDisabled: Bool?
+    }
 
     /// Status bars ignore contentTintColor for template symbols once the button has a title,
     /// so the icon and count are pre-colored for the menu bar's current light or dark appearance.
     private func updateButton() {
         guard let button = item?.button else { return }
         let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let state = ButtonState(dark: dark, leftoverCount: leftoverCount, sleepDisabled: sleepDisabled)
+        guard state != drawnButtonState else { return }
+        drawnButtonState = state
         let color: NSColor = leftoverCount > 0 ? .systemOrange : dark ? .white : .black
         button.image = StatusIcon.make(color: color, sleepDisabled: sleepDisabled == true)
         button.attributedTitle = NSAttributedString(string: leftoverCount > 0 ? " \(leftoverCount)" : "", attributes: [
