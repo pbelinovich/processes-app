@@ -68,7 +68,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var otherExpanded = false
     private var timer: Timer?
     private var backgroundUpdates = false
+    private let captureSnapshot: @Sendable () async -> AttributedSnapshot
     private var refreshTask: Task<Void, Never>?
+    private var refreshPending = false
     private var stopTask: Task<Void, Never>?
     private var followupTask: Task<Void, Never>?
     private var statusMessage: String?
@@ -82,6 +84,15 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     var onContentSize: ((NSSize) -> Void)?
     var onSnapshot: ((AttributedSnapshot) -> Void)?
     var onSleepState: ((Bool?) -> Void)?
+
+    init(captureSnapshot: @escaping @Sendable () async -> AttributedSnapshot = {
+        await Task.detached(priority: .utility) { Attribution.snapshot() }.value
+    }) {
+        self.captureSnapshot = captureSnapshot
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func loadView() {
         view = UIBackgroundView(frame: NSRect(x: 0, y: 0, width: 560, height: 640))
@@ -313,8 +324,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     @objc func refreshNow() {
         refreshSleepState()
-        refreshTask?.cancel()
-        refreshTask = nil
+        if refreshTask != nil { refreshPending = true }
         refreshIfNeeded()
     }
 
@@ -322,11 +332,15 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         if panelIsOpen { refreshSystemInformation() }
         guard refreshTask == nil else { return }
         refreshSleepState()
-        refreshTask = Task { [weak self] in
-            let result = await Task.detached(priority: .utility) { Attribution.snapshot() }.value
-            guard !Task.isCancelled, let self else { return }
+        refreshTask = Task { [weak self, captureSnapshot] in
+            let result = await captureSnapshot()
+            guard let self else { return }
             receive(result)
             refreshTask = nil
+            if refreshPending {
+                refreshPending = false
+                refreshIfNeeded()
+            }
         }
     }
 
