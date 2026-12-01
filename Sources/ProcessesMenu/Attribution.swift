@@ -4,6 +4,7 @@ import Darwin
 enum Attribution {
     /// Active-session transient commands become visible only after this age.
     static let activeProcessMinimumAge: TimeInterval = 20
+    private static let codexIdleAge: TimeInterval = 600
 
     static func isApplicationProcess(_ entry: ProcessEntry) -> Bool {
         entry.pid == getpid() || (executable(entry.command) as NSString).lastPathComponent == "ProcessesMenu" ||
@@ -23,7 +24,7 @@ enum Attribution {
     static func snapshot() -> AttributedSnapshot {
         let processes = ProcessService.snapshot()
         let now = Date()
-        return build(from: processes, now: now, sessionFiles: sessionFiles(for: processes))
+        return build(from: processes, now: now, sessionFiles: sessionFiles(for: processes, wallTime: now))
     }
 
     /// The two-argument contract stays pure; disk metadata is injected only by snapshot().
@@ -123,7 +124,7 @@ enum Attribution {
                     // A daemon's existence says nothing about a particular thread's activity.
                     let age = file.map { max(0, now.timeIntervalSince($0.modifiedAt)) }
                     // Exclude a live thread from bulk stopping until we have evidence it is idle.
-                    state = age.map { $0 <= 600 ? .active : .idle(seconds: Int($0)) } ?? .active
+                    state = age.map { $0 <= codexIdleAge ? .active : .idle(seconds: Int($0)) } ?? .active
                 } else { state = .active }
             } else { state = .ended }
             let items = grouped(pidSorted: entries, cycleOrder: entries).filter { item in
@@ -346,21 +347,43 @@ enum Attribution {
 
     private static let sessionFileCache = SessionFileCache(home: FileManager.default.homeDirectoryForCurrentUser)
 
-    static func sessionFiles(for processes: [ProcessEntry]) -> [AgentMarker: SessionFile] {
-        sessionFileCache.files(for: processes)
+    static func sessionFiles(for processes: [ProcessEntry], wallTime: Date = Date()) -> [AgentMarker: SessionFile] {
+        sessionFileCache.files(for: processes, wallTime: wallTime)
     }
 
-    /// Cache paths for markers present in the process snapshot. Only matching files are statted;
-    /// file contents are never opened. Missing paths share a per-archive discovery cooldown.
+    /// Cache paths for requested markers and recheck discovery periodically, even for known paths.
+    /// Directory changes invalidate older timestamps as evidence for stopping a daemon thread.
     final class SessionFileCache: @unchecked Sendable {
         private let home: URL
         private let lock = NSLock()
         private var paths: [AgentMarker: [String]] = [:]
         private var nextDiscovery: [AgentKind: ContinuousClock.Instant] = [:]
+        private var codexDirectories: [String: DirectoryStamp]?
+
+        private struct DirectoryStamp: Equatable {
+            let device: dev_t
+            let inode: ino_t
+            let modifiedSeconds: Int
+            let modifiedNanoseconds: Int
+            let changedSeconds: Int
+            let changedNanoseconds: Int
+
+            init?(_ path: String) {
+                var info = stat()
+                guard lstat(path, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else { return nil }
+                device = info.st_dev
+                inode = info.st_ino
+                modifiedSeconds = info.st_mtimespec.tv_sec
+                modifiedNanoseconds = info.st_mtimespec.tv_nsec
+                changedSeconds = info.st_ctimespec.tv_sec
+                changedNanoseconds = info.st_ctimespec.tv_nsec
+            }
+        }
 
         init(home: URL) { self.home = home }
 
-        func files(for processes: [ProcessEntry], now: ContinuousClock.Instant = .now) -> [AgentMarker: SessionFile] {
+        func files(for processes: [ProcessEntry], now: ContinuousClock.Instant = .now,
+                   wallTime: Date = Date()) -> [AgentMarker: SessionFile] {
             let owned = processes.filter { $0.uid == getuid() }
             let wanted = Set(owned.compactMap { $0.agentMarker.map(Attribution.sessionIdentity) })
             lock.lock()
@@ -368,31 +391,40 @@ enum Attribution {
             paths = paths.filter { wanted.contains($0.key) }
             guard !wanted.isEmpty else { return [:] }
 
+            for (kind, directory) in [(AgentKind.codex, ".codex/sessions"), (.claude, ".claude/projects")] {
+                let markers = wanted.filter { $0.kind == kind }
+                guard !markers.isEmpty, nextDiscovery[kind].map({ now >= $0 }) ?? true else { continue }
+                let discovery = discover(Set(markers.map(\.sessionID)), kind: kind, directory: directory)
+                for marker in markers { paths[marker] = discovery.matches[marker.sessionID] }
+                if kind == .codex { codexDirectories = discovery.directories }
+                nextDiscovery[kind] = now.advanced(by: .seconds(60))
+            }
+
             var newest: [AgentMarker: (path: String, modifiedAt: Date)] = [:]
-            func statMatches(_ candidates: [String], for marker: AgentMarker) {
-                let valid = candidates.filter { path in
+            var codexDirectoriesUnchanged: Bool?
+            for marker in wanted {
+                guard let candidates = paths[marker] else { continue }
+                var latest: (path: String, modifiedAt: Date)?
+                var allReadable = true
+                for path in candidates {
                     // Create a fresh URL so no resource values from a previous scan are reused.
                     guard let values = try? URL(fileURLWithPath: path).resourceValues(
                         forKeys: [.contentModificationDateKey, .isRegularFileKey]),
-                        values.isRegularFile == true, let modified = values.contentModificationDate else { return false }
-                    if newest[marker].map({ $0.modifiedAt < modified }) ?? true {
-                        newest[marker] = (path, modified)
+                        values.isRegularFile == true, let modified = values.contentModificationDate else {
+                        allReadable = false
+                        continue
                     }
-                    return true
+                    if latest.map({ $0.modifiedAt < modified }) ?? true { latest = (path, modified) }
                 }
-                paths[marker] = valid.isEmpty ? nil : valid
-            }
-            for marker in wanted {
-                if let cached = paths[marker] { statMatches(cached, for: marker) }
-            }
-
-            for (kind, directory) in [(AgentKind.codex, ".codex/sessions"), (.claude, ".claude/projects")] {
-                let missing = Set(wanted.filter { $0.kind == kind && newest[$0] == nil }.map(\.sessionID))
-                guard !missing.isEmpty, nextDiscovery[kind].map({ now >= $0 }) ?? true else { continue }
-                nextDiscovery[kind] = now.advanced(by: .seconds(60))
-                for (sessionID, candidates) in discover(missing, kind: kind, directory: directory) {
-                    statMatches(candidates, for: AgentMarker(kind: kind, sessionID: sessionID))
+                guard let latest else { continue }
+                if marker.kind == .codex, wallTime.timeIntervalSince(latest.modifiedAt) > Attribution.codexIdleAge {
+                    guard allReadable else { continue }
+                    if codexDirectoriesUnchanged == nil {
+                        codexDirectoriesUnchanged = codexDirectories?.allSatisfy { DirectoryStamp($0.key) == $0.value } ?? false
+                    }
+                    guard codexDirectoriesUnchanged == true else { continue }
                 }
+                newest[marker] = latest
             }
 
             var projectPaths: [String: String] = [:]
@@ -418,24 +450,44 @@ enum Attribution {
             return result
         }
 
-        private func discover(_ missing: Set<String>, kind: AgentKind, directory: String) -> [String: [String]] {
-            guard let files = FileManager.default.enumerator(at: home.appendingPathComponent(directory),
-                includingPropertiesForKeys: [], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [:] }
+        private func discover(_ wanted: Set<String>, kind: AgentKind, directory: String)
+            -> (matches: [String: [String]], directories: [String: DirectoryStamp]?) {
+            let root = home.appendingPathComponent(directory, isDirectory: true)
+            var directories: [String: DirectoryStamp] = [:]
+            var complete = true
+            func recordDirectory(_ path: String) {
+                if let stamp = DirectoryStamp(path) { directories[path] = stamp }
+                else { complete = false }
+            }
+            if kind == .codex { recordDirectory(root.path) }
+            let keys: [URLResourceKey] = kind == .codex ? [.isDirectoryKey] : []
+            guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in
+                    complete = false
+                    return true
+                }) else { return ([:], nil) }
             var matches: [String: [String]] = [:]
             for case let url as URL in files {
+                if kind == .codex {
+                    guard let isDirectory = try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory else {
+                        complete = false
+                        continue
+                    }
+                    if isDirectory { recordDirectory(url.path); continue }
+                }
                 guard url.pathExtension == "jsonl" else { continue }
                 let name = url.deletingPathExtension().lastPathComponent
                 if kind == .codex {
                     // Check suffixes at hyphens against the wanted IDs, even when those IDs contain hyphens.
                     for index in name.indices where name[index] == "-" {
                         let id = String(name[name.index(after: index)...])
-                        if missing.contains(id) { matches[id, default: []].append(url.path) }
+                        if wanted.contains(id) { matches[id, default: []].append(url.path) }
                     }
-                } else if missing.contains(name) {
+                } else if wanted.contains(name) {
                     matches[name, default: []].append(url.path)
                 }
             }
-            return matches
+            return (matches, complete ? directories : nil)
         }
     }
 }

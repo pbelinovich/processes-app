@@ -22,6 +22,7 @@ enum AttributionChecks {
         checkNoiseAndApplicationExclusion()
         checkDetachedHosts()
         try checkSessionFileCache()
+        try checkCachedRolloutReplacement()
         checkDeepAttributionAndGroupOrder()
         let liveClaude = Attribution.build(from: [
             entry(100, "claude"),
@@ -227,22 +228,61 @@ enum AttributionChecks {
         let duplicate = try create(".codex/sessions/2025/rollout-2025-12-01-\(codex.sessionID).jsonl",
                                    modified: now.addingTimeInterval(-10))
         _ = try create(".claude/projects/-archive-with-hyphen/\(claude.sessionID).jsonl", modified: now)
-        let initial = cache.files(for: processes, now: start)
+        let initial = cache.files(for: processes, now: start, wallTime: now)
         precondition(initial[codex]?.modifiedAt == now && initial[second] == nil)
         precondition(initial[claude]?.projectPath == "/archive/with-hyphen")
         _ = try create(".codex/sessions/2026/rollout-2026-12-01-\(second.sessionID).jsonl", modified: now)
         let updated = now.addingTimeInterval(10)
         try manager.setAttributes([.modificationDate: updated], ofItemAtPath: duplicate.path)
-        let cached = cache.files(for: processes, now: start.advanced(by: .seconds(5)))
+        let cached = cache.files(for: processes, now: start.advanced(by: .seconds(5)), wallTime: now)
         precondition(cached[codex]?.modifiedAt == updated && cached[second] == nil)
         try manager.removeItem(at: duplicate)
         try manager.removeItem(at: first)
         _ = try create(".codex/sessions/2026/rollout-next-\(codex.sessionID).jsonl", modified: updated)
-        let removed = cache.files(for: processes, now: start.advanced(by: .seconds(10)))
+        let removed = cache.files(for: processes, now: start.advanced(by: .seconds(10)), wallTime: now)
         precondition(removed[codex] == nil && removed[second] == nil && removed[claude] != nil)
-        let rediscovered = cache.files(for: processes, now: start.advanced(by: .seconds(60)))
+        let rediscovered = cache.files(for: processes, now: start.advanced(by: .seconds(60)), wallTime: now)
         precondition(rediscovered[codex]?.modifiedAt == updated && rediscovered[second]?.modifiedAt == now)
         print("PASS: session archive discovery cooldown, fresh matched-file metadata, duplicate paths, deletion and rediscovery, Claude project decode")
+    }
+
+    static func checkCachedRolloutReplacement() throws {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: home) }
+        let archive = home.appendingPathComponent(".codex/sessions/2026/12", isDirectory: true)
+        let firstDay = archive.appendingPathComponent("01", isDirectory: true)
+        let secondDay = archive.appendingPathComponent("02", isDirectory: true)
+        for day in [firstDay, secondDay] {
+            try manager.createDirectory(at: day, withIntermediateDirectories: true)
+        }
+        let old = firstDay.appendingPathComponent("rollout-old-\(codex.sessionID).jsonl")
+        try Data().write(to: old)
+        let oldTime = now.addingTimeInterval(-1_200)
+        try manager.setAttributes([.modificationDate: oldTime], ofItemAtPath: old.path)
+
+        let processes = [
+            entry(140_010, "codex", command: "/home/app-server-daemon/bin/codex"),
+            entry(140_011, "node", parent: 140_010, marker: codex, ports: ["8080"])
+        ]
+        let cache = Attribution.SessionFileCache(home: home)
+        let start = ContinuousClock.now
+        func files(after seconds: Int) -> [AgentMarker: Attribution.SessionFile] {
+            cache.files(for: processes, now: start.advanced(by: .seconds(seconds)), wallTime: now)
+        }
+        let initial = files(after: 0)
+        precondition(initial[codex]?.modifiedAt == oldTime)
+        precondition(Attribution.build(from: processes, now: now, sessionFiles: initial).leftoverCount == 1)
+
+        let fresh = secondDay.appendingPathComponent("rollout-new-\(codex.sessionID).jsonl")
+        try Data().write(to: fresh)
+        try manager.setAttributes([.modificationDate: now], ofItemAtPath: fresh.path)
+        precondition(manager.fileExists(atPath: old.path))
+        let uncertain = files(after: 5)
+        precondition(Attribution.build(from: processes, now: now, sessionFiles: uncertain).leftoverCount == 0)
+        precondition(files(after: 60)[codex]?.modifiedAt == now,
+                     "Periodic rediscovery must include markers with an existing cached file")
+        print("PASS: a warmed rollout cache excludes uncertain threads and discovers a newer file for a positive hit")
     }
 
     static func checkDisplayNames() {
