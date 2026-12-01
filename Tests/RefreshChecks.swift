@@ -169,11 +169,6 @@ enum RefreshChecks {
         let window = NSWindow(contentViewController: controller)
         controller.selectTab(1)
         controller.setQuery(String(child.processIdentifier))
-        controller.view.layoutSubtreeIfNeeded()
-        let mouse = NSEvent.mouseLocation
-        let center = controller.table.convert(NSPoint(x: 150, y: 80), to: nil)
-        let origin = window.convertPoint(toScreen: center)
-        window.setFrameOrigin(NSPoint(x: window.frame.minX + mouse.x - origin.x, y: window.frame.minY + mouse.y - origin.y))
         controller.startUpdating()
         defer { controller.stopUpdating() }
 
@@ -188,6 +183,13 @@ enum RefreshChecks {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         precondition(representedChild() != nil, "Child must appear in all processes")
+        window.setContentSize(controller.preferredContentSize)
+        controller.view.layoutSubtreeIfNeeded()
+        let mouse = NSEvent.mouseLocation
+        let visible = controller.table.visibleRect
+        let center = controller.table.convert(NSPoint(x: visible.midX, y: visible.midY), to: nil)
+        let origin = window.convertPoint(toScreen: center)
+        window.setFrameOrigin(NSPoint(x: window.frame.minX + mouse.x - origin.x, y: window.frame.minY + mouse.y - origin.y))
         precondition(controller.table.visibleRect.contains(controller.table.convert(window.mouseLocationOutsideOfEventStream, from: nil)),
                      "Regression check requires a pointer over the table")
         let cell = controller.tableView(controller.table, viewFor: controller.table.tableColumns.first, row: 0) as! ProcessCell

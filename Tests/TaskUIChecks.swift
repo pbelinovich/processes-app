@@ -37,11 +37,10 @@ enum TaskUIChecks {
         }
 
         var index = 0
-        func controller(dark: Bool, login: Bool = true, run: FixtureRun = FixtureRun(),
-                        network: any NetworkWaiter = FixtureNetwork()) throws -> (ProcessListController, NSWindow) {
+        func controller(dark: Bool, login: Bool = true, network: any NetworkWaiter = FixtureNetwork()) throws -> (ProcessListController, NSWindow) {
             index += 1
             let controller = ProcessListController()
-            controller.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("store-\(index)"), run: run, network: network)
+            controller.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("store-\(index)"), network: network)
             controller.loginItemEnabled = { login }
             let window = NSWindow(contentViewController: controller)
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -86,9 +85,8 @@ enum TaskUIChecks {
         }
 
         // Interactions and states.
-        let run = FixtureRun()
         let network = HeldNetwork()
-        let (list, window) = try controller(dark: true, login: false, run: run, network: network)
+        let (list, window) = try controller(dark: true, login: false, network: network)
         layout(list, window)
         precondition(list.openAtLogin.state == .off && list.openAtLogin.title == "Open at login", "login checkbox reflects the system state")
         precondition(!list.openAtLogin.frame.intersects(list.preventSleep.frame) && list.view.bounds.contains(list.openAtLogin.frame)
@@ -124,27 +122,40 @@ enum TaskUIChecks {
         layout(list, window)
         try cache(list.view, name: "task-running-dark")
 
-        let runningRow = taskRow(list, "sync")
-        list.table.scrollRowToVisible(runningRow)
-        let runningCell = list.table.view(atColumn: 0, row: runningRow, makeIfNecessary: true) as! TaskCell
-        guard case .running(let startedAt) = syncModel.status else { fatalError() }
-        list.tickTasks(now: startedAt.addingTimeInterval(61))
+        // Size a fresh offscreen window around the expanded row before laying it out.
+        let ticking = ProcessListController()
+        let run = FixtureRun()
+        ticking.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("ticker"), run: run)
+        ticking.selectTab(ProcessListController.tasksTab)
+        ticking.showCachedRows()
+        ticking.toggleTask("sync")
+        let tickerWindow = NSWindow(contentViewController: ticking)
+        layout(ticking, tickerWindow)
+        let runningRow = taskRow(ticking, "sync")
+        let runningDetails = runningRow + 1
+        let visible = ticking.table.rows(in: ticking.table.visibleRect)
+        precondition(NSLocationInRange(runningRow, visible) && NSLocationInRange(runningDetails, visible), "Running task and details must be visible")
+        let runningCell = ticking.table.view(atColumn: 0, row: runningRow, makeIfNecessary: true) as! TaskCell
+        guard case .taskDetails(let runningModel, _) = ticking.rows[runningDetails],
+              case .running(let startedAt) = runningModel.status else { fatalError() }
+        ticking.tickTasks(now: startedAt.addingTimeInterval(61))
         precondition(runningCell.statusLabel.stringValue == "Running · 1:01"
-                     && list.table.view(atColumn: 0, row: runningRow, makeIfNecessary: false) === runningCell,
+                     && ticking.table.view(atColumn: 0, row: runningRow, makeIfNecessary: false) === runningCell,
                      "The elapsed label changes on the existing row")
 
-        list.table.scrollRowToVisible(detailIndex)
-        let liveCell = list.table.view(atColumn: 0, row: detailIndex, makeIfNecessary: true) as! TaskDetailsCell
-        let newTail = Array(repeating: "new fixture output", count: syncModel.tail.count)
+        let liveCell = ticking.table.view(atColumn: 0, row: runningDetails, makeIfNecessary: true) as! TaskDetailsCell
+        let newTail = Array(repeating: "new fixture output", count: runningModel.tail.count)
         run.replaceTail(newTail)
-        list.tickTasks()
+        ticking.tickTasks()
         precondition(liveCell.subviews.contains { ($0 as? NSTextField)?.stringValue == newTail.joined(separator: "\n") }
-                     && list.table.view(atColumn: 0, row: detailIndex, makeIfNecessary: false) === liveCell,
+                     && ticking.table.view(atColumn: 0, row: runningDetails, makeIfNecessary: false) === liveCell,
                      "Live output updates the existing details cell when the tail changes")
-        let previousHeight = list.rows[detailIndex].height
+        let previousHeight = ticking.rows[runningDetails].height
         run.replaceTail(newTail + ["One more line"])
-        list.tickTasks()
-        precondition(list.rows[detailIndex].height == previousHeight + 14, "A new output line grows only its details row")
+        ticking.tickTasks()
+        precondition(ticking.rows[runningDetails].height == previousHeight + 14, "A new output line grows only its details row")
+        ticking.stopUpdating()
+        withExtendedLifetime(tickerWindow) {}
 
         list.activateRow(taskRow(list, "report"))
         let completedDetail = taskRow(list, "report") + 1
