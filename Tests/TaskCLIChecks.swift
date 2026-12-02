@@ -61,6 +61,14 @@ enum TaskCLIChecks {
                "only the expected task arguments are accepted")
         expect(!TaskCLI.isInvocation(["ProcessesMenu", "--enable-login-item"]), "other app options keep their own dispatch")
 
+        do {
+            let savedStdin = dup(STDIN_FILENO)
+            expect(savedStdin >= 0 && close(STDIN_FILENO) == 0, "prepare closed stdin")
+            defer { _ = dup2(savedStdin, STDIN_FILENO); close(savedStdin) }
+            let result = TaskCLI.run(["ProcessesMenu", "--add-task", "-"], environment: TaskCLI.Environment(store: store))
+            expect(result.code == 1 && result.output.hasPrefix("Error:"), "closed stdin is reported as a CLI input error")
+        }
+
         // A running app with a scheduler over the same files.
         let scheduler = TaskScheduler(store: store, launcher: NoLauncher(), network: Online())
         scheduler.start()
@@ -211,6 +219,36 @@ enum TaskCLIChecks {
         let listed = cli("--list-tasks")
         let array = try JSONSerialization.jsonObject(with: Data(listed.output.utf8)) as! [[String: Any]]
         expect(array.count == 3 && array.contains { $0["id"] as? String == "hello" && $0["nextRun"] != nil }, "list has next runs: \(listed.output)")
+        do {
+            // One scheduler view still owns the pending claim. The offline view
+            // must check the persisted PID and birth before reporting a run.
+            let job = scheduler.tasks[0]
+            let original = try store.loadState().0
+            var snapshot = original
+            let claimed = Date()
+            snapshot.tasks[job.id]?.current = CurrentRun(runID: "claim", trigger: .manual, claimedAt: claimed)
+            func listedAsRunning() throws -> Bool {
+                try store.save(snapshot)
+                let listing = cli("--list-tasks")
+                let rows = try JSONSerialization.jsonObject(with: Data(listing.output.utf8)) as! [[String: Any]]
+                return rows.first { $0["id"] as? String == job.id }?["running"] as? Bool == true
+            }
+            let onlineClaim = try listedAsRunning()
+            running = false
+            let offlineClaim = try listedAsRunning()
+            expect(onlineClaim && !offlineClaim, "a PID-less pending claim is only running while its scheduler is online")
+            let knownPID = getpid()
+            let info = ProcessService.details(knownPID)!
+            snapshot.tasks[job.id]?.current = CurrentRun(runID: "survivor", trigger: .manual, claimedAt: claimed,
+                                                        pid: knownPID, pidStartSeconds: info.pbi_start_tvsec,
+                                                        pidStartMicroseconds: info.pbi_start_tvusec)
+            let verified = try listedAsRunning()
+            snapshot.tasks[job.id]?.current?.pidStartMicroseconds = info.pbi_start_tvusec + 1
+            let reused = try listedAsRunning()
+            expect(verified && !reused, "offline listing distinguishes a survivor from a bare or reused PID")
+            try store.save(original)
+            running = true
+        }
         var stateLoads = 0
         _ = try TaskCLI.list(TaskCLI.Environment(store: store)) { store in
             stateLoads += 1

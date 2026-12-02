@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Command-line access to background tasks for people and coding agents:
 /// `/Applications/Processes.app/Contents/MacOS/ProcessesMenu --tasks-help`.
@@ -16,7 +17,8 @@ enum TaskCLI {
         var now: () -> Date = Date.init
         var calendar: Calendar = .current
         var readInput: (String) throws -> Data = { argument in
-            argument == "-" ? FileHandle.standardInput.readDataToEndOfFile() : try Data(contentsOf: URL(fileURLWithPath: argument))
+            if argument == "-" { return try FileHandle.standardInput.readToEnd() ?? Data() }
+            return try Data(contentsOf: URL(fileURLWithPath: argument))
         }
         var validate: (TaskDefinition) -> [String] = { $0.validationErrors }
         var isAppRunning: () -> Bool = { false }
@@ -186,11 +188,13 @@ enum TaskCLI {
         case .loaded(let config):
             guard !config.tasks.isEmpty else { return "[]" }
             let snapshot = try loadState(environment.store)
-            return try json(config.tasks.map { summary($0, environment: environment, snapshot: snapshot) })
+            let schedulerOnline = environment.isAppRunning()
+            return try json(config.tasks.map { summary($0, environment: environment, snapshot: snapshot, schedulerOnline: schedulerOnline) })
         }
     }
 
-    private static func summary(_ task: TaskDefinition, environment: Environment, snapshot: TaskStateFile? = nil) -> [String: Any] {
+    private static func summary(_ task: TaskDefinition, environment: Environment, snapshot: TaskStateFile? = nil,
+                                schedulerOnline: Bool = false) -> [String: Any] {
         var result: [String: Any] = ["id": task.id, "name": task.name, "enabled": task.enabled, "schedule": task.schedule.summary,
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
         guard let snapshot else { return result }
@@ -208,8 +212,15 @@ enum TaskCLI {
             if let log = last.logPath { run["log"] = log }
             result["lastRun"] = run
         }
-        result["running"] = state?.current != nil
+        result["running"] = state?.current.map { schedulerOnline || verifiedLiveProcess($0) } ?? false
         return result
+    }
+
+    private static func verifiedLiveProcess(_ run: CurrentRun) -> Bool {
+        guard let pid = run.pid, pid > 1, let seconds = run.pidStartSeconds, seconds > 0,
+              let microseconds = run.pidStartMicroseconds, let info = ProcessService.details(pid) else { return false }
+        return info.pbi_uid == getuid() && info.pbi_start_tvsec == seconds && info.pbi_start_tvusec == microseconds &&
+            info.pbi_status != UInt32(SZOMB) && info.pbi_status != UInt32(SSTOP)
     }
 
     /// Local time with offset, e.g. 2026-12-02T03:00:00+03:00.
@@ -276,6 +287,7 @@ enum TaskCLI {
     Shell only when needed: "mode": "shell", "script": "cd sub && make report" (runs /bin/zsh -c <script>).
 
     Rules:
+      - With Processes closed, "running" is true only for a verified surviving process.
       - Runs as the current user. sudo/doas are refused. Do not put passwords or tokens in arguments or environment
         (names containing TOKEN, SECRET, PASSWORD, API_KEY … are refused); let the command read them from Keychain or a file.
       - A missed run (sleep, shutdown, app closed) runs once when the app is back; overlapping runs are skipped.
