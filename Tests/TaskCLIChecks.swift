@@ -140,6 +140,34 @@ enum TaskCLIChecks {
                && scheduler.tasks[0].arguments == ["CLI argument"], "saving a stale editor merges only its own changes")
         expect(cli("--enable-task", "hello").code == 0, "restore task after editor checks")
 
+        let oldTask = scheduler.tasks[0]
+        validate = { candidate in
+            _ = try! store.modify { $0.tasks.removeAll { $0.id == candidate.id } }
+            var replacement = oldTask
+            replacement.name = "Replacement"
+            _ = try! store.modify { $0.tasks.append(replacement) }
+            return candidate.validationErrors
+        }
+        let staleUpdate = cli("--update-task", "-", stdin: #"{"id":"hello","name":"Stale CLI edit"}"#)
+        validate = { $0.validationErrors }
+        expect(staleUpdate.code == 1 && staleUpdate.output.contains("replaced"), "CLI update rejects a replacement during validation")
+        var staleEdit = oldTask
+        staleEdit.timeoutMinutes += 1
+        for action in [
+            { try scheduler.update(staleEdit, original: oldTask) },
+            { try scheduler.setEnabled(oldTask, false) },
+            { try scheduler.delete(oldTask) },
+        ] {
+            do {
+                try action()
+                fatalError("a stale action modified the replacement")
+            } catch TaskScheduler.EditError.staleTask {}
+        }
+        guard case .loaded(let replacement) = store.loadConfig() else { fatalError() }
+        expect(replacement.tasks.first?.name == "Replacement" && replacement.tasks.first?.enabled == true
+               && replacement.tasks.first?.timeoutMinutes == oldTask.timeoutMinutes, "replacement is unchanged")
+        scheduler.reloadFromDisk()
+
         // The app and the command line edit the same file without losing each other's changes.
         var second = TaskDefinition(name: "From app", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 30))
         second.id = "app"
@@ -191,8 +219,8 @@ enum TaskCLIChecks {
         let migrated = store.logDirectory(migration.id).appendingPathComponent("old.log")
         expect(FileManager.default.fileExists(atPath: migrated.path), "a unique legacy folder is migrated")
         try store.write(Data("other".utf8), to: store.logDirectory(underscore.id).appendingPathComponent("other.log"))
-        try scheduler.delete(dot.id)
-        try scheduler.delete(underscore.id)
+        try scheduler.delete(dot)
+        try scheduler.delete(underscore)
         store.removeLogs("")
         expect(FileManager.default.fileExists(atPath: sharedLog.path) && FileManager.default.fileExists(atPath: migrated.path),
                "removing task ids cannot delete ambiguous or unrelated logs")
@@ -205,8 +233,8 @@ enum TaskCLIChecks {
         try store.write(Data("case".utf8), to: caseLog)
         try store.save(TaskConfig(tasks: [upper, lower]))
         scheduler.reloadFromDisk()
-        try scheduler.delete(lower.id)
-        try scheduler.delete(upper.id)
+        try scheduler.delete(lower)
+        try scheduler.delete(upper)
         expect(FileManager.default.fileExists(atPath: caseLog.path), "deleting case aliases never reassigns a legacy shared folder")
 
         let mixedID = "mixed"

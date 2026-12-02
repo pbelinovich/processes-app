@@ -308,13 +308,14 @@ final class TaskScheduler {
     // MARK: Actions
 
     enum EditError: LocalizedError {
-        case configBroken, invalid([String]), unknownTask, duplicateID
+        case configBroken, invalid([String]), unknownTask, staleTask, duplicateID
         case commandConflict(TaskDefinition)
         var errorDescription: String? {
             switch self {
             case .configBroken: "tasks.json is damaged; reset it before editing."
             case .invalid(let errors): errors.joined(separator: "\n")
             case .unknownTask: "This task no longer exists."
+            case .staleTask: "This task was replaced. Review the current task and try again."
             case .duplicateID: "A task with this id already exists."
             case .commandConflict: "The command changed while the editor was open. Review the refreshed form, reapply your edits, and save again."
             }
@@ -338,6 +339,7 @@ final class TaskScheduler {
         apply(try store.modify(now: now) { config in
             guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else { throw EditError.unknownTask }
             let latest = config.tasks[index]
+            guard latest.creationID == original.creationID else { throw EditError.staleTask }
             if !task.hasSameCommand(as: original), !latest.hasSameCommand(as: original), !latest.hasSameCommand(as: task) {
                 throw EditError.commandConflict(latest)
             }
@@ -349,17 +351,22 @@ final class TaskScheduler {
     }
 
     /// Disabling lets a run in progress finish; use stop() to end it.
-    func setEnabled(_ id: String, _ enabled: Bool) throws {
+    func setEnabled(_ task: TaskDefinition, _ enabled: Bool) throws {
         guard configError == nil else { throw EditError.configBroken }
         apply(try store.modify(now: now) { config in
-            guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw EditError.unknownTask }
+            guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else { throw EditError.unknownTask }
+            guard config.tasks[index].creationID == task.creationID else { throw EditError.staleTask }
             config.tasks[index].enabled = enabled
         })
     }
 
-    func delete(_ id: String) throws {
+    func delete(_ task: TaskDefinition) throws {
         guard configError == nil else { throw EditError.configBroken }
-        apply(try store.modify { config in config.tasks.removeAll { $0.id == id } })
+        apply(try store.modify { config in
+            guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else { throw EditError.unknownTask }
+            guard config.tasks[index].creationID == task.creationID else { throw EditError.staleTask }
+            config.tasks.remove(at: index)
+        })
     }
 
     /// Re-reads tasks.json after another process (the command line, an agent) changed it.

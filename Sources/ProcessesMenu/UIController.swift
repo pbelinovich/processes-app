@@ -722,7 +722,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         case .task(let model, let expanded):
             let cell = TaskCell()
             cell.configure(model, expanded: expanded)
-            cell.onToggle = { [weak self] enabled in self?.setTask(model.task.id, enabled: enabled) }
+            cell.onToggle = { [weak self] enabled in self?.setTask(model.task, enabled: enabled) }
             return cell
         case .taskDetails(let model, let full):
             let cell = TaskDetailsCell(model: model, fullHistory: full)
@@ -1017,8 +1017,8 @@ extension ProcessListController {
         }
     }
 
-    private func setTask(_ id: String, enabled: Bool) {
-        do { try scheduler?.setEnabled(id, enabled) }
+    private func setTask(_ task: TaskDefinition, enabled: Bool) {
+        do { try scheduler?.setEnabled(task, enabled) }
         catch { statusMessage = error.localizedDescription }
         rebuildRows()
     }
@@ -1051,7 +1051,7 @@ extension ProcessListController {
         alert.buttons[1].hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         do {
-            try scheduler?.delete(task.id)
+            try scheduler?.delete(task)
             if expandedTask == task.id { expandedTask = nil }
         } catch { statusMessage = error.localizedDescription }
         rebuildRows()

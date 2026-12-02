@@ -114,6 +114,7 @@ enum TaskCLI {
 
         // A folder check may block. Validate against a snapshot, then verify it is still current
         // under the edit lock. A concurrent edit is merged and validated again outside the lock.
+        var original: TaskDefinition?
         for _ in 0..<5 {
             let tasks: [TaskDefinition]
             switch store.loadConfig() {
@@ -122,13 +123,21 @@ enum TaskCLI {
             case .broken(let message, _): throw TaskStore.Failure.damaged(message)
             }
             let task = try decode(input, existing: tasks)
-            let previous = tasks.first { $0.id == task.id }
+            guard let previous = tasks.first(where: { $0.id == task.id }) else {
+                throw Failure.usage("No task with id \(task.id).")
+            }
+            if let original {
+                guard previous.creationID == original.creationID else { throw Failure.staleTask }
+            } else {
+                original = previous
+            }
             try validate(task)
             do {
                 _ = try store.modify(now: environment.now) { config in
                     guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else {
                         throw Failure.usage("No task with id \(task.id).")
                     }
+                    guard config.tasks[index].creationID == previous.creationID else { throw Failure.staleTask }
                     guard config.tasks[index] == previous else { throw Failure.concurrentEdit }
                     config.tasks[index] = task
                 }
@@ -208,11 +217,12 @@ enum TaskCLI {
     }
 
     enum Failure: LocalizedError {
-        case usage(String), invalid([String]), concurrentEdit
+        case usage(String), invalid([String]), concurrentEdit, staleTask
         var errorDescription: String? {
             switch self {
             case .usage(let message): message
             case .invalid(let errors): "Task not saved:\n- " + errors.joined(separator: "\n- ")
+            case .staleTask: "The task was replaced while it was being validated. Review the current task and try again."
             case .concurrentEdit: "The task changed while it was being validated. Try again."
             }
         }

@@ -270,7 +270,7 @@ enum TaskSchedulerChecks {
             scheduler.runNow(job.id); await settle()
             let oldRun = launcher.runs[0]
             oldRun.deferStop = true
-            try scheduler.delete(job.id)
+            try scheduler.delete(scheduler.tasks.first { $0.id == job.id }!)
             try scheduler.add(job)
             scheduler.runNow(job.id); await settle()
             let newRunID = scheduler.runtime(job.id)?.current?.runID
@@ -355,7 +355,7 @@ enum TaskSchedulerChecks {
             try scheduler.add(job)
             clock.now = at("2026-12-01 11:30:01")
             scheduler.evaluate(); await settle()
-            try scheduler.setEnabled(job.id, false)
+            try scheduler.setEnabled(scheduler.tasks.first { $0.id == job.id }!, false)
             if case .running = scheduler.status(job.id) {} else { expect(false, "still running after disable") }
             launcher.runs[0].finish(RunOutcome(status: .succeeded, exitCode: 0)); await settle()
             expect(scheduler.status(job.id) == .disabled && history(scheduler, job.id).last?.status == .succeeded, "finished, now disabled")
@@ -363,7 +363,7 @@ enum TaskSchedulerChecks {
             scheduler.evaluate(); await settle()
             expect(launcher.requests.count == 1 && scheduler.nextRun(job.id) == nil, "disabled task does not run")
             // Re-enabling does not catch up the disabled period.
-            try scheduler.setEnabled(job.id, true); await settle()
+            try scheduler.setEnabled(scheduler.tasks.first { $0.id == job.id }!, true); await settle()
             expect(launcher.requests.count == 1, "enabling starts counting from now")
             scheduler.runNow(job.id); await settle()
             expect(launcher.requests.count == 2 && scheduler.runtime(job.id)?.current?.trigger == .manual, "run now works")
@@ -558,7 +558,7 @@ enum TaskSchedulerChecks {
             job.needsNetwork = true
             try scheduler.add(job)
             scheduler.runNow(job.id); await settle()
-            try scheduler.delete(job.id)
+            try scheduler.delete(scheduler.tasks.first { $0.id == job.id }!)
             try scheduler.add(job)
             scheduler.runNow(job.id); await settle()
             let waiting = await network.count
