@@ -55,6 +55,10 @@ final class TaskPreviewResolver {
         let executable: String
         let path: String
 
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.executable.hasSameUTF8(as: rhs.executable) && lhs.path.hasSameUTF8(as: rhs.path)
+        }
+
         func resolve() -> Executable {
             let expanded = (executable as NSString).expandingTildeInPath
             let resolved = TaskDefinition.resolveExecutable(expanded, path: path)
@@ -70,6 +74,10 @@ final class TaskPreviewResolver {
     struct Command: Equatable {
         let argv: [String]
         let executableMissing: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.executableMissing == rhs.executableMissing && lhs.argv.hasSameUTF8(as: rhs.argv)
+        }
     }
 
     private let pool: TaskPreviewLookupPool
@@ -147,6 +155,10 @@ struct TaskRowModel: Equatable {
         let runID: String
         let path: String
         let includeTail: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.runID == rhs.runID && lhs.path.hasSameUTF8(as: rhs.path) && lhs.includeTail == rhs.includeTail
+        }
     }
 
     let task: TaskDefinition

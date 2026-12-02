@@ -808,6 +808,37 @@ enum TaskSchedulerChecks {
             }
         }
 
+        do {
+            let composed = "\u{00E9}", decomposed = "e\u{0301}"
+            expect(composed == decomposed && !composed.hasSameUTF8(as: decomposed), "fixture strings differ only in encoding")
+            var shown = task("Exact execution bytes", .interval(minutes: 60))
+            shown.executable = "/tool-" + composed
+            shown.arguments = [composed]
+            shown.script = "echo " + composed
+            shown.workingDirectory = "/tmp/folder-" + composed
+            shown.path = "/path-" + composed
+            shown.environment = ["NAME_" + composed: composed]
+            let preview = TaskRunPreview(task: shown, argv: [shown.executable] + shown.arguments)
+            let changes: [(String, (inout TaskDefinition) -> Void)] = [
+                ("executable", { $0.executable = "/tool-" + decomposed }),
+                ("argv", { $0.arguments = [decomposed] }),
+                ("shell text", { $0.script = "echo " + decomposed }),
+                ("folder", { $0.workingDirectory = "/tmp/folder-" + decomposed }),
+                ("PATH", { $0.path = "/path-" + decomposed }),
+                ("environment name", { $0.environment = ["NAME_" + decomposed: composed] }),
+                ("environment value", { $0.environment = ["NAME_" + composed: decomposed] })
+            ]
+            for (label, edit) in changes {
+                var changed = shown
+                edit(&changed)
+                expect(TaskConfig(tasks: [changed]) != TaskConfig(tasks: [shown]) &&
+                       !preview.matchesExecutionInputs(of: changed) &&
+                       changed.applyingEditorChanges(since: shown, to: shown) == changed,
+                       "definition snapshot, editor merge, and Run approval compare \(label) by bytes")
+            }
+            print("PASS: task config, editor merge, and Run compare OS inputs by UTF-8 bytes")
+        }
+
         // A UI click authorizes the execution settings shown even while its claim waits for preflight.
         for input in ["argv", "PATH", "folder", "environment"] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
@@ -1274,15 +1305,20 @@ enum TaskSchedulerChecks {
         print("TASK-R4-2 config gate: disable, replacement and command edit committed after the PID write")
 
 
-        do {
+        for byteOnlyEdit in [false, true] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
-            let job = task("Clicked run changed before release", .interval(minutes: 60))
+            var definition = task("Clicked run changed before release", .interval(minutes: 60))
+            definition.environment["FIXTURE_MODE"] = "\u{00E9}"
+            let job = definition
             let edited = OnceFlag()
             let scheduler = TaskScheduler(store: store, launcher: launcher, now: { clock.now }, saveState: { store, state in
                 try store.save(state)
                 guard let current = state.tasks[job.id]?.current, current.pid != nil, current.startedAt == nil,
                       edited.take() else { return }
-                _ = try store.modify(now: { clock.now }) { $0.tasks[0].arguments = ["after PID"] }
+                _ = try store.modify(now: { clock.now }) {
+                    if byteOnlyEdit { $0.tasks[0].environment["FIXTURE_MODE"] = "e\u{0301}" }
+                    else { $0.tasks[0].arguments = ["after PID"] }
+                }
             })
             await scheduler.start()
             try await scheduler.add(job)
@@ -1293,8 +1329,8 @@ enum TaskSchedulerChecks {
             expect(launcher.runs.count == 1 && launcher.runs[0].aborted && !launcher.runs[0].resumed &&
                    result?.status == .launchFailed && result?.summary == TaskScheduler.EditError.runPreviewChanged.localizedDescription,
                    "the locked release gate aborts the approved child and never retries the edited command")
-            print("PASS: a CLI edit after the PID write aborts a clicked run without a replacement launch")
         }
+        print("PASS: a CLI edit after the PID write, including a byte-only environment edit, aborts a clicked run")
 
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
@@ -1394,8 +1430,9 @@ enum TaskSchedulerChecks {
             let releasedAt = claimedAt.addingTimeInterval(600)
             launcher.onResume = { pid in
                 let state = try! store.loadState().file.tasks[job.id]!
-                expect(clock.now == releasedAt && state.current?.pid == pid && state.current?.startedAt == nil,
-                       "the PID is durable and the timestamp is sampled only after the blocked write")
+                expect(clock.now == releasedAt && state.current?.pid == pid && state.current?.startedAt == nil
+                       && state.current?.launchTimeoutMinutes == 1 && launcher.requests.first?.timeout == 60,
+                       "the PID and launcher timeout are durable before the release timestamp can be sampled")
                 let lockURL = store.directory.appendingPathComponent(".tasks.lock")
                 let fd = open(lockURL.path, O_RDWR | O_CLOEXEC)
                 expect(fd >= 0, "the config lock exists")
@@ -1410,29 +1447,35 @@ enum TaskSchedulerChecks {
             let disk = try store.loadState().file
             expect(disk.tasks[job.id]?.lastStartedAt == releasedAt, "the actual release time is persisted")
             clock.now += 10
-            for missingStart in [false, true] {
+            for (missingStart, legacyTimeout) in [(false, false), (true, false), (false, true), (true, true)] {
                 let restartStore = freshStore(), adopter = FakeLauncher()
-                try restartStore.save(scheduler.config)
+                var editedConfig = scheduler.config
+                editedConfig.tasks[0].timeoutMinutes = 15
+                try restartStore.save(editedConfig)
                 var saved = disk
                 if missingStart {
                     saved.tasks[job.id]?.lastStartedAt = nil
                     saved.tasks[job.id]?.current?.startedAt = nil
                 }
+                if legacyTimeout { saved.tasks[job.id]?.current?.launchTimeoutMinutes = nil }
                 try restartStore.save(saved)
                 let survivor = FakeRun(pid: launcher.runs[0].pid, auto: nil)
                 adopter.adoptable = survivor
                 let restarted = await makeScheduler(restartStore, adopter, clock)
-                expect(adopter.remainingTimeouts == [missingStart ? 60 : 50],
-                       "adoption deducts only elapsed execution, and a PID-only crash uses the observation time")
-                expect(restarted.runtime(job.id)?.current?.startedAt == (missingStart ? clock.now : releasedAt),
-                       "a verified survivor records the recovered start estimate durably")
+                let limit: TimeInterval = legacyTimeout ? 900 : 60
+                expect(adopter.remainingTimeouts == [limit - (missingStart ? 0 : 10)],
+                       "adoption uses the durable launch timeout even after a definition edit and falls back for legacy state")
+                let recovered = try restartStore.loadState().file.tasks[job.id]?.current
+                expect(recovered?.startedAt == (missingStart ? clock.now : releasedAt) &&
+                       recovered?.launchTimeoutMinutes == (legacyTimeout ? 15 : 1),
+                       "adoption durably records its start and timeout, including a legacy fallback")
                 survivor.finish(RunOutcome(status: .succeeded, endedAt: clock.now))
                 await restarted.waitUntilIdle()
             }
             launcher.runs[0].finish(RunOutcome(status: .succeeded, endedAt: clock.now))
             await scheduler.waitUntilIdle()
             expect(history(scheduler, job.id).last?.duration == 10, "elapsed result time excludes suspended preflight and PID write")
-            print("TASK-R4-5 release timestamp: 600 s before resume excluded from duration and restored timeout")
+            print("PASS: timeout is durable before resume, survives definition edits, and falls back for legacy PID records")
         }
 
         do {

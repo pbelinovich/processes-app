@@ -213,24 +213,34 @@ enum TaskUIChecks {
             await list.waitForTaskLogPreview()
             precondition(!logState().available, "Ordinary row changes retain an unavailable preview")
 
-            if reopen {
-                list.stopUpdating()
-                list.showCachedRows()
-            } else {
-                list.refreshNow()
+            func revalidate() async {
+                if reopen {
+                    list.stopUpdating()
+                    list.showCachedRows()
+                } else {
+                    list.refreshNow()
+                }
+                await list.waitForTaskLogPreview()
             }
-            await list.waitForTaskLogPreview()
+            await revalidate()
             let recovered = logState()
             precondition(recovered.available && !recovered.tail.isEmpty && recovered.controlsEnabled,
                          "Refresh and reopening independently retry unavailable logs for the same run")
+            try FileManager.default.moveItem(at: log, to: temporarilyMoved)
+            list.tasksDidChange()
+            precondition(logState().available, "An ordinary row refresh uses cached availability")
+            await revalidate()
+            let removed = logState()
+            precondition(!removed.available && !removed.controlsEnabled && removed.tail == recovered.tail,
+                         "Revalidating a removed log disables both actions and retains its completed tail")
+
             try Data("different fixture output\n".utf8).write(to: log)
-            list.refreshNow()
-            list.stopUpdating()
-            list.showCachedRows()
-            await list.waitForTaskLogPreview()
-            precondition(logState().tail == recovered.tail, "Refresh and reopening retain positive completed tails")
+            await revalidate()
+            let restored = logState()
+            precondition(restored.available && restored.controlsEnabled && restored.tail == recovered.tail,
+                         "When the file returns, both actions recover and the original tail remains cached")
         }
-        print("PASS: Refresh and reopening recover unavailable run logs and preserve positive cached tails")
+        print("PASS: Refresh and reopen detect log removal and restoration, preserving completed tails")
     }
 
     @MainActor
@@ -244,6 +254,7 @@ enum TaskUIChecks {
         var task = TaskDefinition(name: "Run preview", executable: "/bin/echo", arguments: ["shown"],
                                   workingDirectory: directory.path, schedule: .interval(minutes: 60))
         task.id = "clicked"
+        task.environment["FIXTURE_MODE"] = "\u{00E9}"
         try await scheduler.add(task)
 
         let list = ProcessListController()
@@ -276,12 +287,23 @@ enum TaskUIChecks {
         try await waitUntil { footerShows(.runPreviewChanged) }
         precondition(launcher.requests.isEmpty && scheduler.tasks[0].creationID == originalGeneration,
                      "The actual button refuses a newer command from the same task generation")
-        let staleGeneration = shownCell()
-        precondition(staleGeneration.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "/bin/echo edited" },
+        let staleEncoding = shownCell()
+        precondition(staleEncoding.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "/bin/echo edited" },
                      "The row refreshes to show the committed new argv")
+
+        let encoded = TaskCLI.run(["ProcessesMenu", "--update-task", "-"], environment: .init(
+            store: store, readInput: { _ in Data(#"{"id":"clicked","environment":{"FIXTURE_MODE":"e\u0301"}}"#.utf8) }))
+        precondition(encoded.code == 0)
+        runButton(in: staleEncoding).performClick(nil)
+        try await waitUntil {
+            footerShows(.runPreviewChanged) && scheduler.tasks[0].environment["FIXTURE_MODE"]?.hasSameUTF8(as: "e\u{0301}") == true
+        }
+        precondition(launcher.requests.isEmpty, "The actual button rejects an encoding-only CLI edit without an unrelated name edit")
+        let staleGeneration = shownCell()
 
         _ = try store.modify(now: { now }) { $0.tasks.removeAll() }
         task.arguments = ["edited"]
+        task.environment["FIXTURE_MODE"] = "e\u{0301}"
         let replacement = try store.modify(now: { now }) { $0.tasks.append(task) }.tasks[0]
         runButton(in: staleGeneration).performClick(nil)
         try await waitUntil { footerShows(.staleTask) }
@@ -291,8 +313,51 @@ enum TaskUIChecks {
         runButton(in: shownCell()).performClick(nil)
         try await waitUntil { launcher.requests.count == 1 && !footerShows(.staleTask) }
         await scheduler.waitUntilIdle()
-        precondition(launcher.requests[0].argv == ["/bin/echo", "edited"], "A new click authorizes the refreshed row")
-        print("PASS: the actual Run now button rejects stale command and generation captures and accepts the refreshed row")
+        precondition(launcher.requests[0].argv == ["/bin/echo", "edited"] &&
+                     launcher.requests[0].environment["FIXTURE_MODE"]?.hasSameUTF8(as: "e\u{0301}") == true,
+                     "A new click authorizes the refreshed command and environment bytes")
+        print("PASS: the Run now button rejects stale command, environment bytes and generation, then accepts the refreshed row")
+    }
+
+    @MainActor
+    private static func checkCLIRunFeedback() {
+        let list = ProcessListController(captureSnapshot: { _ in .empty },
+            sampleSystem: { .init(cpuPercent: nil, memoryBytes: nil, freeDiskBytes: nil, uptime: 0) })
+        list.receive(.empty)
+        list.selectTab(ProcessListController.tasksTab)
+        list.showCachedRows()
+        defer { list.stopUpdating() }
+
+        func footerContains(_ snippet: String) -> Bool {
+            list.view.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains(snippet) }
+        }
+        func report(_ taskID: String, rejection: String? = nil) {
+            let token = list.beginCLIRunRequest(for: taskID)
+            list.finishCLIRunRequest(for: taskID, token: token, rejection: rejection)
+        }
+        report("first", rejection: "Original rejection")
+        report("second", rejection: "Latest rejection")
+        precondition(footerContains("“second”. Latest rejection"), "The latest failed CLI submission identifies its task")
+        report("unrelated")
+        precondition(footerContains("Latest rejection"), "An unrelated success does not clear the currently displayed rejection")
+        report("second")
+        precondition(footerContains("Original rejection") && !footerContains("Latest rejection"),
+                     "Success clears only the matching task's rejection and reveals the other unresolved task")
+
+        for tab in [0, 1] {
+            list.selectTab(tab)
+            precondition(!footerContains("CLI run rejected"), "Process tabs never show task CLI feedback")
+        }
+        list.selectTab(ProcessListController.tasksTab)
+        list.refreshNow()
+        precondition(footerContains("Original rejection"), "A refresh retains feedback for the unresolved task")
+
+        let older = list.beginCLIRunRequest(for: "first")
+        report("first")
+        list.finishCLIRunRequest(for: "first", token: older, rejection: "Late rejection")
+        precondition(!footerContains("CLI run rejected") && footerContains("Tasks"),
+                     "Successful submission clears its error and an older response cannot restore it")
+        print("PASS: CLI feedback is scoped to Tasks and successful submissions clear only matching errors")
     }
 
     @MainActor
@@ -340,6 +405,7 @@ enum TaskUIChecks {
         defer { try? FileManager.default.removeItem(at: root) }
         try await checkLogRecovery(in: root.appendingPathComponent("log-recovery"))
         try await checkRunButtonExpectation(in: root.appendingPathComponent("clicked-run"))
+        checkCLIRunFeedback()
         try await checkTaskDateRefresh(in: root.appendingPathComponent("date-refresh"))
 
         func cache(_ view: NSView, name: String) throws {

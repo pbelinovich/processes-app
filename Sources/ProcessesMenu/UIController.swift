@@ -140,8 +140,14 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private struct TaskLogLookup: Equatable {
         let taskID: String
         let reference: TaskRowModel.LogReference
+        let readTail: Bool
     }
-    private var taskLogPreviews: [String: (reference: TaskRowModel.LogReference, preview: TaskStore.LogPreview)] = [:]
+    private struct CachedTaskLog {
+        let reference: TaskRowModel.LogReference
+        var available: Bool?
+        var completedTail: [String]?
+    }
+    private var taskLogPreviews: [String: CachedTaskLog] = [:]
     private var taskLogRead: (lookup: TaskLogLookup, work: Task<Void, Never>)?
     private let status = NSTextField(labelWithString: "Loading…")
     private let scroll = NSScrollView()
@@ -180,6 +186,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private let stopProcessTree: @Sendable ([ProcessEntry]) async -> StopResult
     private var stopTask: Task<Void, Never>?
     private var followupTask: Task<Void, Never>?
+    private var cliRunSubmissions: [String: UUID] = [:]
+    private var cliRunRejections: [(taskID: String, reason: String)] = []
     private var statusMessage: String?
     private var stopErrors: String?
     private var stoppingPIDs: Set<pid_t> = []
@@ -458,7 +466,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     /// Render synchronously from the latest snapshot before starting the next scan.
     func showCachedRows() {
         _ = view
-        if !panelIsOpen { retryTaskLogPreviews() }
+        if !panelIsOpen { revalidateTaskLogPreviews() }
         panelIsOpen = true
         refreshLoginItemState()
         refreshSleepCheckbox()
@@ -497,7 +505,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     @objc func refreshNow() {
         if panelIsOpenForTasks {
-            retryTaskLogPreviews()
+            revalidateTaskLogPreviews()
             taskPreview.refreshLookup()
             rebuildRows()
         }
@@ -709,9 +717,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         } else {
             defaultStatus = "Sessions: \(snapshot.liveSessions.count) · left behind: \(snapshot.leftoverCount) · every 3 s"
         }
-        let text = statusMessage ?? defaultStatus
+        let cliStatus = panelIsOpenForTasks ? cliRunStatus : nil
+        let text = cliStatus ?? statusMessage ?? defaultStatus
         if status.stringValue != text { status.stringValue = text }
-        let tooltip = stopErrors ?? text
+        let tooltip = cliStatus ?? stopErrors ?? text
         if status.toolTip != tooltip { status.toolTip = tooltip }
         applyRows(nextRows)
         updateTaskTicker()
@@ -1069,9 +1078,12 @@ extension ProcessListController {
         for task in tasks {
             let expanded = expandedTask == task.id
             let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded, dateContext: dateContext, command: command) { reference in
-                if let cached = taskLogPreviews[task.id], cached.reference == reference { return cached.preview }
-                lookup = TaskLogLookup(taskID: task.id, reference: reference)
-                return nil
+                let cached = taskLogPreviews[task.id].flatMap { $0.reference == reference ? $0 : nil }
+                if cached?.available == nil {
+                    lookup = TaskLogLookup(taskID: task.id, reference: reference,
+                                           readTail: reference.includeTail && cached?.completedTail == nil)
+                }
+                return cached.map { TaskStore.LogPreview(available: $0.available == true, lines: $0.completedTail ?? []) }
             }
             rows.append(.task(model, expanded))
             if expanded { rows.append(.taskDetails(model, fullTaskHistory)) }
@@ -1079,8 +1091,8 @@ extension ProcessListController {
         updateTaskLogLookup(lookup)
     }
 
-    private func retryTaskLogPreviews() {
-        taskLogPreviews = taskLogPreviews.filter { $0.value.preview.available }
+    private func revalidateTaskLogPreviews() {
+        for id in taskLogPreviews.keys { taskLogPreviews[id]?.available = nil }
         updateTaskLogLookup(nil)
     }
 
@@ -1095,11 +1107,15 @@ extension ProcessListController {
         guard let lookup, panelIsOpenForTasks, let scheduler else { return }
         let work = Task { [weak self] in
             let preview = await scheduler.previewLog(at: lookup.reference.path,
-                                                     lines: lookup.reference.includeTail ? TaskDetailsCell.tailLines : nil)
+                                                     lines: lookup.readTail ? TaskDetailsCell.tailLines : nil)
             guard let self, !Task.isCancelled, taskLogRead?.lookup == lookup else { return }
             taskLogRead = nil
             if let preview {
-                taskLogPreviews[lookup.taskID] = (lookup.reference, preview)
+                var cached = taskLogPreviews[lookup.taskID].flatMap { $0.reference == lookup.reference ? $0 : nil }
+                    ?? CachedTaskLog(reference: lookup.reference)
+                cached.available = preview.available
+                if preview.available, lookup.readTail { cached.completedTail = preview.lines }
+                taskLogPreviews[lookup.taskID] = cached
                 tasksDidChange()
             }
         }
@@ -1116,9 +1132,25 @@ extension ProcessListController {
         return "Tasks: \(scheduler.tasks.count) · enabled \(enabled) · running \(running)" + (failed > 0 ? " · failed \(failed)" : "")
     }
 
-    func reportCLIRunRejection(_ reason: String) {
-        statusMessage = "CLI run rejected. " + reason
-        if panelIsOpenForTasks { rebuildRows() }
+    private var cliRunStatus: String? {
+        guard let rejection = cliRunRejections.last else { return nil }
+        let name = scheduler?.tasks.first { $0.id == rejection.taskID }?.name ?? rejection.taskID
+        return "CLI run rejected for “\(name)”. \(rejection.reason)"
+    }
+
+    func beginCLIRunRequest(for taskID: String) -> UUID {
+        let token = UUID()
+        cliRunSubmissions[taskID] = token
+        return token
+    }
+
+    func finishCLIRunRequest(for taskID: String, token: UUID, rejection: String?) {
+        guard cliRunSubmissions[taskID] == token else { return }
+        cliRunSubmissions.removeValue(forKey: taskID)
+        let previous = cliRunRejections.firstIndex { $0.taskID == taskID }
+        if let previous { cliRunRejections.remove(at: previous) }
+        if let rejection { cliRunRejections.append((taskID, rejection)) }
+        if panelIsOpenForTasks, previous != nil || rejection != nil { rebuildRows() }
     }
 
     /// The scheduler changed (run started/finished, task edited).

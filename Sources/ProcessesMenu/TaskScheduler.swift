@@ -55,8 +55,13 @@ struct TaskRunPreview: Equatable, Sendable {
     let task: TaskDefinition
     let argv: [String]
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.task == rhs.task && lhs.argv.hasSameUTF8(as: rhs.argv)
+    }
+
     func matchesExecutionInputs(of definition: TaskDefinition) -> Bool {
-        definition.hasSameExecutionInputs(as: task) && definition.environment == task.environment
+        definition.id.hasSameUTF8(as: task.id) && definition.hasSameExecutionInputs(as: task) &&
+            definition.environment.hasSameUTF8(as: task.environment)
     }
 }
 
@@ -474,14 +479,16 @@ private final class TaskEngine: @unchecked Sendable {
                 // A crash after resume but before the start write leaves a durable PID only.
                 // A verified survivor can use this observation time without charging it for suspension.
                 let startedAt = current.startedAt ?? observedAt
-                let remaining = Double(task.timeoutMinutes) * 60 - max(0, observedAt.timeIntervalSince(startedAt))
+                let timeoutMinutes = current.launchTimeoutMinutes ?? task.timeoutMinutes
+                let remaining = Double(timeoutMinutes) * 60 - max(0, observedAt.timeIntervalSince(startedAt))
                 if let handle = launcher.adopt(pid: pid, seconds: seconds, microseconds: micro, timeout: max(0, remaining),
                                                logURL: logURL, marker: LaunchRequest.marker(taskID: task.id, runID: current.runID)) {
                     if current.startedAt == nil {
                         taskState.lastStartedAt = startedAt
                         taskState.current?.startedAt = startedAt
-                        state.tasks[task.id] = taskState
                     }
+                    taskState.current?.launchTimeoutMinutes = timeoutMinutes
+                    state.tasks[task.id] = taskState
                     running[task.id] = handle
                     watch(task.id, runID: current.runID, handle: handle)
                     continue
@@ -771,6 +778,7 @@ private final class TaskEngine: @unchecked Sendable {
                 withPID.current?.pidStartSeconds = handle.pidStartSeconds
                 withPID.current?.pidStartMicroseconds = handle.pidStartMicroseconds
                 withPID.current?.logPath = item.logURL.path
+                withPID.current?.launchTimeoutMinutes = item.task.timeoutMinutes
                 state.tasks[id] = withPID
             case .failure(let error):
                 clearPending(id)
@@ -859,6 +867,7 @@ private final class TaskEngine: @unchecked Sendable {
                 state.tasks[id]?.current?.pidStartSeconds = nil
                 state.tasks[id]?.current?.pidStartMicroseconds = nil
                 state.tasks[id]?.current?.logPath = nil
+                state.tasks[id]?.current?.launchTimeoutMinutes = nil
                 discardPreparation(item, retry: true)
                 needsReload = true
             }
