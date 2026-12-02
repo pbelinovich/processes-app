@@ -281,7 +281,7 @@ struct TaskStore: Sendable {
             if let deadline, failure == EWOULDBLOCK || failure == EINTR {
                 let remaining = ContinuousClock.now.duration(to: deadline)
                 guard remaining > .zero else { throw Failure.configLockTimedOut }
-                // flock has no timed API. Retry only on this worker during a contended edit.
+                // flock has no timed API. Poll on the worker up to the caller's deadline.
                 let pause = min(remaining, .milliseconds(20)).components
                 Thread.sleep(forTimeInterval: Double(pause.seconds) + Double(pause.attoseconds) / 1e18)
             } else if failure != EINTR {
@@ -295,6 +295,15 @@ struct TaskStore: Sendable {
     func modify(now: () -> Date = Date.init, lockTimeout: Duration? = nil,
                 _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
         try withConfigLock(timeout: lockTimeout) { try modifyLocked(now: now, change) }
+    }
+
+    /// Read and authorize suspension release under the same lock used by config writers.
+    /// The caller must finish PID persistence before entering and keep the release step short.
+    func withConfigForLaunch(lockTimeout: Duration, _ release: (TaskConfig) -> Void) throws {
+        try withConfigLock(timeout: lockTimeout) {
+            let config = try read(configURL).map(decodeConfig) ?? TaskConfig()
+            release(config)
+        }
     }
 
     private func modifyLocked(now: () -> Date, _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
