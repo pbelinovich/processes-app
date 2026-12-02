@@ -1019,7 +1019,15 @@ extension ProcessListController {
 
     private func setTask(_ id: String, enabled: Bool) {
         do { try scheduler?.setEnabled(id, enabled) }
-        catch { statusMessage = error.localizedDescription }
+        catch {
+            statusMessage = error.localizedDescription
+            // The switch changes before its action. An unchanged row diff will leave it alone.
+            if let task = scheduler?.tasks.first(where: { $0.id == id }),
+               let row = rows.firstIndex(where: { $0.identity == .task(id) }),
+               let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? TaskCell {
+                cell.toggle.state = task.enabled ? .on : .off
+            }
+        }
         rebuildRows()
     }
 

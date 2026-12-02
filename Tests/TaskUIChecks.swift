@@ -87,6 +87,7 @@ enum TaskUIChecks {
         // Interactions and states.
         let network = HeldNetwork()
         let (list, window) = try controller(dark: true, login: false, network: network)
+        let storeDirectory = root.appendingPathComponent("store-\(index)")
         layout(list, window)
         precondition(list.openAtLogin.state == .off && list.openAtLogin.title == "Open at login", "login checkbox reflects the system state")
         precondition(!list.openAtLogin.frame.intersects(list.preventSleep.frame) && list.view.bounds.contains(list.openAtLogin.frame)
@@ -210,7 +211,16 @@ enum TaskUIChecks {
         precondition(list.rows.filter { if case .task = $0 { return true }; return false }.count == 1, "search filters tasks by command")
         list.setQuery("")
         let toggleRow = taskRow(list, "report")
-        let cell = list.tableView(list.table, viewFor: nil, row: toggleRow) as! TaskCell
+        list.table.scrollRowToVisible(toggleRow)
+        let cell = list.table.view(atColumn: 0, row: toggleRow, makeIfNecessary: true) as! TaskCell
+        let lock = storeDirectory.appendingPathComponent(".tasks.lock")
+        try FileManager.default.removeItem(at: lock)
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+        cell.toggle.state = .off
+        cell.toggle.sendAction(cell.toggle.action, to: cell.toggle.target)
+        precondition(scheduler.tasks.first { $0.id == "report" }?.enabled == true && cell.toggle.state == .on,
+                     "A failed config transaction restores the displayed switch from the committed task")
+        try FileManager.default.removeItem(at: lock)
         cell.toggle.state = .off
         cell.toggle.sendAction(cell.toggle.action, to: cell.toggle.target)
         precondition(scheduler.tasks.first { $0.id == "report" }?.enabled == false && scheduler.status("report") == .disabled, "switch disables the task")
