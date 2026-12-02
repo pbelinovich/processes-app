@@ -24,6 +24,7 @@ enum AttributionChecks {
         checkRecentDetachedCodex()
         try checkSessionFileCache()
         try checkCachedRolloutReplacement()
+        try checkCodexIndexLifetime()
         try checkArchiveMissBackoff()
         checkDeepAttributionAndGroupOrder()
         checkBadgeCaptureParity()
@@ -351,6 +352,34 @@ enum AttributionChecks {
         precondition(files(after: 60)[codex]?.modifiedAt == now,
                      "Periodic rediscovery must include markers with an existing cached file")
         print("PASS: a warmed rollout cache excludes uncertain threads and discovers a newer file for a positive hit")
+    }
+
+    static func checkCodexIndexLifetime() throws {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: home) }
+        let archive = home.appendingPathComponent(".codex/sessions/2026/12/01", isDirectory: true)
+        try manager.createDirectory(at: archive, withIntermediateDirectories: true)
+        let old = archive.appendingPathComponent("rollout-old-\(codex.sessionID).jsonl")
+        try Data().write(to: old)
+        let oldTime = now.addingTimeInterval(-1_200)
+        try manager.setAttributes([.modificationDate: oldTime], ofItemAtPath: old.path)
+        let start = ContinuousClock.now
+        let codexWorker = entry(152_001, "worker", marker: codex)
+        let claudeWorker = entry(152_002, "worker", marker: claude)
+        let cache = Attribution.SessionFileCache(home: home)
+        func files(_ offset: Int, _ processes: [ProcessEntry]) -> [AgentMarker: Attribution.SessionFile] {
+            cache.files(for: processes, now: start.advanced(by: .seconds(offset)), wallTime: now)
+        }
+        precondition(files(0, [codexWorker])[codex]?.modifiedAt == oldTime)
+        precondition(files(60, [codexWorker])[codex]?.modifiedAt == oldTime)
+        precondition(files(61, [claudeWorker]).isEmpty)
+        let new = archive.appendingPathComponent("rollout-new-\(codex.sessionID).jsonl")
+        try manager.moveItem(at: old, to: new)
+        try manager.setAttributes([.modificationDate: now], ofItemAtPath: new.path)
+        precondition(files(62, [codexWorker])[codex]?.modifiedAt == now,
+                     "A new Codex capture must discover the current archive after all Codex interest was dropped")
+        print("PASS: unchanged Codex directory index retains its hit and is discarded when Codex interest ends")
     }
 
     static func checkArchiveMissBackoff() throws {

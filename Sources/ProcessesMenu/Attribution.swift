@@ -413,7 +413,7 @@ enum Attribution {
         sessionFileCache.files(for: processes, wallTime: wallTime)
     }
 
-    /// Cache paths for requested markers and recheck discovery periodically, even for known paths.
+    /// Cache paths for requested markers and recheck the Codex directory index before rediscovering.
     /// Directory changes invalidate older timestamps as evidence for stopping a daemon thread.
     final class SessionFileCache: @unchecked Sendable {
         private let home: URL
@@ -457,15 +457,31 @@ enum Attribution {
             let owned = processes.filter { $0.uid == getuid() }
             let wanted = Set(owned.compactMap { process -> AgentMarker? in
                 guard let marker = process.agentMarker, includeProjects || marker.kind == .codex,
+                      process.backgroundTaskRun == nil, !Attribution.isApplicationProcess(process),
                       !Attribution.isCodexDaemon(process) else { return nil }
                 return Attribution.sessionIdentity(marker)
             })
             lock.lock()
             defer { lock.unlock() }
-            paths = paths.filter { wanted.contains($0.key) || (!includeProjects && $0.key.kind != .codex) }
+            let hasCodexInterest = wanted.contains { $0.kind == .codex }
+            if !hasCodexInterest {
+                codexDirectories = nil
+                schedules[.codex] = nil
+            }
+            // Retain paths for every ID in the latest Codex discovery while the index is in use.
+            paths = paths.filter { marker, _ in
+                marker.kind == .codex ? hasCodexInterest : wanted.contains(marker) || !includeProjects
+            }
             guard !wanted.isEmpty else { return [:] }
 
-            var rescanned: [AgentKind: Set<String>] = [:]
+            var codexDirectoriesUnchanged: Bool?
+            func codexIndexIsCurrent() -> Bool {
+                if let unchanged = codexDirectoriesUnchanged { return unchanged }
+                let unchanged = codexDirectories?.allSatisfy { DirectoryStamp($0.key) == $0.value } ?? false
+                codexDirectoriesUnchanged = unchanged
+                return unchanged
+            }
+            var checked: [AgentKind: Set<String>] = [:]
             for (kind, directory) in [(AgentKind.codex, ".codex/sessions"), (.claude, ".claude/projects")] {
                 let markers = wanted.filter { $0.kind == kind }
                 guard !markers.isEmpty else { continue }
@@ -477,16 +493,23 @@ enum Attribution {
                     let needsNormalInterval = (kind == .codex && !knownPaths.isEmpty) || !ids.isSubset(of: previous.ids)
                     let delay = needsNormalInterval ? Self.discoveryInterval : previous.missInterval
                     guard now >= previous.attempted.advanced(by: delay) else { continue }
+                    if kind == .codex, ids.isSubset(of: previous.ids), codexIndexIsCurrent() {
+                        checked[kind] = previous.ids
+                        continue
+                    }
                 }
                 let discovery = discover(ids, kind: kind, directory: directory)
+                if kind == .codex {
+                    paths = paths.filter { $0.key.kind != .codex }
+                    codexDirectories = discovery.directories
+                    codexDirectoriesUnchanged = nil
+                }
                 for marker in markers { paths[marker] = discovery.matches[marker.sessionID] }
-                if kind == .codex { codexDirectories = discovery.directories }
-                rescanned[kind] = ids
+                checked[kind] = ids
             }
 
             var newest: [AgentMarker: (path: String, modifiedAt: Date)] = [:]
             var readable: Set<AgentMarker> = []
-            var codexDirectoriesUnchanged: Bool?
             for marker in wanted {
                 guard let candidates = paths[marker] else { continue }
                 var latest: (path: String, modifiedAt: Date)?
@@ -502,21 +525,17 @@ enum Attribution {
                     if latest.map({ $0.modifiedAt < modified }) ?? true { latest = (path, modified) }
                 }
                 guard let latest else {
-                    paths[marker] = nil
+                    if marker.kind != .codex { paths[marker] = nil }
                     continue
                 }
                 readable.insert(marker)
                 if marker.kind == .codex, wallTime.timeIntervalSince(latest.modifiedAt) > Attribution.codexIdleAge {
-                    guard allReadable else { continue }
-                    if codexDirectoriesUnchanged == nil {
-                        codexDirectoriesUnchanged = codexDirectories?.allSatisfy { DirectoryStamp($0.key) == $0.value } ?? false
-                    }
-                    guard codexDirectoriesUnchanged == true else { continue }
+                    guard allReadable, codexIndexIsCurrent() else { continue }
                 }
                 newest[marker] = latest
             }
 
-            for (kind, ids) in rescanned {
+            for (kind, ids) in checked {
                 let previousDelay = schedules[kind].flatMap { previous in
                     ids.isSubset(of: previous.ids) ? previous.missInterval : nil
                 } ?? Self.discoveryInterval
