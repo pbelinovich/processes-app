@@ -772,6 +772,8 @@ private final class TaskEngine: @unchecked Sendable {
                 let batch = staged
                 let deadline = ContinuousClock.now.advanced(by: editLockTimeout)
                 enqueue { $0.release(batch, deadline: deadline) }
+                // The claim is already visible. Publish the ready batch when release or failure changes its status.
+                if failed.isEmpty { return }
             }
         } else {
             let message = warning ?? "Could not save the process identity."
