@@ -140,8 +140,14 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private struct TaskLogLookup: Equatable {
         let taskID: String
         let reference: TaskRowModel.LogReference
+        let readTail: Bool
     }
-    private var taskLogPreviews: [String: (reference: TaskRowModel.LogReference, preview: TaskStore.LogPreview)] = [:]
+    private struct CachedTaskLog {
+        let reference: TaskRowModel.LogReference
+        var available: Bool?
+        var completedTail: [String]?
+    }
+    private var taskLogPreviews: [String: CachedTaskLog] = [:]
     private var taskLogRead: (lookup: TaskLogLookup, work: Task<Void, Never>)?
     private let status = NSTextField(labelWithString: "Loading…")
     private let scroll = NSScrollView()
@@ -458,7 +464,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     /// Render synchronously from the latest snapshot before starting the next scan.
     func showCachedRows() {
         _ = view
-        if !panelIsOpen { retryTaskLogPreviews() }
+        if !panelIsOpen { revalidateTaskLogPreviews() }
         panelIsOpen = true
         refreshLoginItemState()
         refreshSleepCheckbox()
@@ -497,7 +503,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     @objc func refreshNow() {
         if panelIsOpenForTasks {
-            retryTaskLogPreviews()
+            revalidateTaskLogPreviews()
             taskPreview.refreshLookup()
             rebuildRows()
         }
@@ -1069,9 +1075,12 @@ extension ProcessListController {
         for task in tasks {
             let expanded = expandedTask == task.id
             let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded, dateContext: dateContext, command: command) { reference in
-                if let cached = taskLogPreviews[task.id], cached.reference == reference { return cached.preview }
-                lookup = TaskLogLookup(taskID: task.id, reference: reference)
-                return nil
+                let cached = taskLogPreviews[task.id].flatMap { $0.reference == reference ? $0 : nil }
+                if cached?.available == nil {
+                    lookup = TaskLogLookup(taskID: task.id, reference: reference,
+                                           readTail: reference.includeTail && cached?.completedTail == nil)
+                }
+                return cached.map { TaskStore.LogPreview(available: $0.available == true, lines: $0.completedTail ?? []) }
             }
             rows.append(.task(model, expanded))
             if expanded { rows.append(.taskDetails(model, fullTaskHistory)) }
@@ -1079,8 +1088,8 @@ extension ProcessListController {
         updateTaskLogLookup(lookup)
     }
 
-    private func retryTaskLogPreviews() {
-        taskLogPreviews = taskLogPreviews.filter { $0.value.preview.available }
+    private func revalidateTaskLogPreviews() {
+        for id in taskLogPreviews.keys { taskLogPreviews[id]?.available = nil }
         updateTaskLogLookup(nil)
     }
 
@@ -1095,11 +1104,15 @@ extension ProcessListController {
         guard let lookup, panelIsOpenForTasks, let scheduler else { return }
         let work = Task { [weak self] in
             let preview = await scheduler.previewLog(at: lookup.reference.path,
-                                                     lines: lookup.reference.includeTail ? TaskDetailsCell.tailLines : nil)
+                                                     lines: lookup.readTail ? TaskDetailsCell.tailLines : nil)
             guard let self, !Task.isCancelled, taskLogRead?.lookup == lookup else { return }
             taskLogRead = nil
             if let preview {
-                taskLogPreviews[lookup.taskID] = (lookup.reference, preview)
+                var cached = taskLogPreviews[lookup.taskID].flatMap { $0.reference == lookup.reference ? $0 : nil }
+                    ?? CachedTaskLog(reference: lookup.reference)
+                cached.available = preview.available
+                if preview.available, lookup.readTail { cached.completedTail = preview.lines }
+                taskLogPreviews[lookup.taskID] = cached
                 tasksDidChange()
             }
         }

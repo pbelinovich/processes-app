@@ -155,6 +155,10 @@ struct TaskRowModel: Equatable {
         let runID: String
         let path: String
         let includeTail: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.runID == rhs.runID && lhs.path.hasSameUTF8(as: rhs.path) && lhs.includeTail == rhs.includeTail
+        }
     }
 
     let task: TaskDefinition

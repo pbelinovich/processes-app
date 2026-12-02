@@ -213,24 +213,34 @@ enum TaskUIChecks {
             await list.waitForTaskLogPreview()
             precondition(!logState().available, "Ordinary row changes retain an unavailable preview")
 
-            if reopen {
-                list.stopUpdating()
-                list.showCachedRows()
-            } else {
-                list.refreshNow()
+            func revalidate() async {
+                if reopen {
+                    list.stopUpdating()
+                    list.showCachedRows()
+                } else {
+                    list.refreshNow()
+                }
+                await list.waitForTaskLogPreview()
             }
-            await list.waitForTaskLogPreview()
+            await revalidate()
             let recovered = logState()
             precondition(recovered.available && !recovered.tail.isEmpty && recovered.controlsEnabled,
                          "Refresh and reopening independently retry unavailable logs for the same run")
+            try FileManager.default.moveItem(at: log, to: temporarilyMoved)
+            list.tasksDidChange()
+            precondition(logState().available, "An ordinary row refresh uses cached availability")
+            await revalidate()
+            let removed = logState()
+            precondition(!removed.available && !removed.controlsEnabled && removed.tail == recovered.tail,
+                         "Revalidating a removed log disables both actions and retains its completed tail")
+
             try Data("different fixture output\n".utf8).write(to: log)
-            list.refreshNow()
-            list.stopUpdating()
-            list.showCachedRows()
-            await list.waitForTaskLogPreview()
-            precondition(logState().tail == recovered.tail, "Refresh and reopening retain positive completed tails")
+            await revalidate()
+            let restored = logState()
+            precondition(restored.available && restored.controlsEnabled && restored.tail == recovered.tail,
+                         "When the file returns, both actions recover and the original tail remains cached")
         }
-        print("PASS: Refresh and reopening recover unavailable run logs and preserve positive cached tails")
+        print("PASS: Refresh and reopen detect log removal and restoration, preserving completed tails")
     }
 
     @MainActor
