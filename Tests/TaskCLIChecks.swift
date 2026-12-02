@@ -140,6 +140,32 @@ enum TaskCLIChecks {
                && scheduler.tasks[0].arguments == ["CLI argument"], "saving a stale editor merges only its own changes")
         expect(cli("--enable-task", "hello").code == 0, "restore task after editor checks")
 
+        for update in [
+            #"{"id":"hello","path":"/usr/bin:/bin"}"#,
+            #"{"id":"hello","environment":{"PATH":"/bin:/usr/bin"}}"#,
+            #"{"id":"hello","workingDirectory":"\#(root.path)"}"#,
+        ] {
+            scheduler.reloadFromDisk()
+            let previewed = scheduler.tasks[0]
+            var proposed = previewed
+            proposed.arguments = ["editor argument"]
+            expect(cli("--update-task", "-", stdin: update).code == 0, "CLI updates an execution input")
+            do {
+                try scheduler.update(proposed, original: previewed)
+                fatalError("an execution input changed after the preview")
+            } catch TaskScheduler.EditError.commandConflict(let latest) {
+                expect(!latest.hasSameExecutionContext(as: previewed) && latest.arguments == previewed.arguments,
+                       "the editor receives the latest task and the conflicting save is refused")
+            }
+        }
+        scheduler.reloadFromDisk()
+        let overridden = scheduler.tasks[0]
+        var renamed = overridden
+        renamed.name = "Editor name with an unchanged effective PATH"
+        expect(cli("--update-task", "-", stdin: #"{"id":"hello","path":"/usr/local/bin:/bin"}"#).code == 0,
+               "the CLI changes the path shadowed by the environment override")
+        try scheduler.update(renamed, original: overridden)
+
         let oldTask = scheduler.tasks[0]
         validate = { candidate in
             _ = try! store.modify { $0.tasks.removeAll { $0.id == candidate.id } }

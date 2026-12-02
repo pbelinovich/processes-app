@@ -191,8 +191,14 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         return errors
     }
 
-    func hasSameCommand(as other: Self) -> Bool {
-        mode == other.mode && executable == other.executable && arguments == other.arguments && script == other.script
+    func hasSameExecutionContext(as other: Self) -> Bool {
+        expandedWorkingDirectory == other.expandedWorkingDirectory &&
+            (environment["PATH"] ?? effectivePath) == (other.environment["PATH"] ?? other.effectivePath)
+    }
+
+    func hasSameExecutionInputs(as other: Self) -> Bool {
+        mode == other.mode && executable == other.executable && arguments == other.arguments && script == other.script &&
+            hasSameExecutionContext(as: other)
     }
 
     /// Applies just the editable fields that differ from the editor's original snapshot.

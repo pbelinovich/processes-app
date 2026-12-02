@@ -322,7 +322,7 @@ final class TaskScheduler {
             case .unknownTask: "This task no longer exists."
             case .staleTask: "This task was replaced. Review the current task and try again."
             case .duplicateID: "A task with this id already exists."
-            case .commandConflict: "The command changed while the editor was open. Review the refreshed form, reapply your edits, and save again."
+            case .commandConflict: "The command changed while the editor was open (argv, PATH, or working folder). Review the refreshed form, reapply your edits, and save again."
             }
         }
     }
@@ -345,10 +345,12 @@ final class TaskScheduler {
             guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else { throw EditError.unknownTask }
             let latest = config.tasks[index]
             guard latest.creationID == original.creationID else { throw EditError.staleTask }
-            if !task.hasSameCommand(as: original), !latest.hasSameCommand(as: original), !latest.hasSameCommand(as: task) {
+            let updated = task.applyingEditorChanges(since: original, to: latest)
+            let competingEdits = !task.hasSameExecutionInputs(as: original) && !latest.hasSameExecutionInputs(as: original) &&
+                !latest.hasSameExecutionInputs(as: task)
+            guard updated.hasSameExecutionContext(as: task), !competingEdits else {
                 throw EditError.commandConflict(latest)
             }
-            let updated = task.applyingEditorChanges(since: original, to: latest)
             let mergedErrors = updated.validationErrors(checkWorkingDirectory: false)
             guard mergedErrors.isEmpty else { throw EditError.invalid(mergedErrors) }
             config.tasks[index] = updated
