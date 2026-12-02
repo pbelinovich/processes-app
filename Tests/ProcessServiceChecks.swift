@@ -78,8 +78,38 @@ enum ProcessServiceChecks {
         checkMessagingSocketParser()
         checkIncompleteArguments()
         checkEmptyArgvZero()
+        try checkExitedIdentity()
         try await checkMarkersAndStopping()
         print("PASS: RSS, parent PID, PGID, command, cwd, TCP listener, whitelist parser, self/stale identity protection, inherited marker, child-first tree stop, TERM-to-KILL escalation")
+    }
+
+    static func checkExitedIdentity() throws {
+        let executable = "/bin/sh"
+        let argv = ([executable, "-c", "kill -STOP $$"] as [String]).map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+        var child: pid_t = 0
+        precondition(posix_spawn(&child, executable, nil, nil, argv, [nil]) == 0)
+        var status: Int32 = 0
+        var waited: pid_t
+        repeat { waited = waitpid(child, &status, WUNTRACED) } while waited < 0 && errno == EINTR
+        precondition(waited == child)
+        let info = ProcessService.details(child)!
+        let entry = ProcessEntry(pid: child, name: "sh", owner: "synthetic", uid: info.pbi_uid,
+                                 startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec)
+        defer {
+            kill(child, SIGKILL)
+            while waitpid(child, nil, 0) < 0 && errno == EINTR {}
+        }
+        try ProcessService.terminate(entry, force: true)
+        var exited = siginfo_t()
+        var result: Int32
+        repeat { result = waitid(P_PID, id_t(child), &exited, WEXITED | WNOWAIT) } while result != 0 && errno == EINTR
+        precondition(result == 0 && exited.si_status == SIGKILL)
+        do {
+            try ProcessService.terminate(entry)
+            fatalError("An exited birth cannot be signaled")
+        } catch ProcessService.Failure.gone {}
+        print("PASS: an exited, unreaped child is rejected by the signal API")
     }
 
     static func checkPortProbeDeadline() async throws {

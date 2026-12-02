@@ -666,23 +666,16 @@ extension ProcessService {
             let left = depth($0), right = depth($1)
             return left == right ? $0.pid > $1.pid : left > right
         }
-        func alive(_ entry: ProcessEntry) -> Bool {
-            guard let info = details(entry.pid) else { return false }
-            return info.pbi_start_tvsec == entry.startedSeconds && info.pbi_start_tvusec == entry.startedMicroseconds &&
-                info.pbi_uid == entry.uid && info.pbi_status != UInt32(SZOMB)
-        }
         var failed: [pid_t: String] = [:]
         var pending: [ProcessEntry] = []
         var stopped: [pid_t] = []
         var killed: [pid_t] = []
         for entry in ordered {
-            guard entry.canTerminate else { failed[entry.pid] = Failure.forbidden.localizedDescription; continue }
-            guard alive(entry) else { stopped.append(entry.pid); continue }
             do { try terminate(entry); pending.append(entry) }
             catch Failure.gone { stopped.append(entry.pid) }
+            catch Failure.forbidden { failed[entry.pid] = Failure.forbidden.localizedDescription }
             catch {
-                // ESRCH can race with the identity check when a process exits on its own.
-                if !alive(entry) { stopped.append(entry.pid) }
+                if !isAlive(entry) { stopped.append(entry.pid) }
                 else { failed[entry.pid] = error.localizedDescription }
             }
         }
@@ -690,7 +683,7 @@ extension ProcessService {
         let deadline = ContinuousClock.now.advanced(by: .seconds(duration))
         while !pending.isEmpty {
             pending = pending.filter { entry in
-                if alive(entry) { return true }
+                if isAlive(entry) { return true }
                 stopped.append(entry.pid)
                 return false
             }
@@ -699,12 +692,10 @@ extension ProcessService {
             do { try await Task.sleep(for: .milliseconds(25)) } catch { break }
         }
         for entry in pending {
-            guard alive(entry) else { stopped.append(entry.pid); continue }
             do { try terminate(entry, force: true); killed.append(entry.pid) }
             catch Failure.gone { stopped.append(entry.pid) }
             catch {
-                // ESRCH can race with the identity check when a process exits on its own.
-                if !alive(entry) { stopped.append(entry.pid) }
+                if !isAlive(entry) { stopped.append(entry.pid) }
                 else { failed[entry.pid] = error.localizedDescription }
             }
         }

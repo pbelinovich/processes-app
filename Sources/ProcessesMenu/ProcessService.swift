@@ -418,14 +418,62 @@ enum ProcessService {
         return result.mapValues { $0.sorted { (Int($0) ?? 0) < (Int($1) ?? 0) } }
     }
 
-    static func terminate(_ process: ProcessEntry, force: Bool = false) throws {
-        guard process.canTerminate else { throw Failure.forbidden }
+    private typealias AuditSignal = @convention(c) (UnsafeMutablePointer<audit_token_t>, Int32) -> Int32
+
+    // This libproc entry point is absent on some supported macOS releases.
+    private static let signalWithAuditToken: AuditSignal? = {
+        guard let handle = dlopen(nil, RTLD_LAZY) else { return nil }
+        defer { dlclose(handle) }
+        guard let symbol = dlsym(handle, "proc_signal_with_audittoken") else { return nil }
+        return unsafeBitCast(symbol, to: AuditSignal.self)
+    }()
+
+    private static func auditToken(for pid: pid_t) -> audit_token_t? {
+        var task: mach_port_name_t = 0
+        guard task_name_for_pid(mach_task_self_, pid, &task) == KERN_SUCCESS, task != 0 else { return nil }
+        defer { mach_port_deallocate(mach_task_self_, task) }
+        var token = audit_token_t()
+        var count = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &token) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(task, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? token : nil
+    }
+
+    static func isAlive(_ process: ProcessEntry) -> Bool {
         guard let current = details(process.pid),
               current.pbi_start_tvsec == process.startedSeconds,
               current.pbi_start_tvusec == process.startedMicroseconds,
-              current.pbi_uid == process.uid else { throw Failure.gone }
-        guard kill(process.pid, force ? SIGKILL : SIGTERM) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+              current.pbi_uid == process.uid else { return false }
+        return current.pbi_status != UInt32(SZOMB)
+    }
+
+    static func terminate(_ process: ProcessEntry, force: Bool = false) throws {
+        guard process.canTerminate else { throw Failure.forbidden }
+        let signal = force ? SIGKILL : SIGTERM
+        if let signalWithAuditToken, var token = auditToken(for: process.pid) {
+            // Acquire the token first, then confirm it still names the birth the caller selected.
+            guard isAlive(process) else { throw Failure.gone }
+            var error = signalWithAuditToken(&token, signal)
+            // An exec can change the kernel token without changing the process birth.
+            if error == ESRCH, var refreshed = auditToken(for: process.pid) {
+                guard isAlive(process) else { throw Failure.gone }
+                error = signalWithAuditToken(&refreshed, signal)
+            }
+            if error == 0 { return }
+            if error != ENOSYS && error != ENOTSUP {
+                if error == ESRCH && !isAlive(process) { throw Failure.gone }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
+            }
+        }
+        // Restricted targets and older systems may offer only a numeric PID. Check it immediately before kill.
+        guard isAlive(process) else { throw Failure.gone }
+        guard Darwin.kill(process.pid, signal) == 0 else {
+            let error = errno
+            if error == ESRCH { throw Failure.gone }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
         }
     }
 
