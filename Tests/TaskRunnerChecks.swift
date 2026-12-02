@@ -19,7 +19,7 @@ func alive(_ pid: pid_t) -> Bool {
 
 /// Starts only this check executable, without the task marker. With a group argument,
 /// the test owns the child directly and can reap it after verifying that Stop left it alone.
-private func spawnUnmarkedHold(group: pid_t? = nil) throws -> pid_t {
+private func spawnUnmarkedHold(group: pid_t? = nil, detached: Bool = false) throws -> pid_t {
     var attributes: posix_spawnattr_t?
     let initError = posix_spawnattr_init(&attributes)
     guard initError == 0 else { throw POSIXError(.init(rawValue: initError) ?? .EIO) }
@@ -28,9 +28,11 @@ private func spawnUnmarkedHold(group: pid_t? = nil) throws -> pid_t {
         let groupError = posix_spawnattr_setpgroup(&attributes, group)
         let flagError = posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP))
         guard groupError == 0 && flagError == 0 else { throw POSIXError(.EINVAL) }
+    } else if detached {
+        guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID)) == 0 else { throw POSIXError(.EINVAL) }
     }
     let executable = CommandLine.arguments[0]
-    let args = [strdup(executable), strdup("--hold-for-adoption"), nil]
+    let args = [strdup(executable), strdup(detached ? "--hold-detached" : "--hold-for-adoption"), nil]
     defer { args.forEach { free($0) } }
     var child: pid_t = 0
     let result = posix_spawn(&child, executable, nil, &attributes, args, [nil])
@@ -53,13 +55,18 @@ enum TaskRunnerChecks {
             sleep(8)
             return
         }
-        if CommandLine.arguments.count == 5 && CommandLine.arguments[1] == "--spawn-unmarked-after-leader" {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--hold-detached"]) {
+            sleep(2)
+            return
+        }
+        let lateChildModes = ["--spawn-unmarked-after-leader", "--spawn-detached-after-leader"]
+        if CommandLine.arguments.count == 5 && lateChildModes.contains(CommandLine.arguments[1]) {
             let leader = pid_t(CommandLine.arguments[2])!
             let childFile = URL(fileURLWithPath: CommandLine.arguments[3])
             let ready = URL(fileURLWithPath: CommandLine.arguments[4])
             try Data().write(to: ready)
             try await waitForFixture { getppid() != leader }
-            let child = try spawnUnmarkedHold()
+            let child = try spawnUnmarkedHold(detached: CommandLine.arguments[1] == "--spawn-detached-after-leader")
             try Data(String(child).utf8).write(to: childFile, options: .atomic)
             while waitpid(child, nil, 0) < 0 && errno == EINTR {}
             return
@@ -312,23 +319,25 @@ enum TaskRunnerChecks {
                 if stopByUser { recovered.stop() }
                 let recoveredOutcome = await recovered.waitForExit()
                 let child = pid_t((try String(contentsOf: childFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines))!
-                expect(recoveredOutcome.status == (stopByUser ? .stopped : .timedOut) && !alive(child),
-                       "adopted termination waits for the late group child: \(recoveredOutcome)")
+                expect(recoveredOutcome.status == .interrupted && !alive(child)
+                       && recoveredOutcome.summary?.contains(stopByUser ? "Stop requested" : "Timeout reached") == true
+                       && recoveredOutcome.summary?.contains("Detached descendants could not be ruled out") == true,
+                       "adopted termination waits for the late group child and reports the scope: \(recoveredOutcome)")
                 expect(ContinuousClock.now - began >= .milliseconds(190) && recovered.endedAt == recoveredOutcome.endedAt,
                        "the leader exit is recorded separately from the grace period")
             }
 
-
-            // An unmarked process born after the original leader exits is still
-            // safe to stop if its own parent is a retained, verified descendant.
-            do {
-                let childFile = work.appendingPathComponent("unmarked-descendant.pid")
-                let ready = work.appendingPathComponent("unmarked-parent-ready")
+            // A late unmarked child can be verified through its retained parent
+            // only when the child is observed. A new session can escape sampling.
+            for detached in [false, true] {
+                let childFile = work.appendingPathComponent("unmarked-descendant-\(detached).pid")
+                let ready = work.appendingPathComponent("unmarked-parent-ready-\(detached)")
+                let mode = detached ? "--spawn-detached-after-leader" : "--spawn-unmarked-after-leader"
                 let command = request(["/bin/sh", "-c", """
                     trap 'exit 0' TERM
-                    (trap '' TERM; exec "$1" --spawn-unmarked-after-leader "$$" "$2" "$3") </dev/null >/dev/null 2>&1 &
+                    (trap '' TERM; exec "$1" "$4" "$$" "$2" "$3") </dev/null >/dev/null 2>&1 &
                     i=0; while [ "$i" -lt 60 ]; do /bin/sleep 0.05; i=$((i+1)); done
-                    """, "fixture", CommandLine.arguments[0], childFile.path, ready.path])
+                    """, "fixture", CommandLine.arguments[0], childFile.path, ready.path, mode])
                 let root = try start(command)
                 defer { root.stop() }
                 try await waitForFixture { FileManager.default.fileExists(atPath: ready.path) }
@@ -341,7 +350,14 @@ enum TaskRunnerChecks {
                 expect(alive(child) && ProcessService.processArguments(child, capacity: ProcessService.argumentBufferCapacity()).taskRun == nil,
                        "the late fixture child has no readable marker")
                 let result = await recovered.waitForExit()
-                expect(result.status == .stopped && !alive(child), "a verified parent proves ownership of the unmarked child")
+                expect(result.status == .interrupted && result.summary?.contains("Detached descendants could not be ruled out") == true,
+                       "adopted cleanup reports the scope when the observed processes exit")
+                if detached {
+                    expect(alive(child) && ProcessService.details(child)?.pbi_pgid == UInt32(child),
+                           "the unobserved new-session child outlives scoped cleanup")
+                } else {
+                    expect(!alive(child), "a verified parent proves ownership of the observed unmarked child")
+                }
             }
 
             // A still-live original member alone cannot authorize signals to a
@@ -413,15 +429,33 @@ enum TaskRunnerChecks {
 
         // Suspended start: nothing runs before resume(), and aborting the owned child never resumes it.
         let marker = work.appendingPathComponent("ran-\(UUID().uuidString)").path
-        let neverStarted = try launcher.launch(request(["/usr/bin/touch", marker], timeout: 0.05))
+        let abortedRequest = request(["/usr/bin/touch", marker], timeout: 0.05)
+        let neverStarted = try launcher.launch(abortedRequest)
         try await Task.sleep(nanoseconds: 150_000_000)
         neverStarted.abortBeforeResume()
         expect(!alive(neverStarted.pid) && !FileManager.default.fileExists(atPath: marker),
                "aborting before resume kills and reaps without executing the command, even after its timeout")
         _ = await neverStarted.waitForExit()
+        expect(log(abortedRequest).contains(" before resume:"), "an aborted child has no execution duration")
         let resumedRequest = request(["/usr/bin/touch", marker])
-        _ = await (try start(resumedRequest)).waitForExit()
+        let delayed = try launcher.launch(resumedRequest)
+        let beforeSuspension = Date()
+        try await Task.sleep(for: .seconds(1))
+        let beforeResume = Date()
+        delayed.resume()
+        let afterResume = Date()
+        let resumedOutcome = await delayed.waitForExit()
         expect(FileManager.default.fileExists(atPath: marker), "resume() lets it run")
+        let runLog = log(resumedRequest)
+        expect(runLog.contains("# preparing ") && !runLog.contains("# started "), "the header describes preparation")
+        let footer = runLog.split(whereSeparator: \.isNewline).last { $0.hasPrefix("# finished ") }!
+        let fields = footer.split(separator: " ")
+        let seconds = Double(fields[fields.firstIndex(of: "after")! + 1])!
+        let exit = resumedOutcome.endedAt!
+        expect(beforeResume.timeIntervalSince(beforeSuspension) >= 0.8
+               && seconds >= max(0, exit.timeIntervalSince(afterResume)) - 0.051
+               && seconds <= max(0, exit.timeIntervalSince(beforeResume)) + 0.051,
+               "footer duration excludes suspended time and matches the release-to-exit interval")
         let selfStopped = try start(request(["/bin/sh", "-c", "echo ran > self-stopped; kill -STOP $$; /bin/sleep 0.1"]))
         for _ in 0..<100 where ProcessService.details(selfStopped.pid)?.pbi_status != UInt32(SSTOP) {
             try await Task.sleep(nanoseconds: 10_000_000)

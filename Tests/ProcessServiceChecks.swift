@@ -122,6 +122,28 @@ enum ProcessServiceChecks {
             let mismatched = observed(before: before, after: after)
             precondition(Attribution.grouped(mismatched).map(\.id) == [parent.pid, child.pid])
         }
+        var ordinary = info(child)
+        ordinary.pbi_ppid = UInt32(parent.pid)
+        var traced = ordinary
+        traced.pbi_flags = UInt32(PROC_FLAG_TRACED)
+        var changedParent = ordinary
+        changedParent.pbi_ppid = 1
+        func withChildSamples(_ earlier: proc_bsdinfo?, _ current: proc_bsdinfo) -> [ProcessEntry] {
+            var tracee = child
+            tracee.parentObservation = ProcessService.parentEvidence(in: current, comparedTo: earlier)
+            return ProcessService.verifyParentObservations([parent, tracee], before: [parent.pid: stable]) {
+                $0 == parent.pid ? stable : nil
+            }
+        }
+        for (earlier, current) in [(ordinary, traced), (traced, ordinary), (changedParent, ordinary)] {
+            let uncertain = withChildSamples(earlier, current)
+            precondition(uncertain[1].parentPID == parent.pid, "the displayed PPID remains available")
+            precondition(Attribution.grouped(uncertain).map(\.id) == [parent.pid, child.pid],
+                         "a traced or changing PPID cannot establish ownership")
+        }
+        let ordinaryEntries = withChildSamples(ordinary, ordinary)
+        precondition(Attribution.grouped(ordinaryEntries).map { $0.tree.map(\.pid) } == [[parent.pid, child.pid]],
+                     "an ordinary verified parent relationship still works across clock rollback")
         // The same verified child observation cannot be paired with a replacement in a later input.
         let replacement = ProcessEntry(pid: parent.pid, name: parent.name, owner: parent.owner, uid: owner,
                                        startedSeconds: 7_000, startedMicroseconds: 10, listeningPorts: ["8081"])

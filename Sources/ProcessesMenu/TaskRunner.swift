@@ -239,7 +239,6 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     private let log: TaskLogWriter
     private let grace: TimeInterval
     private let timeout: TimeInterval
-    private let started = Date()
     private let lock = NSLock()
     private let leaderReaped = DispatchGroup()
     private let escalation = DispatchGroup()
@@ -251,7 +250,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
     private var stopping = false
     private var escalated = false
-    private var resumed = false
+    private var resumedAt: Date?
 
     private init(pid: pid_t, log: TaskLogWriter, grace: TimeInterval, timeout: TimeInterval) {
         self.pid = pid
@@ -273,7 +272,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         do { log = try TaskLogWriter(url: request.logURL, limit: request.maxLogBytes) }
         catch { throw LaunchFailure(message: "Could not create the log: \(error.localizedDescription)") }
         log.note("Processes task “\(request.name)”, run \(request.runID)")
-        log.note("started \(TaskLogWriter.timestamp())")
+        log.note("preparing \(TaskLogWriter.timestamp())")
         log.note("command: " + request.argv.map(Self.quoted).joined(separator: " "))
         log.note("folder: \(request.workingDirectory)")
         request.notes.forEach { log.note($0) }
@@ -464,6 +463,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         lock.lock()
         let reason = self.reason
         let endedAt = exitTime
+        let resumedAt = self.resumedAt
         lock.unlock()
         var result: RunOutcome
         let exited = status.map { $0 & 0x7f == 0 } == true
@@ -477,9 +477,15 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         }
         if exited { result.exitCode = code } else { result.signal = signal }
         result.endedAt = endedAt
-        let duration = (endedAt ?? Date()).timeIntervalSince(started)
+        let timing: String
+        if let resumedAt {
+            let duration = min(RunRecord.maxDuration, max(0, (endedAt ?? Date()).timeIntervalSince(resumedAt)))
+            timing = " after \(String(format: "%.1f", duration)) s"
+        } else {
+            timing = " before resume"
+        }
         let detail = result.exitCode.map { ", exit \($0)" } ?? result.signal.map { ", signal \($0)" } ?? ", exit code unknown"
-        log.footer("finished \(TaskLogWriter.timestamp()) after \(String(format: "%.1f", duration)) s: \(result.status.rawValue)"
+        log.footer("finished \(TaskLogWriter.timestamp())\(timing): \(result.status.rawValue)"
                  + detail)
         log.close()
         result.summary = log.summary(addingFailureTo: log.statusLine)
@@ -500,8 +506,8 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
 
     func resume() {
         lock.lock(); defer { lock.unlock() }
-        guard !reaped, !resumed else { return }
-        resumed = true
+        guard !reaped, resumedAt == nil else { return }
+        resumedAt = Date()
         kill(pid, SIGCONT)
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
             self?.terminate(reason: .timedOut)
@@ -510,7 +516,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
 
     func abortBeforeResume() {
         lock.lock()
-        guard !resumed else { lock.unlock(); return }
+        guard resumedAt == nil else { lock.unlock(); return }
         if !reaped { kill(pid, SIGKILL) }
         lock.unlock()
         leaderReaped.wait()
@@ -520,7 +526,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
 
     private func terminate(reason: RunStatus) {
         lock.lock()
-        guard resumed, !reaped, !stopping, ProcessService.details(pid)?.pbi_status != UInt32(SZOMB) else {
+        guard resumedAt != nil, !reaped, !stopping, ProcessService.details(pid)?.pbi_status != UInt32(SZOMB) else {
             lock.unlock()
             return
         }
@@ -705,8 +711,14 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         while true {
             let observation = observeCleanup(known: &known, possible: &possible, markerBuffer: &markerBuffer)
             if observation.verified.isEmpty && observation.uncertain.isEmpty && observation.groupReadable {
-                return leaderWasPresent || deliveredSignal ? RunOutcome(status: reason)
-                    : RunOutcome(status: .interrupted, summary: "The task exited before its cleanup could be verified.")
+                guard leaderWasPresent || deliveredSignal else {
+                    return RunOutcome(status: .interrupted, summary: "The task exited before its cleanup could be verified.")
+                }
+                let trigger = reason == .timedOut ? "Timeout reached." : "Stop requested."
+                let scope = group == nil ? "The leader and observed task processes exited."
+                    : "The leader and observed task processes exited. No live members were found in the sampled process group."
+                return RunOutcome(status: .interrupted,
+                                  summary: "\(trigger) \(scope) Detached descendants could not be ruled out. Check All processes.")
             }
             let now = ContinuousClock.now
             if let forceDeadline, now >= forceDeadline {
@@ -805,8 +817,9 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
 
     private func hasVerifiedParent(_ process: ProcessEntry, info: proc_bsdinfo,
                                    observedParents: [pid_t: ProcessEntry]) -> Bool {
-        guard info.pbi_flags & UInt32(PROC_FLAG_TRACED) == 0,
-              let parent = observedParents[process.parentPID], parent.uid == process.uid,
+        guard let parent = observedParents[process.parentPID], parent.uid == process.uid,
+              let child = ProcessService.details(process.pid),
+              case .notSampled = ProcessService.parentEvidence(in: child, comparedTo: info),
               let current = ProcessService.details(parent.pid) else { return false }
         return matches(parent, current)
     }
