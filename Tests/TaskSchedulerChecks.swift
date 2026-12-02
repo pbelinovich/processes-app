@@ -91,7 +91,7 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
         var failLaunch = false
         var suspendedPIDs: Set<pid_t> = []
         var adoptable: FakeRun?
-        var afterSpawn: (@Sendable () throws -> Void)?
+        var afterSpawn: (@Sendable (LaunchRequest) throws -> Void)?
         var onResume: (@Sendable (pid_t) -> Void)?
     }
 
@@ -115,7 +115,7 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
         get { lock.withLock { settings.adoptable } }
         set { lock.withLock { settings.adoptable = newValue } }
     }
-    var afterSpawn: (@Sendable () throws -> Void)? {
+    var afterSpawn: (@Sendable (LaunchRequest) throws -> Void)? {
         get { lock.withLock { settings.afterSpawn } }
         set { lock.withLock { settings.afterSpawn = newValue } }
     }
@@ -133,7 +133,7 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
             handles.append(run)
             return (run, settings.afterSpawn)
         }
-        try afterSpawn?()
+        try afterSpawn?(request)
         return run
     }
     func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)? {
@@ -886,7 +886,7 @@ enum TaskSchedulerChecks {
                 try FileManager.default.removeItem(at: store.stateURL)
                 try FileManager.default.createDirectory(at: store.stateURL, withIntermediateDirectories: false)
             }
-            if failClaim { try blockSave() } else { launcher.afterSpawn = blockSave }
+            if failClaim { try blockSave() } else { launcher.afterSpawn = { _ in try blockSave() } }
             try await scheduler.runNow(job.id)
             await settle()
             expect(history(scheduler, job.id).last?.status == .launchFailed && scheduler.runtime(job.id)?.current == nil,
@@ -987,7 +987,7 @@ enum TaskSchedulerChecks {
             let job = task("Stalled working folder", .interval(minutes: 5))
             try await scheduler.add(job)
             let probe = DispatchSemaphore(value: 0)
-            launcher.afterSpawn = {
+            launcher.afterSpawn = { _ in
                 expect(!Thread.isMainThread, "working-folder probe must run off the main thread")
                 _ = probe.wait(timeout: .now() + .seconds(2))
             }
@@ -1028,15 +1028,15 @@ enum TaskSchedulerChecks {
                                           saveState: { try writes.save($0, $1) })
             await scheduler.start()
             writes.reset()
-            launcher.afterSpawn = {
-                let claimWrite = writes.writes.last
+            launcher.afterSpawn = { _ in
+                let claimWrite = writes.writes.first
                 expect(claimWrite?.claims == 50 && claimWrite?.pids.isEmpty == true,
                        "all 50 claims are durable before any child is prepared")
             }
             launcher.onResume = { pid in
                 let identityWrite = writes.writes.last
-                expect(identityWrite?.claims == 50 && identityWrite?.pids.count == 50 && identityWrite?.pids.contains(pid) == true,
-                       "all process identities are durable before the first resume")
+                expect(identityWrite?.claims == 50 && identityWrite?.pids.contains(pid) == true,
+                       "each process identity is durable when its own ready batch resumes")
             }
 
             clock.now += 300
@@ -1055,33 +1055,73 @@ enum TaskSchedulerChecks {
             expect(launcher.runs.count == 50 && launcher.runs.allSatisfy(\.resumed) && active.count == 50
                    && active.allSatisfy { $0.pid != nil && $0.pidStartSeconds == 1_000 && $0.pidStartMicroseconds == 7 },
                    "all 50 children resume with their exact process identity persisted")
-            expect(writes.writes.count == 2, "50 simultaneous launches use one claim and one PID write")
+            let launchWrites = writes.writes.count
+            expect(launchWrites >= 2 && launchWrites < 51, "50 simultaneous launches use one claim and coalesced PID writes")
             for run in launcher.runs { run.finish(RunOutcome(status: .succeeded, endedAt: clock.now)) }
             await scheduler.waitUntilIdle()
             let final = try store.loadState().file
-            let resultWrites = writes.writes.count - 2
+            let resultWrites = writes.writes.count - launchWrites
             expect(resultWrites >= 1 && resultWrites < 50 && final.tasks.values.allSatisfy { $0.current == nil },
                    "all completions are persisted with fewer than one write per result")
-            print("TASK-BATCH 50 runs: main actor woke in \(wake); 1 claim, 1 PID, \(resultWrites) result writes")
+            print("TASK-BATCH 50 runs: main actor woke in \(wake); 1 claim, \(launchWrites - 1) PID, \(resultWrites) result writes")
         }
 
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
             let scheduler = await makeScheduler(store, launcher, clock)
+            launcher.auto = nil
             let job = task("Stop during preparation", .interval(minutes: 5))
+            let independent = task("Ready during blocked preparation", .interval(minutes: 5))
             try await scheduler.add(job)
+            try await scheduler.add(independent)
             let gate = DispatchSemaphore(value: 0)
-            launcher.afterSpawn = { _ = gate.wait(timeout: .now() + .seconds(2)) }
-            try await scheduler.runNow(job.id)
-            for _ in 0..<100 where launcher.requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
-            expect(launcher.requests.count == 1, "the child was prepared while still suspended")
-            let stop = Task { try await scheduler.stop(job.id) }
-            try await Task.sleep(for: .milliseconds(70))
+            let blockedID = job.id
+            launcher.afterSpawn = { request in
+                if request.taskID == blockedID {
+                    expect(gate.wait(timeout: .now() + .seconds(10)) == .success, "the launch fixture was released")
+                }
+            }
+            clock.now += 300
+            await scheduler.evaluate()
+            try await waitFor("the ready child can resume while the other probe is still blocked") {
+                launcher.requests.count == 2 && scheduler.runtime(independent.id)?.current?.startedAt != nil
+            }
+            let blockedIndex = launcher.requests.firstIndex { $0.taskID == blockedID }!
+            let readyIndex = launcher.requests.firstIndex { $0.taskID == independent.id }!
+            let blocked = launcher.runs[blockedIndex]
+            expect(!blocked.resumed && !blocked.aborted, "the blocked child is still suspended")
+            try await scheduler.stop(job.id)
+            let disk = try store.loadState().file
+            expect(disk.tasks[job.id]?.current == nil && disk.tasks[job.id]?.lastAttempt?.status == .stopped,
+                   "Stop commits cancellation while launch preparation is blocked")
+            launcher.runs[readyIndex].finish(RunOutcome(status: .succeeded, endedAt: clock.now))
+            try await waitFor("the unrelated completion commits while the probe remains blocked") {
+                history(scheduler, independent.id).last?.status == .succeeded
+            }
             gate.signal()
-            try await stop.value
             await scheduler.waitUntilIdle()
-            expect(launcher.runs[0].aborted && !launcher.runs[0].resumed && history(scheduler, job.id).last?.status == .stopped,
-                   "a Stop queued during a blocked launch aborts the suspended child before it can run")
+            expect(blocked.aborted && !blocked.resumed && history(scheduler, job.id).last?.status == .stopped,
+                   "a cancelled suspended child is reaped without resuming")
+            print("TASK-R4-1 blocked launch: independent resume, completion and Stop committed before the probe returned")
+        }
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let jobs = (1...6).map { task("Bounded launch \($0)", .interval(minutes: 5)) }
+            try store.save(TaskConfig(tasks: jobs))
+            let scheduler = await makeScheduler(store, launcher, clock)
+            let gate = DispatchSemaphore(value: 0)
+            launcher.afterSpawn = { _ in
+                expect(gate.wait(timeout: .now() + .seconds(10)) == .success, "the bounded launch fixture was released")
+            }
+            clock.now += 300
+            await scheduler.evaluate()
+            try await waitFor("four launch workers reach the fixture") { launcher.requests.count >= 4 }
+            await settle()
+            expect(launcher.requests.count == 4, "blocked preparations consume at most four worker slots")
+            for _ in jobs { gate.signal() }
+            await scheduler.waitUntilIdle()
+            expect(launcher.runs.count == jobs.count && launcher.runs.allSatisfy(\.resumed), "all queued tasks proceed after capacity opens")
         }
 
         do {

@@ -187,9 +187,9 @@ final class TaskScheduler {
     /// For checks: waits for pending launches and runs and applies the final committed snapshot.
     func waitUntilIdle() async {
         while true {
-            let current = await engine.submit { $0.snapshot }
+            let (current, preparing) = await engine.submit { ($0.snapshot, $0.hasLaunchWork) }
             apply(current)
-            if current.pending.isEmpty && current.running.isEmpty { return }
+            if current.pending.isEmpty && current.running.isEmpty && !preparing { return }
             try? await Task.sleep(for: .milliseconds(20))
         }
     }
@@ -285,6 +285,8 @@ private final class TaskLogPreviewReader {
 /// Async network and process waits post replies to that queue with their captured run ID.
 private final class TaskEngine: @unchecked Sendable {
     private let executor = TaskWorkExecutor()
+    private let launchQueue = DispatchQueue(label: "local.processes.tasks.prepare", qos: .utility, attributes: .concurrent)
+    private let launchLimit = 4
     private let store: TaskStore
     private let launcher: any TaskLauncher
     private let network: any NetworkWaiter
@@ -309,6 +311,9 @@ private final class TaskEngine: @unchecked Sendable {
     private var running: [String: any RunningTask] = [:]
     private var pending: [String: PendingLaunch] = [:]
     private var ready: [ReadyLaunch] = []
+    private var launchPumpScheduled = false
+    private var inFlightLaunches = 0
+    private var prepared: [PreparedLaunch] = []
     private var completions: [Completion] = []
     private var waitingForNetwork: Set<String> = []
     private var started = false
@@ -351,6 +356,8 @@ private final class TaskEngine: @unchecked Sendable {
                                      warning: warning, nextWake: nextWake, running: running, pending: Set(pending.keys),
                                      waitingForNetwork: waitingForNetwork)
     }
+
+    var hasLaunchWork: Bool { inFlightLaunches > 0 }
 
     // MARK: Lifecycle
 
@@ -509,6 +516,7 @@ private final class TaskEngine: @unchecked Sendable {
     }
 
     private struct PendingLaunch {
+        let cancellation = TaskWorkCancellation()
         var networkWait: Task<Void, Never>?
     }
 
@@ -523,6 +531,7 @@ private final class TaskEngine: @unchecked Sendable {
         let task: TaskDefinition
         let startedAt: Date
         let logURL: URL
+        let failureLogPath: String?
         let result: Result<any RunningTask, any Error>
     }
 
@@ -553,10 +562,14 @@ private final class TaskEngine: @unchecked Sendable {
     }
 
     private func queueLaunches(_ launches: [ReadyLaunch]) {
-        guard !launches.isEmpty else { return }
-        let needsFlush = ready.isEmpty
         ready.append(contentsOf: launches)
-        if needsFlush { enqueue { $0.prepareLaunches() } }
+        scheduleLaunchPump()
+    }
+
+    private func scheduleLaunchPump() {
+        guard !launchPumpScheduled, !ready.isEmpty, inFlightLaunches < launchLimit else { return }
+        launchPumpScheduled = true
+        enqueue { $0.prepareLaunches() }
     }
 
     private func isPending(_ launch: ReadyLaunch) -> Bool {
@@ -564,12 +577,12 @@ private final class TaskEngine: @unchecked Sendable {
     }
 
     private func prepareLaunches() {
-        let batch = ready
-        ready = []
+        launchPumpScheduled = false
         reloadFromDisk()
         guard configError == nil else { return }
+        let batch = ready
+        ready = []
         let tasks = Dictionary(uniqueKeysWithValues: config.tasks.map { ($0.id, $0) })
-        var prepared: [PreparedLaunch] = []
         var changedNetworkStatus = false
         for launch in batch where isPending(launch) {
             guard let task = tasks[launch.id] else { continue }
@@ -583,19 +596,32 @@ private final class TaskEngine: @unchecked Sendable {
                         worker.queueLaunches([ReadyLaunch(id: launch.id, runID: launch.runID, networkAvailable: online)])
                     }
                 }
+            } else if inFlightLaunches < launchLimit, let cancellation = pending[launch.id]?.cancellation {
+                startPreparation(launch, task: task, cancellation: cancellation)
             } else {
-                prepared.append(prepareLaunch(launch, task: task))
+                ready.append(launch)
             }
         }
         if changedNetworkStatus { notify() }
-        // Give queued Stop/edit operations a chance to cancel while the children are still suspended.
-        if !prepared.isEmpty {
-            let batch = prepared
-            enqueue { $0.commitPreparedLaunches(batch) }
+    }
+
+    private func startPreparation(_ launch: ReadyLaunch, task: TaskDefinition, cancellation: TaskWorkCancellation) {
+        inFlightLaunches += 1
+        launchQueue.async { [weak self, store, launcher, now, networkTimeout] in
+            let item = Self.prepareLaunch(launch, task: task, cancellation: cancellation, store: store,
+                                          launcher: launcher, now: now, networkTimeout: networkTimeout)
+            if let self {
+                self.enqueue { $0.receivePreparation(item) }
+            } else if let item {
+                Self.discard(item, keepLog: false)
+            }
         }
     }
 
-    private func prepareLaunch(_ launch: ReadyLaunch, task: TaskDefinition) -> PreparedLaunch {
+    private static func prepareLaunch(_ launch: ReadyLaunch, task: TaskDefinition, cancellation: TaskWorkCancellation,
+                                      store: TaskStore, launcher: any TaskLauncher, now: @Sendable () -> Date,
+                                      networkTimeout: TimeInterval) -> PreparedLaunch? {
+        guard !cancellation.isCancelled else { return nil }
         let startedAt = now()
         let logURL = store.runLogURL(taskID: task.id, creationID: task.creationID, runID: launch.runID, startedAt: startedAt)
         var request = LaunchRequest(taskID: task.id, runID: launch.runID, name: task.name, argv: task.argv(),
@@ -605,8 +631,47 @@ private final class TaskEngine: @unchecked Sendable {
         if task.needsNetwork, launch.networkAvailable == false {
             request.notes = ["no network after \(Int(networkTimeout)) s; starting anyway"]
         }
+        guard !cancellation.isCancelled else { return nil }
         let result = Result { try launcher.launch(request) }
-        return PreparedLaunch(ready: launch, task: task, startedAt: startedAt, logURL: logURL, result: result)
+        let failureLogPath: String?
+        if case .failure = result, FileManager.default.fileExists(atPath: logURL.path) { failureLogPath = logURL.path }
+        else { failureLogPath = nil }
+        return PreparedLaunch(ready: launch, task: task, startedAt: startedAt, logURL: logURL,
+                              failureLogPath: failureLogPath, result: result)
+    }
+
+    private func receivePreparation(_ item: PreparedLaunch?) {
+        guard let item else { finishPreparation(); return }
+        let needsFlush = prepared.isEmpty
+        prepared.append(item)
+        if needsFlush {
+            // Batch only results that are already arriving. Never wait for a still-blocked probe.
+            executor.queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [self] in
+                let batch = prepared
+                prepared = []
+                commitPreparedLaunches(batch)
+            }
+        }
+    }
+
+    private func finishPreparation() {
+        inFlightLaunches -= 1
+        scheduleLaunchPump()
+    }
+
+    private static func discard(_ item: PreparedLaunch, keepLog: Bool) {
+        if case .success(let handle) = item.result { handle.abortBeforeResume() }
+        if !keepLog { try? FileManager.default.removeItem(at: item.logURL) }
+    }
+
+    private func discardPreparation(_ item: PreparedLaunch, retry: Bool = false, keepLog: Bool = false) {
+        launchQueue.async { [weak self] in
+            Self.discard(item, keepLog: keepLog)
+            self?.enqueue { worker in
+                worker.finishPreparation()
+                if retry && worker.isPending(item.ready) { worker.queueLaunches([item.ready]) }
+            }
+        }
     }
 
     private func commitPreparedLaunches(_ prepared: [PreparedLaunch]) {
@@ -615,17 +680,14 @@ private final class TaskEngine: @unchecked Sendable {
         let tasks = Dictionary(uniqueKeysWithValues: config.tasks.map { ($0.id, $0) })
         var staged: [(PreparedLaunch, any RunningTask, TaskRuntimeState)] = []
         var failed: [TaskDefinition] = []
-        var retry: [ReadyLaunch] = []
         for item in prepared {
             let id = item.task.id
             let current = configError == nil && isPending(item.ready)
             if !current || tasks[id] != item.task {
-                if case .success(let handle) = item.result { handle.abortBeforeResume() }
-                try? FileManager.default.removeItem(at: item.logURL)
-                if current { retry.append(item.ready) }
+                discardPreparation(item, retry: current)
                 continue
             }
-            guard let runtime = state.tasks[id] else { continue }
+            guard let runtime = state.tasks[id] else { discardPreparation(item); continue }
             clearPending(id)
             switch item.result {
             case .success(let handle):
@@ -639,12 +701,12 @@ private final class TaskEngine: @unchecked Sendable {
                 withPID.current?.logPath = item.logURL.path
                 state.tasks[id] = withPID
             case .failure(let error):
-                let path = FileManager.default.fileExists(atPath: item.logURL.path) ? item.logURL.path : nil
-                recordLaunchFailure(id, in: runtime, at: item.startedAt, message: error.localizedDescription, logPath: path)
+                recordLaunchFailure(id, in: runtime, at: item.startedAt, message: error.localizedDescription,
+                                    logPath: item.failureLogPath)
                 failed.append(item.task)
+                finishPreparation()
             }
         }
-        queueLaunches(retry)
         guard !staged.isEmpty || !failed.isEmpty else { return }
         if persist() {
             for (item, handle, _) in staged {
@@ -652,6 +714,7 @@ private final class TaskEngine: @unchecked Sendable {
                 running[id] = handle
                 handle.resume() // all staged PIDs are durable before any child can run
                 watch(id, runID: item.ready.runID, handle: handle)
+                finishPreparation()
             }
             for (item, _, _) in staged {
                 store.pruneLogs(item.task.id, creationID: item.task.creationID, keep: [item.logURL.path])
@@ -659,7 +722,7 @@ private final class TaskEngine: @unchecked Sendable {
         } else {
             let message = warning ?? "Could not save the process identity."
             for (item, handle, beforePID) in staged {
-                handle.abortBeforeResume()
+                discardPreparation(item, keepLog: true)
                 recordLaunchFailure(item.task.id, in: beforePID, at: item.startedAt, message: message, logPath: item.logURL.path)
                 failed.append(item.task)
             }
@@ -670,7 +733,11 @@ private final class TaskEngine: @unchecked Sendable {
     }
 
     private func clearPending(_ id: String) {
-        pending.removeValue(forKey: id)?.networkWait?.cancel()
+        if let removed = pending.removeValue(forKey: id) {
+            removed.cancellation.cancel()
+            removed.networkWait?.cancel()
+            ready.removeAll { $0.id == id }
+        }
         waitingForNetwork.remove(id)
     }
 
