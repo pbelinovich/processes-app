@@ -297,12 +297,17 @@ struct TaskStore: Sendable {
         try withConfigLock(timeout: lockTimeout) { try modifyLocked(now: now, change) }
     }
 
-    /// Read and authorize suspension release under the same lock used by config writers.
+    /// Read and authorize suspension release under the config writers' lock if it is free.
     /// The caller must finish PID persistence before entering and keep the release step short.
-    func withConfigForLaunch(lockTimeout: Duration, _ release: (TaskConfig) -> Void) throws {
-        try withConfigLock(timeout: lockTimeout) {
-            let config = try read(configURL).map(decodeConfig) ?? TaskConfig()
-            release(config)
+    func tryWithConfigForLaunch(_ release: (TaskConfig) -> Void) throws -> Bool {
+        do {
+            try withConfigLock(timeout: .zero) {
+                let config = try read(configURL).map(decodeConfig) ?? TaskConfig()
+                release(config)
+            }
+            return true
+        } catch Failure.configLockTimedOut {
+            return false
         }
     }
 

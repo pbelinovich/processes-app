@@ -565,10 +565,9 @@ private final class TaskEngine: @unchecked Sendable {
         let result: Result<any RunningTask, any Error>
     }
 
-    private struct StagedLaunch {
+    private struct StagedLaunch: Sendable {
         let item: PreparedLaunch
         let handle: any RunningTask
-        let beforePID: TaskRuntimeState
     }
 
     private func claim(_ task: TaskDefinition, slot: Date?, trigger: RunTrigger) -> ReadyLaunch? {
@@ -598,12 +597,14 @@ private final class TaskEngine: @unchecked Sendable {
     }
 
     private func queueLaunches(_ launches: [ReadyLaunch]) {
+        guard !launches.isEmpty else { return }
         ready.append(contentsOf: launches)
         scheduleLaunchPump()
     }
 
     private func scheduleLaunchPump() {
-        guard !launchPumpScheduled, !ready.isEmpty, inFlightLaunches < launchLimit else { return }
+        // Classify new claims even when every preparation slot is occupied.
+        guard !launchPumpScheduled, !ready.isEmpty else { return }
         launchPumpScheduled = true
         enqueue { $0.prepareLaunches() }
     }
@@ -750,7 +751,7 @@ private final class TaskEngine: @unchecked Sendable {
             guard let runtime = state.tasks[id] else { discardPreparation(item); continue }
             switch item.result {
             case .success(let handle):
-                staged.append(StagedLaunch(item: item, handle: handle, beforePID: runtime))
+                staged.append(StagedLaunch(item: item, handle: handle))
                 var withPID = runtime
                 withPID.current?.pid = handle.pid
                 withPID.current?.pidStartSeconds = handle.pidStartSeconds
@@ -767,7 +768,13 @@ private final class TaskEngine: @unchecked Sendable {
         }
         guard !staged.isEmpty || !failed.isEmpty else { return }
         if persist() {
-            if !staged.isEmpty { release(staged) }
+            if !staged.isEmpty {
+                let batch = staged
+                let deadline = ContinuousClock.now.advanced(by: editLockTimeout)
+                enqueue { $0.release(batch, deadline: deadline) }
+                // The claim is already visible. Publish the ready batch when release or failure changes its status.
+                if failed.isEmpty { return }
+            }
         } else {
             let message = warning ?? "Could not save the process identity."
             for launch in staged { failBeforeRelease(launch, message: message) }
@@ -777,11 +784,19 @@ private final class TaskEngine: @unchecked Sendable {
         notify()
     }
 
-    private func release(_ staged: [StagedLaunch]) {
+    private func release(_ waiting: [StagedLaunch], deadline: ContinuousClock.Instant) {
+        let staged = waiting.filter { launch in
+            guard isPending(launch.item.ready) else {
+                discardPreparation(launch.item)
+                return false
+            }
+            return true
+        }
+        guard !staged.isEmpty else { return }
         let gateFailure: String?
         var starts: [String: Date] = [:]
         do {
-            try store.withConfigForLaunch(lockTimeout: editLockTimeout) { latest in
+            let acquired = try store.tryWithConfigForLaunch { latest in
                 let tasks = Dictionary(uniqueKeysWithValues: latest.tasks.map { ($0.id, $0) })
                 for launch in staged {
                     let item = launch.item
@@ -793,7 +808,17 @@ private final class TaskEngine: @unchecked Sendable {
                     starts[id] = startedAt
                 }
             }
-            gateFailure = nil
+            if acquired {
+                gateFailure = nil
+            } else if ContinuousClock.now < deadline {
+                // Yield the transaction queue so Stop and config changes can precede another attempt.
+                executor.queue.asyncAfter(deadline: .now() + .milliseconds(20)) { [self] in
+                    release(staged, deadline: deadline)
+                }
+                return
+            } else {
+                gateFailure = TaskStore.Failure.configLockTimedOut.localizedDescription
+            }
         } catch {
             gateFailure = error.localizedDescription
         }
@@ -814,7 +839,11 @@ private final class TaskEngine: @unchecked Sendable {
                 failBeforeRelease(launch, message: gateFailure)
                 needsReload = true
             } else {
-                state.tasks[id] = launch.beforePID
+                // Other transactions may have updated this runtime while the lock was held.
+                state.tasks[id]?.current?.pid = nil
+                state.tasks[id]?.current?.pidStartSeconds = nil
+                state.tasks[id]?.current?.pidStartMicroseconds = nil
+                state.tasks[id]?.current?.logPath = nil
                 discardPreparation(item, retry: true)
                 needsReload = true
             }
@@ -825,12 +854,15 @@ private final class TaskEngine: @unchecked Sendable {
         for item in released {
             store.pruneLogs(item.task.id, creationID: item.task.creationID, keep: [item.logURL.path])
         }
+        notify()
     }
 
     private func failBeforeRelease(_ launch: StagedLaunch, message: String) {
         let item = launch.item
         clearPending(item.task.id)
-        recordLaunchFailure(item.task.id, in: launch.beforePID, at: now(), message: message, logPath: item.logURL.path)
+        if let runtime = state.tasks[item.task.id] {
+            recordLaunchFailure(item.task.id, in: runtime, at: now(), message: message, logPath: item.logURL.path)
+        }
         discardPreparation(item, keepLog: true)
         store.pruneLogs(item.task.id, creationID: item.task.creationID, keep: [item.logURL.path])
     }
@@ -1084,6 +1116,8 @@ private final class TaskEngine: @unchecked Sendable {
             store.removeLogs(removed.id, creationID: removed.creationID)
         }
         evaluate(stateChanged: true)
+        // An edit can add a network requirement to a claim queued behind a full worker pool.
+        scheduleLaunchPump()
     }
 
     private func detachRun(_ id: String) {

@@ -258,6 +258,13 @@ func makeScheduler(_ store: TaskStore, _ launcher: FakeLauncher, _ clock: Clock,
     return scheduler
 }
 
+func holdConfigLock(_ store: TaskStore) -> Int32 {
+    let path = store.directory.appendingPathComponent(".tasks.lock").path
+    let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    expect(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0, "an independent owner holds the config lock")
+    return fd
+}
+
 @main
 enum TaskSchedulerChecks {
     @MainActor
@@ -1023,13 +1030,6 @@ enum TaskSchedulerChecks {
             let job = task("Contended edits", .interval(minutes: 30))
             try await scheduler.add(job)
 
-            func holdConfigLock() -> Int32 {
-                let path = store.directory.appendingPathComponent(".tasks.lock").path
-                let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-                expect(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0, "an independent owner holds the config lock")
-                return fd
-            }
-
             let edits: [(String, (TaskDefinition) async throws -> Void)] = [
                 ("setEnabled", { try await scheduler.setEnabled($0, false) }),
                 ("update", { original in
@@ -1041,7 +1041,7 @@ enum TaskSchedulerChecks {
             ]
             for (name, edit) in edits {
                 let original = scheduler.tasks[0]
-                let fd = holdConfigLock()
+                let fd = holdConfigLock(store)
                 DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(450)) { close(fd) }
                 let begin = ContinuousClock.now
                 let action = Task { try await edit(original) }
@@ -1062,7 +1062,7 @@ enum TaskSchedulerChecks {
 
             try await scheduler.add(job)
             let original = scheduler.tasks[0]
-            let locked = holdConfigLock()
+            let locked = holdConfigLock(store)
             defer { close(locked) }
             let start = ContinuousClock.now
             do {
@@ -1215,6 +1215,84 @@ enum TaskSchedulerChecks {
 
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let scheduler = await makeScheduler(store, launcher, clock)
+            let stopJob = task("Cancel at release lock", .interval(minutes: 5))
+            let peer = task("Peer at release lock", .interval(minutes: 5))
+            try await scheduler.add(stopJob)
+            try await scheduler.add(peer)
+            var lock = holdConfigLock(store)
+            defer { if lock >= 0 { close(lock) } }
+            clock.now += 300
+            await scheduler.evaluate()
+            try await waitFor("both suspended process identities are durable while the lock is held", timeout: .seconds(1)) {
+                guard let state = try? store.loadState().file else { return false }
+                return state.tasks[stopJob.id]?.current?.pid != nil && state.tasks[peer.id]?.current?.pid != nil
+            }
+            let original = scheduler.runtime(stopJob.id)!.current!.runID
+            let stop = Task { try await scheduler.stop(stopJob.id) }
+            try await waitFor("Stop records cancellation before the writer releases the lock", timeout: .seconds(1)) {
+                history(scheduler, stopJob.id).last?.status == .stopped
+            }
+            try await stop.value
+            let oldIndex = launcher.requests.firstIndex { $0.runID == original }!
+            let old = launcher.runs[oldIndex]
+            try await waitFor("the cancelled handle is reaped while the writer still holds the lock", timeout: .seconds(1)) {
+                old.aborted
+            }
+            let cancelled = try store.loadState().file.tasks[stopJob.id]
+            expect(!old.resumed && cancelled?.current == nil && cancelled?.lastAttempt?.id == original,
+                   "the suspended handle never ran and cancellation is durable")
+            try await scheduler.runNow(stopJob.id)
+            let newID = scheduler.runtime(stopJob.id)!.current!.runID
+            expect(newID != original && launcher.runs.allSatisfy { !$0.resumed },
+                   "a new claim can queue during contention without releasing the old handle or its peer")
+            close(lock)
+            lock = -1
+            await scheduler.waitUntilIdle()
+            expect(launcher.runs.count == 3 && launcher.runs.filter(\.resumed).count == 2 &&
+                   history(scheduler, stopJob.id).map(\.id) == [original, newID] &&
+                   history(scheduler, peer.id).last?.status == .succeeded,
+                   "release after contention preserves the cancelled record and runs only the live claims")
+            print("TASK-R5-1 contended gate: Stop and a new request committed while two durable PIDs awaited release")
+        }
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let scheduler = await makeScheduler(store, launcher, clock)
+            let job = task("Reconcile staged task", .interval(minutes: 5))
+            try await scheduler.add(job)
+            var lock = holdConfigLock(store)
+            defer { if lock >= 0 { close(lock) } }
+            clock.now += 300
+            await scheduler.evaluate()
+            try await waitFor("a PID is staged while the writer holds the lock", timeout: .seconds(1)) {
+                (try? store.loadState().file.tasks[job.id]?.current?.pid) != nil
+            }
+            let original = scheduler.runtime(job.id)!.current!.runID
+            clock.now += 300
+            await scheduler.evaluate()
+            let latestDue = clock.now
+            expect(history(scheduler, job.id).last?.status == .skipped,
+                   "the transaction queue accounts for an overlapping slot during release contention")
+
+            // This fixture is the writer and still holds the config lock.
+            var edited = scheduler.config
+            edited.tasks[0].arguments = ["updated after stage"]
+            try store.save(edited)
+            close(lock)
+            lock = -1
+            await scheduler.waitUntilIdle()
+            let runtime = try store.loadState().file.tasks[job.id]
+            expect(runtime?.lastDueAt == latestDue && runtime?.history.map(\.status) == [.skipped, .succeeded] &&
+                   runtime?.lastAttempt?.id == original, "restaging a stale definition keeps newer runtime changes")
+            expect(launcher.runs.count == 2 && launcher.runs[0].aborted && !launcher.runs[0].resumed &&
+                   launcher.runs[1].resumed && launcher.requests[1].argv == ["/bin/echo", "updated after stage"],
+                   "only the newest definition can resume")
+            print("TASK-R5-1 stale batch: restaging preserves the overlap committed while the lock was held")
+        }
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
             var definition = task("Started at release", .interval(minutes: 60))
             definition.timeoutMinutes = 1
             let job = definition
@@ -1331,6 +1409,54 @@ enum TaskSchedulerChecks {
             await scheduler.waitUntilIdle()
             expect(launcher.runs.count == jobs.count && launcher.runs.allSatisfy(\.resumed), "all queued tasks proceed after capacity opens")
         }
+
+        for requiresAtClaim in [true, false] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network,
+                                          now: { clock.now }, calendar: { clock.calendar })
+            await scheduler.start()
+            let blockers = (1...4).map { task("Blocked launch \($0)", .interval(minutes: 5)) }
+            let blockerIDs = Set(blockers.map(\.id))
+            for job in blockers { try await scheduler.add(job) }
+            var job = task("Wait while workers are busy", .interval(minutes: 60))
+            job.needsNetwork = requiresAtClaim
+            try await scheduler.add(job)
+            let gate = DispatchSemaphore(value: 0)
+            launcher.afterSpawn = { request in
+                if blockerIDs.contains(request.taskID) {
+                    expect(gate.wait(timeout: .now() + .seconds(10)) == .success, "the saturated launches were released")
+                }
+            }
+            clock.now += 300
+            await scheduler.evaluate()
+            try await waitFor("all four launch slots are occupied") { launcher.requests.count == 4 }
+            try await scheduler.runNow(job.id)
+            let current = try store.loadState().file.tasks[job.id]?.current
+            expect(current?.pid == nil && current != nil, "the later claim is durable before waiting")
+            if !requiresAtClaim {
+                _ = try store.modify(now: { clock.now }) { $0.tasks[$0.tasks.count - 1].needsNetwork = true }
+                await scheduler.reloadFromDisk()
+            }
+            try await waitFor("the later network wait begins with all slots still occupied") {
+                let waiting = await network.count
+                return waiting == 1 && scheduler.status(job.id) == .waitingForNetwork
+            }
+            await network.allowFirst(online: false)
+            try await waitFor("the network timeout is consumed before any slot frees") {
+                scheduler.status(job.id) != .waitingForNetwork
+            }
+            expect(launcher.requests.count == 4 && launcher.runs.allSatisfy { !$0.resumed },
+                   "the network wait did not consume another preparation slot")
+            for _ in blockers { gate.signal() }
+            await scheduler.waitUntilIdle()
+            let launched = launcher.requests.filter { $0.taskID == job.id }
+            let remainingWaits = await network.count
+            expect(launched.count == 1 && launched[0].runID == current?.runID &&
+                   launched[0].notes.first?.contains("no network") == true && remainingWaits == 0,
+                   "the same claim prepares once capacity opens without starting a second network wait")
+        }
+        print("TASK-R5-3 saturated pool: a later claim and a new network requirement both wait before any worker frees")
 
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
