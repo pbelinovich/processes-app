@@ -101,9 +101,8 @@ struct TaskStore: Sendable {
         }
     }
 
-    /// A damaged state file is backed up and replaced by an empty one: without history the scheduler
-    /// re-anchors at the current time, which can delay a run but never repeats one.
-    func loadState() throws -> (TaskStateFile, warning: String?) {
+    /// Valid runtimes and individual runs survive damage elsewhere in the snapshot.
+    func loadState(now: Date = Date()) throws -> (TaskStateFile, warning: String?) {
         let data: Data
         do {
             guard let snapshot = try read(stateURL) else { return (TaskStateFile(), nil) }
@@ -113,8 +112,85 @@ struct TaskStore: Sendable {
         }
         if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1,
            state.tasks.values.allSatisfy(\.hasValidValues) { return (state, nil) }
-        let copy = backup(data, of: stateURL)
-        return (TaskStateFile(), "state.json was damaged and was reset" + (copy.map { "; a copy is at \($0)" } ?? "") + ".")
+
+        guard let copy = backup(data, of: stateURL) else {
+            throw Failure.unreadableState("the damaged snapshot could not be backed up and verified")
+        }
+        if let envelope = try? Self.decoder.decode(StateVersion.self, from: data), envelope.version != 1 {
+            throw Failure.unreadableState("unsupported version \(envelope.version)")
+        }
+        if let recovered = try? Self.decoder.decode(RecoveredState.self, from: data) {
+            let anchor = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
+            return (TaskStateFile(tasks: recovered.tasks.compactMapValues { $0.value?.runtime(fallbackAnchor: anchor) }),
+                    "state.json was damaged. Invalid records were repaired or set aside in \(copy).")
+        }
+        return (TaskStateFile(), "state.json was damaged and was reset. A copy is at \(copy).")
+    }
+
+    private struct StateVersion: Decodable { let version: Int }
+
+    private struct RecoveredState: Decodable {
+        let tasks: [String: DecodableRecord<RecoveredRuntime>]
+
+        private enum CodingKeys: String, CodingKey { case tasks }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            tasks = try container.decode([String: DecodableRecord<RecoveredRuntime>].self, forKey: .tasks)
+        }
+    }
+
+    /// Consume a single object so a malformed field or history entry cannot fail its siblings.
+    private struct DecodableRecord<Value: Decodable>: Decodable {
+        let value: Value?
+
+        init(from decoder: Decoder) throws {
+            value = try? decoder.singleValueContainer().decode(Value.self)
+        }
+    }
+
+    private struct RecoveredRuntime: Decodable {
+        let anchor: Date?
+        let lastDueAt: Date?
+        let lastStartedAt: Date?
+        let current: CurrentRun?
+        let history: [RunRecord]
+        let scheduleRevisionID: UUID?
+        let creationID: UUID?
+
+        private enum CodingKeys: String, CodingKey {
+            case anchor, lastDueAt, lastStartedAt, current, history, scheduleRevisionID, creationID
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            func timestamp(_ key: CodingKeys) -> Date? {
+                guard let date = try? container.decode(Date.self, forKey: key), date.isTaskTimestamp else { return nil }
+                return date
+            }
+            func hasValue(_ key: CodingKeys) -> Bool {
+                container.contains(key) && (try? container.decodeNil(forKey: key)) != true
+            }
+            lastDueAt = timestamp(.lastDueAt)
+            lastStartedAt = timestamp(.lastStartedAt)
+            let claim = try? container.decode(CurrentRun.self, forKey: .current)
+            current = claim?.hasValidTimestamps == true ? claim : nil
+            // A missing watermark or claim may represent consumed slots. Do not replay those slots.
+            if (hasValue(.lastDueAt) && lastDueAt == nil) || (hasValue(.current) && current == nil) {
+                anchor = nil
+            } else {
+                anchor = timestamp(.anchor)
+            }
+            let records = try? container.decode([DecodableRecord<RunRecord>].self, forKey: .history)
+            history = Array((records ?? []).compactMap(\.value).filter(\.hasValidValues).suffix(TaskRuntimeState.historyLimit))
+            scheduleRevisionID = try? container.decode(UUID.self, forKey: .scheduleRevisionID)
+            creationID = try? container.decode(UUID.self, forKey: .creationID)
+        }
+
+        func runtime(fallbackAnchor: Date) -> TaskRuntimeState {
+            TaskRuntimeState(anchor: anchor ?? fallbackAnchor, lastDueAt: lastDueAt, lastStartedAt: lastStartedAt,
+                             current: current, history: history, scheduleRevisionID: scheduleRevisionID, creationID: creationID)
+        }
     }
 
     private func read(_ url: URL) throws -> Data? {
@@ -293,7 +369,7 @@ struct TaskStore: Sendable {
         }
         do {
             try write(data, to: copy, replaceExisting: false)
-            return copy.path
+            return (try? read(copy)) == data ? copy.path : nil
         } catch let error as POSIXError where error.code == .EEXIST {
             return (try? read(copy)) == data ? copy.path : nil
         } catch {

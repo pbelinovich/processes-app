@@ -93,7 +93,7 @@ final class TaskScheduler {
 
     private func loadState() {
         do {
-            let (loadedState, stateWarning) = try store.loadState()
+            let (loadedState, stateWarning) = try store.loadState(now: now())
             state = loadedState
             warning = stateWarning
             stateReadFailed = false

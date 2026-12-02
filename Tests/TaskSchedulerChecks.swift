@@ -445,9 +445,10 @@ enum TaskSchedulerChecks {
             scheduler.evaluate(); await settle()
             expect(scheduler.runtime(job.id)?.lastDueAt == clock.now, "old revision consumed its slot")
             clock.now = at("2026-12-01 10:05")
-            var edited = job
+            let original = scheduler.tasks[0]
+            var edited = original
             edited.schedule = .interval(minutes: 2)
-            try scheduler.update(edited, original: job)
+            try scheduler.update(edited, original: original)
             expect(scheduler.runtime(job.id)?.lastDueAt == nil && scheduler.nextWake == at("2026-12-01 10:07"),
                    "an old revision's slot does not delay the new schedule after a clock change")
         }
@@ -492,6 +493,45 @@ enum TaskSchedulerChecks {
             expect(scheduler.warning?.contains("damaged") == true && scheduler.runtime(job.id)?.history.isEmpty == true,
                    "out-of-range dates or durations are treated as damaged state")
             expect(scheduler.nextWake == clock.now.addingTimeInterval(300), "damaged state cannot re-arm a past slot")
+        }
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Partly damaged", .interval(minutes: 5))
+            let other = task("Intact", .interval(minutes: 5))
+            try store.save(TaskConfig(tasks: [job, other]))
+            let claim = CurrentRun(runID: "live", slot: nil, trigger: .manual, claimedAt: clock.now,
+                                   pid: 31_338, pidStartSeconds: 5, pidStartMicroseconds: 6)
+            let valid = RunRecord(id: "valid", trigger: .manual, startedAt: clock.now, duration: 2, status: .succeeded)
+            var invalid = valid
+            invalid.id = "invalid-duration"
+            invalid.duration = 1e25
+            let runtime = TaskRuntimeState(anchor: clock.now, current: claim, history: [valid, invalid])
+            let intact = TaskRuntimeState(anchor: clock.now, history: [valid])
+            let encoded = try TaskStore.encoder.encode(TaskStateFile(tasks: [job.id: runtime, other.id: intact]))
+            var object = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+            var tasks = object["tasks"] as! [String: Any]
+            var entry = tasks[job.id] as! [String: Any]
+            entry["history"] = (entry["history"] as! [Any]) + ["invalid record shape"]
+            tasks[job.id] = entry
+            tasks["malformed-runtime"] = "invalid runtime shape"
+            object["tasks"] = tasks
+            let damaged = try JSONSerialization.data(withJSONObject: object)
+            try store.write(damaged, to: store.stateURL)
+            let (recovered, warning) = try store.loadState(now: clock.now)
+            expect(warning != nil && recovered.tasks[job.id]?.history == [valid] && recovered.tasks[job.id]?.current == claim
+                   && recovered.tasks[other.id] == intact, "damage preserves good runs, claims and unrelated state")
+            let copy = try FileManager.default.contentsOfDirectory(at: store.directory, includingPropertiesForKeys: nil)
+                .first { $0.lastPathComponent.hasPrefix("state.json.damaged-") }!
+            try store.write(Data("incorrect backup".utf8), to: copy)
+            let scheduler = makeScheduler(store, launcher, clock)
+            let unchanged = try Data(contentsOf: store.stateURL)
+            expect(unchanged == damaged && scheduler.warning?.contains("verified") == true
+                   && scheduler.nextWake == nil && launcher.adopted.isEmpty, "an unverified backup suspends scheduling and leaves live state in place")
+            try FileManager.default.removeItem(at: copy)
+            scheduler.evaluate(retryState: true)
+            expect(launcher.adopted == [claim.pid!] && history(scheduler, other.id) == [valid],
+                   "recovery resumes only after a verified backup and uses the preserved claim")
         }
 
         // 12. Network: waits, and starts anyway after the timeout with a note.
