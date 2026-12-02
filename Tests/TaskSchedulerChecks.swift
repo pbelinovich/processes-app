@@ -535,6 +535,29 @@ enum TaskSchedulerChecks {
         }
 
         // 12. Network: waits, and starts anyway after the timeout with a note.
+        for initiallyRequired in [true, false] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
+            scheduler.start()
+            var job = task("Fresh network setting", .interval(minutes: 5))
+            job.needsNetwork = initiallyRequired
+            try scheduler.add(job)
+            _ = try store.modify(now: { clock.now }) { $0.tasks[0].needsNetwork.toggle() }
+            clock.now += 300
+            scheduler.evaluate()
+            await settle()
+            let waits = await network.count
+            expect(waits == (initiallyRequired ? 0 : 1) && launcher.requests.count == (initiallyRequired ? 1 : 0),
+                   "a due slot reconciles the latest network setting before deciding to wait")
+            if !initiallyRequired {
+                _ = try store.modify(now: { clock.now }) { $0.tasks[0].arguments = ["after wait"] }
+                await network.allowFirst()
+                await settle()
+                expect(launcher.requests.map(\.argv) == [["/bin/echo", "after wait"]],
+                       "the launch definition is checked again after the network wait")
+            }
+        }
+
         for edit in ["disable", "remove", "reschedule", "command", "manual"] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
             let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })

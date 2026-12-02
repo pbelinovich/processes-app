@@ -204,32 +204,35 @@ final class TaskScheduler {
             return
         }
         pending[task.id] = Task { [weak self] in
-            guard let self, !Task.isCancelled, state.tasks[task.id]?.current?.runID == runID else { return }
+            guard let self, let definition = reconcilePending(task.id, runID: runID) else { return }
             var notes: [String] = []
-            if task.needsNetwork {
+            if definition.needsNetwork {
                 waitingForNetwork.insert(task.id)
                 notify()
                 let online = await network.waitForNetwork(timeout: networkTimeout)
-                if !online { notes.append("no network after \(Int(networkTimeout)) s; starting anyway") }
+                // The network wait can outlast a config edit or a delayed reload notification.
+                guard let latest = reconcilePending(task.id, runID: runID) else { return }
+                if latest.needsNetwork && !online {
+                    notes.append("no network after \(Int(networkTimeout)) s; starting anyway")
+                }
             }
-            guard !Task.isCancelled, state.tasks[task.id]?.current?.runID == runID else { return }
-            // A network wait can outlast a config edit or a delayed reload notification.
-            switch store.loadConfig() {
-            case .broken(let message, let backup):
-                suspendForBrokenConfig(message: message, backup: backup)
-                return
-            case .missing:
-                apply(TaskConfig())
-                return
-            case .loaded(let latest):
-                if latest != config { apply(latest) }
-            }
-            guard !Task.isCancelled, state.tasks[task.id]?.current?.runID == runID else { return }
             waitingForNetwork.remove(task.id)
             pending[task.id] = nil
             launch(task.id, runID: runID, notes: notes)
         }
         notify()
+    }
+
+    private func reconcilePending(_ id: String, runID: String) -> TaskDefinition? {
+        guard !Task.isCancelled, state.tasks[id]?.current?.runID == runID else { return nil }
+        switch store.loadConfig() {
+        case .broken(let message, let backup): suspendForBrokenConfig(message: message, backup: backup)
+        case .missing: apply(TaskConfig())
+        case .loaded(let latest):
+            if latest != config { apply(latest) }
+        }
+        guard configError == nil, !Task.isCancelled, state.tasks[id]?.current?.runID == runID else { return nil }
+        return config.tasks.first { $0.id == id }
     }
 
     private func launch(_ id: String, runID: String, notes: [String]) {
