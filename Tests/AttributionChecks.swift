@@ -536,13 +536,14 @@ enum AttributionChecks {
         precondition(snapshot.leftoverSessions.first?.state == .unverified && snapshot.leftoverCount == 1)
         precondition(snapshot.liveSessions.isEmpty && snapshot.bulkStopSessions.isEmpty)
         precondition(Attribution.badgeSnapshot(from: inputs, now: now, sessionFiles: fresh).leftoverCount == 1)
-        precondition(Attribution.build(from: inputs, now: now, sessionFiles: old).bulkStopSessions.first?.state == .ended)
+        let stale = Attribution.build(from: inputs, now: now, sessionFiles: old)
+        precondition(stale.leftoverSessions.first?.state == .unverified && stale.bulkStopSessions.isEmpty)
         precondition(Attribution.build(from: [worker], now: now, sessionFiles: fresh).bulkStopSessions.first?.state == .ended)
         let foreignDaemon = ProcessEntry(pid: daemon.pid, name: daemon.name, owner: "synthetic",
                                          uid: getuid() + 1, startedSeconds: daemon.startedSeconds,
                                          startedMicroseconds: 0, command: daemon.command)
         precondition(Attribution.build(from: [foreignDaemon, worker], now: now, sessionFiles: fresh).bulkStopSessions.count == 1)
-        print("PASS: an unrelated daemon leaves detached Codex workers visible and protects recent ones from bulk stop")
+        print("PASS: an unrelated daemon leaves detached Codex workers visible and withholds bulk stop without verified root coverage")
     }
 
     static func checkDetachedRolloutCooldown() throws {
@@ -567,18 +568,24 @@ enum AttributionChecks {
         let after = before + [detached]
         let cache = Attribution.SessionFileCache(home: home)
         let start = ContinuousClock.now
+        let alternateArchive = home.appendingPathComponent("alternate/sessions/2026/12/02", isDirectory: true)
+        try manager.createDirectory(at: alternateArchive, withIntermediateDirectories: true)
+        let alternateRollout = alternateArchive.appendingPathComponent("rollout-fixture-\(missing.sessionID).jsonl")
+        try Data().write(to: alternateRollout)
+        try manager.setAttributes([.modificationDate: now], ofItemAtPath: alternateRollout.path)
         let initial = cache.evidence(for: before, now: start, wallTime: now)
-        precondition(initial.verifiedMissingCodexIDs == [missing.sessionID])
-        precondition(Attribution.build(from: before, now: now, evidence: initial).bulkStopSessions.count == 1)
+        precondition(initial.files[warm] != nil && initial.files[missing] == nil)
+        let missingDefault = Attribution.build(from: before, now: now, evidence: initial)
+        precondition(missingDefault.leftoverSessions.first { $0.sessionID == missing.sessionID }?.state == .unverified)
+        precondition(missingDefault.bulkStopSessions.isEmpty)
 
         try writeRollout(for: codex)
         for delay in [5, 10, 60] {
             let evidence = cache.evidence(for: after, now: start.advanced(by: .seconds(delay)), wallTime: now)
             precondition((evidence.files[codex] == nil) == (delay < 60))
-            precondition(!evidence.verifiedMissingCodexIDs.contains(codex.sessionID))
             let full = Attribution.build(from: after, now: now, evidence: evidence)
             precondition(full.leftoverSessions.first { $0.sessionID == codex.sessionID }?.state == .unverified)
-            precondition(full.bulkStopSessions.map(\.sessionID) == (delay < 60 ? [] : [missing.sessionID]))
+            precondition(full.bulkStopSessions.isEmpty)
             let badge = Attribution.build(from: after, now: now, evidence: evidence, badgeOnly: true)
             precondition(badge.leftoverCount == full.leftoverCount && badge.leftoverCount == 2)
         }

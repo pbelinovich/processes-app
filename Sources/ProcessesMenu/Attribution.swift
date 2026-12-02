@@ -23,7 +23,6 @@ enum Attribution {
 
     struct SessionFileEvidence: Sendable {
         var files: [AgentMarker: SessionFile] = [:]
-        var verifiedMissingCodexIDs: Set<String> = []
     }
 
     static func snapshot() -> AttributedSnapshot {
@@ -169,9 +168,9 @@ enum Attribution {
                     state = age.map { $0 <= codexIdleAge ? .active : .idle(seconds: Int($0)) } ?? .active
                 } else { state = .active }
             } else if let marker = identity.marker, marker.kind == .codex, !daemonPIDs.isEmpty {
-                let mayBeActive = file.map { now.timeIntervalSince($0.modifiedAt) <= codexIdleAge } ??
-                    !evidence.verifiedMissingCodexIDs.contains(marker.sessionID)
-                state = mayBeActive ? .unverified : .ended
+                // The default archive is not tied to this worker's daemon or thread.
+                // A missing or old file there cannot rule out activity in another root.
+                state = .unverified
             } else { state = .ended }
             if badgeOnly {
                 if state != .active && state != .host {
@@ -581,11 +580,7 @@ enum Attribution {
                 }
                 result[marker] = SessionFile(modifiedAt: match.modifiedAt, projectPath: project)
             }
-            let covered = schedules[.codex]?.ids ?? []
-            let missing = wanted.filter { $0.kind == .codex && covered.contains($0.sessionID) && paths[$0] == nil }
-            // A missing hit in a partial, stale or still-cooling index is indeterminate.
-            let verifiedMissing = !missing.isEmpty && codexIndexIsCurrent() ? Set(missing.map(\.sessionID)) : []
-            return SessionFileEvidence(files: result, verifiedMissingCodexIDs: verifiedMissing)
+            return SessionFileEvidence(files: result)
         }
 
         private func discover(_ wanted: Set<String>, kind: AgentKind, directory: String)
