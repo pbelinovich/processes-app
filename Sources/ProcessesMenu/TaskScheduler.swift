@@ -58,6 +58,7 @@ final class TaskScheduler {
     private(set) var configError: (message: String, backup: String?)?
     private(set) var warning: String?
     private var stateReadFailed = false
+    private var stateRecovery: TaskStore.StateRecovery = .none
     private var stateActivated = false
     private(set) var nextWake: Date?
     private var running: [String: any RunningTask] = [:]
@@ -109,9 +110,10 @@ final class TaskScheduler {
 
     private func loadState() {
         do {
-            let (loadedState, stateWarning) = try store.loadState(now: now())
-            state = loadedState
-            warning = stateWarning
+            let loaded = try store.loadState(now: now())
+            state = loaded.file
+            warning = loaded.warning
+            stateRecovery = loaded.recovery
             stateReadFailed = false
         } catch {
             warning = error.localizedDescription
@@ -126,13 +128,20 @@ final class TaskScheduler {
         store.migrateLogs(for: legacyIDs, otherIDs: ids, state: &state)
         let anchor = wholeSecond(now())
         for task in config.tasks {
+            let needsSafeAnchor = stateRecovery.needsSafeAnchor(task.id)
             if state.tasks[task.id] == nil || state.tasks[task.id]?.creationID != task.creationID {
-                state.tasks[task.id] = newRuntime(for: task, anchor: anchor)
+                state.tasks[task.id] = TaskRuntimeState(for: task, fallbackAnchor: anchor, useRevisionDate: !needsSafeAnchor)
             } else {
                 store.migrateGenerationLogs(for: task, state: &state)
-                state.tasks[task.id]?.applyScheduleRevision(of: task)
+                if needsSafeAnchor {
+                    state.tasks[task.id]?.anchor = anchor
+                    state.tasks[task.id]?.scheduleRevisionID = task.scheduleRevision?.id
+                } else {
+                    state.tasks[task.id]?.applyScheduleRevision(of: task)
+                }
             }
         }
+        stateRecovery = .none
         for id in state.tasks.keys where !ids.contains(id) { state.tasks[id] = nil }
         recover()
         persist()
@@ -441,7 +450,7 @@ final class TaskScheduler {
                 if let previous, previous.creationID != task.creationID {
                     store.removeLogs(previous.id, creationID: previous.creationID)
                 }
-                state.tasks[task.id] = newRuntime(for: task, anchor: anchor)
+                state.tasks[task.id] = TaskRuntimeState(for: task, fallbackAnchor: anchor)
                 continue
             }
             // Legacy definitions edited on disk may lack a revision.
@@ -465,10 +474,6 @@ final class TaskScheduler {
         }
         persist()
         evaluate()
-    }
-
-    private func newRuntime(for task: TaskDefinition, anchor: Date) -> TaskRuntimeState {
-        TaskRuntimeState(anchor: anchor, scheduleRevisionID: task.scheduleRevision?.id, creationID: task.creationID)
     }
 
     private func detachRun(_ id: String) {

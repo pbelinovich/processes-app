@@ -379,6 +379,13 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
     }
 }
 
+extension TaskRuntimeState {
+    init(for task: TaskDefinition, fallbackAnchor: Date, useRevisionDate: Bool = true) {
+        self.init(anchor: (useRevisionDate ? task.scheduleRevision?.effectiveAt : nil) ?? fallbackAnchor,
+                  scheduleRevisionID: task.scheduleRevision?.id, creationID: task.creationID)
+    }
+}
+
 struct TaskStateFile: Codable, Equatable, Sendable {
     var version = 1
     var tasks: [String: TaskRuntimeState] = [:]

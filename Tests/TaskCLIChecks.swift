@@ -223,7 +223,7 @@ enum TaskCLIChecks {
             // One scheduler view still owns the pending claim. The offline view
             // must check the persisted PID and birth before reporting a run.
             let job = scheduler.tasks[0]
-            let original = try store.loadState().0
+            let original = try store.loadState().file
             var snapshot = original
             let claimed = Date()
             snapshot.tasks[job.id]?.current = CurrentRun(runID: "claim", trigger: .manual, claimedAt: claimed)
@@ -252,7 +252,7 @@ enum TaskCLIChecks {
         var stateLoads = 0
         _ = try TaskCLI.list(TaskCLI.Environment(store: store)) { store in
             stateLoads += 1
-            return try store.loadState().0
+            return try store.loadState()
         }
         expect(stateLoads == 1, "all list rows share one runtime snapshot")
         expect(cli("--run-task", "hello").code == 0 && posted.items.last?.name == TaskCLI.runNotification

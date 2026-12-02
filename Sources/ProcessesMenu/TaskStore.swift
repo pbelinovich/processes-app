@@ -133,17 +133,37 @@ struct TaskStore: Sendable {
         }
     }
 
+    struct LoadedState {
+        var file: TaskStateFile
+        var warning: String? = nil
+        var recovery: StateRecovery = .none
+    }
+
+    enum StateRecovery {
+        case none
+        case records(Set<String>)
+        case wholeFile
+
+        func needsSafeAnchor(_ id: String) -> Bool {
+            switch self {
+            case .none: false
+            case .records(let ids): ids.contains(id)
+            case .wholeFile: true
+            }
+        }
+    }
+
     /// Valid runtimes and individual runs survive damage elsewhere in the snapshot.
-    func loadState(now: Date = Date()) throws -> (TaskStateFile, warning: String?) {
+    func loadState(now: Date = Date()) throws -> LoadedState {
         let data: Data
         do {
-            guard let snapshot = try read(stateURL) else { return (TaskStateFile(), nil) }
+            guard let snapshot = try read(stateURL) else { return LoadedState(file: TaskStateFile()) }
             data = snapshot
         } catch {
             throw Failure.unreadableState(error.localizedDescription)
         }
         if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1,
-           state.tasks.values.allSatisfy(\.hasValidValues) { return (state, nil) }
+           state.tasks.values.allSatisfy(\.hasValidValues) { return LoadedState(file: state) }
 
         guard let copy = backup(data, of: stateURL) else {
             throw Failure.unreadableState("the damaged snapshot could not be backed up and verified")
@@ -153,10 +173,14 @@ struct TaskStore: Sendable {
         }
         if let recovered = try? Self.decoder.decode(RecoveredState.self, from: data) {
             let anchor = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
-            return (TaskStateFile(tasks: recovered.tasks.compactMapValues { $0.value?.runtime(fallbackAnchor: anchor) }),
-                    "state.json was damaged. Invalid records were repaired or set aside in \(copy).")
+            let tasks = recovered.tasks.compactMapValues { $0.value?.runtime(fallbackAnchor: anchor) }
+            let affected = recovered.tasks.filter { $0.value.value?.needsSafeAnchor != false }
+            return LoadedState(file: TaskStateFile(tasks: tasks),
+                               warning: "state.json was damaged. Invalid records were repaired or set aside in \(copy).",
+                               recovery: .records(Set(affected.keys)))
         }
-        return (TaskStateFile(), "state.json was damaged and was reset. A copy is at \(copy).")
+        return LoadedState(file: TaskStateFile(), warning: "state.json was damaged and was reset. A copy is at \(copy).",
+                           recovery: .wholeFile)
     }
 
     private struct StateVersion: Decodable { let version: Int }
@@ -189,6 +213,7 @@ struct TaskStore: Sendable {
         let history: [RunRecord]
         let scheduleRevisionID: UUID?
         let creationID: UUID?
+        let needsSafeAnchor: Bool
 
         private enum CodingKeys: String, CodingKey {
             case anchor, lastDueAt, lastStartedAt, current, history, scheduleRevisionID, creationID
@@ -217,6 +242,8 @@ struct TaskStore: Sendable {
             history = Array((records ?? []).compactMap(\.value).filter(\.hasValidValues).suffix(TaskRuntimeState.historyLimit))
             scheduleRevisionID = try? container.decode(UUID.self, forKey: .scheduleRevisionID)
             creationID = try? container.decode(UUID.self, forKey: .creationID)
+            needsSafeAnchor = anchor == nil || (hasValue(.scheduleRevisionID) && scheduleRevisionID == nil) ||
+                (hasValue(.creationID) && creationID == nil)
         }
 
         func runtime(fallbackAnchor: Date) -> TaskRuntimeState {

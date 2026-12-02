@@ -453,6 +453,28 @@ enum TaskSchedulerChecks {
                    "an old revision's slot does not delay the new schedule after a clock change")
         }
 
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Added offline", .interval(minutes: 5))
+            var environment = TaskCLI.Environment(store: store, now: { clock.now }, calendar: clock.calendar)
+            let input = try TaskStore.encoder.encode(job)
+            environment.readInput = { _ in input }
+            expect(TaskCLI.run(["ProcessesMenu", "--add-task", "-"], environment: environment).code == 0, "offline add")
+            let listing = TaskCLI.run(["ProcessesMenu", "--list-tasks"], environment: environment)
+            let rows = try JSONSerialization.jsonObject(with: Data(listing.output.utf8)) as! [[String: Any]]
+            let next = (rows.first?["nextRun"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
+            expect(next == clock.now.addingTimeInterval(300) && !FileManager.default.fileExists(atPath: store.stateURL.path),
+                   "the offline CLI advertises the first slot without creating runtime state")
+
+            let effectiveAt = clock.now
+            clock.now += 720
+            let scheduler = makeScheduler(store, launcher, clock)
+            await scheduler.waitUntilIdle()
+            expect(scheduler.runtime(job.id)?.anchor == effectiveAt && history(scheduler, job.id).last?.trigger == .catchUp
+                   && history(scheduler, job.id).last?.slot == effectiveAt.addingTimeInterval(600),
+                   "first scheduler startup catches up the latest slot since the offline add")
+        }
+
         // Recreating a CLI id while the app is offline does not inherit its prior state.
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
@@ -518,9 +540,9 @@ enum TaskSchedulerChecks {
             object["tasks"] = tasks
             let damaged = try JSONSerialization.data(withJSONObject: object)
             try store.write(damaged, to: store.stateURL)
-            let (recovered, warning) = try store.loadState(now: clock.now)
-            expect(warning != nil && recovered.tasks[job.id]?.history == [valid] && recovered.tasks[job.id]?.current == claim
-                   && recovered.tasks[other.id] == intact, "damage preserves good runs, claims and unrelated state")
+            let recovered = try store.loadState(now: clock.now)
+            expect(recovered.warning != nil && recovered.file.tasks[job.id]?.history == [valid] && recovered.file.tasks[job.id]?.current == claim
+                   && recovered.file.tasks[other.id] == intact, "damage preserves good runs, claims and unrelated state")
             let copy = try FileManager.default.contentsOfDirectory(at: store.directory, includingPropertiesForKeys: nil)
                 .first { $0.lastPathComponent.hasPrefix("state.json.damaged-") }!
             try store.write(Data("incorrect backup".utf8), to: copy)

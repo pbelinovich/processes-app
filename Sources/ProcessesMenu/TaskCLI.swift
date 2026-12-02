@@ -79,8 +79,8 @@ enum TaskCLI {
                 }
                 // Cleanup uses the generation removed under the lock, even after an immediate re-add.
                 if removeOffline, let removed {
-                    if let (snapshot, warning) = try? store.loadState(), warning == nil {
-                        var runtime = snapshot
+                    if let snapshot = try? store.loadState(), snapshot.warning == nil {
+                        var runtime = snapshot.file
                         if removed.creationID == nil {
                             store.migrateLogs(for: [id], otherIDs: otherIDs, state: &runtime)
                         } else {
@@ -181,7 +181,7 @@ enum TaskCLI {
         }
     }
 
-    static func list(_ environment: Environment, loadState: (TaskStore) throws -> TaskStateFile = { try $0.loadState().0 }) throws -> String {
+    static func list(_ environment: Environment, loadState: (TaskStore) throws -> TaskStore.LoadedState = { try $0.loadState() }) throws -> String {
         switch environment.store.loadConfig() {
         case .missing: return "[]"
         case .broken(let message, _): throw Failure.usage(message)
@@ -193,14 +193,20 @@ enum TaskCLI {
         }
     }
 
-    private static func summary(_ task: TaskDefinition, environment: Environment, snapshot: TaskStateFile? = nil,
+    private static func summary(_ task: TaskDefinition, environment: Environment, snapshot: TaskStore.LoadedState? = nil,
                                 schedulerOnline: Bool = false) -> [String: Any] {
         var result: [String: Any] = ["id": task.id, "name": task.name, "enabled": task.enabled, "schedule": task.schedule.summary,
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
         guard let snapshot else { return result }
-        var state = snapshot.tasks[task.id]
+        var state = snapshot.file.tasks[task.id]
         if state?.creationID != task.creationID { state = nil }
-        state?.applyScheduleRevision(of: task)
+        if !snapshot.recovery.needsSafeAnchor(task.id) {
+            if state == nil, let revision = task.scheduleRevision {
+                state = TaskRuntimeState(for: task, fallbackAnchor: revision.effectiveAt)
+            } else {
+                state?.applyScheduleRevision(of: task)
+            }
+        }
         if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now(), calendar: environment.calendar) {
             result["nextRun"] = localISO.string(from: next)
         }
