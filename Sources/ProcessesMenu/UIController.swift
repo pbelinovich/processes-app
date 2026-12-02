@@ -160,7 +160,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var otherExpanded = false
     private var timer: Timer?
     private var backgroundUpdates = false
-    private let captureSnapshot: (@Sendable () async -> AttributedSnapshot)?
+    enum CaptureMode: Sendable { case badge, full }
+    private let captureSnapshot: @Sendable (CaptureMode) async -> AttributedSnapshot
     private var refreshTask: Task<Void, Never>?
     private var refreshPending = false
     private var bulkStopCheck: Task<Void, Never>?
@@ -179,7 +180,11 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     var onSnapshot: ((AttributedSnapshot) -> Void)?
     var onSleepState: ((Bool?) -> Void)?
 
-    init(captureSnapshot: (@Sendable () async -> AttributedSnapshot)? = nil, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil,
+    init(captureSnapshot: @escaping @Sendable (CaptureMode) async -> AttributedSnapshot = { mode in
+            await Task.detached(priority: .utility) {
+                mode == .badge ? Attribution.badgeSnapshot() : Attribution.snapshot()
+            }.value
+        }, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil,
         sleepVerificationInterval: TimeInterval = 60,
         stopProcessTree: @escaping @Sendable ([ProcessEntry]) async -> StopResult = { await ProcessService.stop($0) },
         sampleSystem: @escaping @Sendable () async -> SystemInformation = { await SystemInformation.read() }) {
@@ -474,6 +479,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     @objc func refreshNow() {
         refreshSystemInformation()
+        requestProcessRefresh()
+    }
+
+    private func requestProcessRefresh() {
         if refreshTask != nil || bulkStopCheck != nil { refreshPending = true }
         refreshIfNeeded()
     }
@@ -481,18 +490,11 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private func refreshIfNeeded() {
         guard refreshTask == nil, bulkStopCheck == nil else { return }
         refreshPending = false
-        let badgeOnly = !panelIsOpen && captureSnapshot == nil
+        let mode: CaptureMode = !panelIsOpen || panelIsOpenForTasks ? .badge : .full
         refreshTask = Task { [weak self, captureSnapshot] in
-            let result: AttributedSnapshot
-            if let captureSnapshot {
-                result = await captureSnapshot()
-            } else {
-                result = await Task.detached(priority: .utility) {
-                    badgeOnly ? Attribution.badgeSnapshot() : Attribution.snapshot()
-                }.value
-            }
+            let result = await captureSnapshot(mode)
             guard let self else { return }
-            if badgeOnly { onSnapshot?(result) }
+            if mode == .badge { onSnapshot?(result) }
             else { receive(result) }
             refreshTask = nil
             if refreshPending { refreshIfNeeded() }
@@ -545,8 +547,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     func selectTab(_ index: Int) {
         _ = view
         tabs.selectedSegment = index
-        updateSearchPlaceholder()
-        rebuildRows()
+        filtersChanged()
     }
 
     func setQuery(_ value: String) {
@@ -556,7 +557,12 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func controlTextDidChange(_ obj: Notification) { searchDisclosure = [:]; searchOtherExpanded = nil; rebuildRows() }
-    @objc private func filtersChanged() { updateSearchPlaceholder(); rebuildRows() }
+    @objc private func filtersChanged() {
+        let leavingTasks = panelIsOpen && renderedTab == Self.tasksTab && !panelIsOpenForTasks
+        updateSearchPlaceholder()
+        rebuildRows()
+        if leavingTasks { requestProcessRefresh() }
+    }
 
     private func updateSearchPlaceholder() {
         search.placeholderString = tabs.selectedSegment == Self.tasksTab ? "Name, command, or folder" : "Name, port, project, or PID"
@@ -831,12 +837,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         bulkStopCheck = Task { [weak self, captureSnapshot] in
             await inFlight?.value
             // Start a full capture after confirmation, even if the popover has closed.
-            let fresh: AttributedSnapshot
-            if let captureSnapshot {
-                fresh = await captureSnapshot()
-            } else {
-                fresh = await Task.detached(priority: .utility) { Attribution.snapshot() }.value
-            }
+            let fresh = await captureSnapshot(.full)
             guard let self else { return }
             receive(fresh)
             bulkStopCheck = nil
