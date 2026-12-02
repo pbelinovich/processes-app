@@ -20,6 +20,10 @@ func alive(_ pid: pid_t) -> Bool {
 @main
 enum TaskRunnerChecks {
     static func main() async throws {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--hold-for-adoption"]) {
+            sleep(8)
+            return
+        }
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-runner-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = TaskStore(directory: root.appendingPathComponent("Support"))
@@ -220,6 +224,35 @@ enum TaskRunnerChecks {
             expect(false, "missing executable must fail")
         } catch {
             expect(error.localizedDescription.contains("not found"), "launch failure explains PATH: \(error)")
+        }
+
+        for stopByUser in [true, false] {
+            let ready = work.appendingPathComponent("adopted-ready-\(stopByUser)")
+            let childFile = work.appendingPathComponent("adopted-child-\(stopByUser).pid")
+            let command = request(["/bin/sh", "-c", """
+                trap 'trap "" TERM; "$1" --hold-for-adoption </dev/null >/dev/null 2>&1 & echo $! > "$2"; exit 0' TERM
+                echo ready > "$3"
+                while :; do /bin/sleep 0.05; done
+                """, "fixture", CommandLine.arguments[0], childFile.path, ready.path])
+            let leader = try start(command)
+            for _ in 0..<100 where !FileManager.default.fileExists(atPath: ready.path) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            expect(FileManager.default.fileExists(atPath: ready.path), "adopted fixture installed its TERM handler")
+            let recoveryLauncher = LiveTaskLauncher(stopGrace: 0.2)
+            guard let recovered = recoveryLauncher.adopt(pid: leader.pid, seconds: leader.pidStartSeconds,
+                                                          microseconds: leader.pidStartMicroseconds,
+                                                          timeout: stopByUser ? 30 : 0.1, logURL: nil, marker: command.marker) else {
+                fatalError("live leader could not be adopted")
+            }
+            let began = ContinuousClock.now
+            if stopByUser { recovered.stop() }
+            let recoveredOutcome = await recovered.waitForExit()
+            let child = pid_t((try String(contentsOf: childFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines))!
+            expect(recoveredOutcome.status == (stopByUser ? .stopped : .timedOut) && !alive(child),
+                   "adopted termination waits for the late group child: \(recoveredOutcome)")
+            expect(ContinuousClock.now - began >= .milliseconds(190) && recovered.endedAt == recoveredOutcome.endedAt,
+                   "the leader exit is recorded separately from the grace period")
         }
 
         // Adoption after a restart: identity checked, outcome is "interrupted" with unknown code.

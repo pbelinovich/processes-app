@@ -70,7 +70,7 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
         try afterSpawn?()
         return run
     }
-    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? {
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)? {
         adopted.append(pid)
         return suspendedPIDs.contains(pid) ? nil : adoptable
     }

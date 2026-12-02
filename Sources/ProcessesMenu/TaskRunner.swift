@@ -75,7 +75,7 @@ protocol TaskLauncher: Sendable {
     func launch(_ request: LaunchRequest) throws -> any RunningTask
     /// Watches a verified process this instance did not start. A stopped process may or may not
     /// have executed user code, so it is left alone and reported as interrupted by the caller.
-    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)?
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)?
 }
 
 struct LiveTaskLauncher: TaskLauncher {
@@ -85,8 +85,10 @@ struct LiveTaskLauncher: TaskLauncher {
         try LiveTaskProcess.start(request, grace: stopGrace)
     }
 
-    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? {
-        AdoptedTaskProcess(pid: pid, seconds: seconds, microseconds: microseconds, timeout: timeout, logURL: logURL, grace: stopGrace)
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval,
+               logURL: URL?, marker: String? = nil) -> (any RunningTask)? {
+        AdoptedTaskProcess(pid: pid, seconds: seconds, microseconds: microseconds, timeout: timeout,
+                           logURL: logURL, grace: stopGrace, marker: marker)
     }
 }
 
@@ -567,23 +569,29 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
     let pidStartSeconds: UInt64
     let pidStartMicroseconds: UInt64
     private let grace: TimeInterval
+    private let marker: String?
     private let lock = NSLock()
-    private var reason: RunStatus?
+    private var stopInProgress = false
+    private var stopOutcome: RunOutcome?
     private var exitTime: Date?
+    private var finalizing = false
     private var outcome: RunOutcome?
     private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
     private var source: DispatchSourceProcess?
     private var poll: DispatchSourceTimer?
     private let log: TaskLogWriter?
 
-    init?(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, grace: TimeInterval) {
-        guard pid > 1, seconds > 0, let info = ProcessService.details(pid), info.pbi_uid == getuid(),
+    init?(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval,
+          logURL: URL?, grace: TimeInterval, marker: String?) {
+        guard pid > 1, pid != getpid(), seconds > 0, let info = ProcessService.details(pid), info.pbi_uid == getuid(),
               info.pbi_start_tvsec == seconds, info.pbi_start_tvusec == microseconds,
               info.pbi_status != UInt32(SSTOP), info.pbi_status != UInt32(SZOMB) else { return nil }
         self.pid = pid
         pidStartSeconds = seconds
         pidStartMicroseconds = microseconds
         self.grace = grace
+        // ProcessService bounds decoded markers. A truncated id cannot prove which run owns a process.
+        self.marker = marker.flatMap { $0.count <= 128 ? $0 : nil }
         log = logURL.flatMap { try? TaskLogWriter(url: $0, limit: LaunchRequest.defaultMaxLogBytes, append: true) }
         log?.note("\(TaskLogWriter.timestamp()) the app restarted; output after this point was not captured")
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
@@ -600,26 +608,32 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         DispatchQueue.global().asyncAfter(deadline: .now() + max(0, timeout)) { [weak self] in self?.terminate(.timedOut) }
     }
 
-    private var alive: Bool {
-        guard let info = ProcessService.details(pid) else { return false }
-        return info.pbi_uid == getuid() && info.pbi_start_tvsec == pidStartSeconds &&
-            info.pbi_start_tvusec == pidStartMicroseconds && info.pbi_status != UInt32(SZOMB)
+    private var leader: proc_bsdinfo? {
+        guard let info = ProcessService.details(pid), info.pbi_uid == getuid(),
+              info.pbi_start_tvsec == pidStartSeconds, info.pbi_start_tvusec == pidStartMicroseconds else { return nil }
+        return info
     }
 
     private func check() {
-        guard !alive else { return }
-        lock.lock()
-        guard exitTime == nil else { lock.unlock(); return }
-        let endedAt = Date()
-        exitTime = endedAt
-        let reason = self.reason
-        source?.cancel()
-        poll?.cancel()
-        lock.unlock()
+        if leader.map({ $0.pbi_status != UInt32(SZOMB) }) != true {
+            lock.withLock {
+                if exitTime == nil {
+                    exitTime = Date()
+                    source?.cancel()
+                    poll?.cancel()
+                }
+            }
+        }
+        let claimed = lock.withLock { () -> RunOutcome? in
+            guard let exitTime, !finalizing, !stopInProgress else { return nil }
+            finalizing = true
+            var result = stopOutcome ?? RunOutcome(status: .interrupted,
+                                                    summary: "The app restarted during this run; the exit code is unknown.")
+            result.endedAt = exitTime
+            return result
+        }
+        guard var result = claimed else { return }
 
-        var result = RunOutcome(status: reason ?? .interrupted,
-                                summary: reason == nil ? "The app restarted during this run; the exit code is unknown." : nil,
-                                endedAt: endedAt)
         log?.footer("finished \(TaskLogWriter.timestamp()): \(result.status.rawValue) (exit code unknown)")
         log?.close()
         result.summary = log?.summary(addingFailureTo: result.summary) ?? result.summary
@@ -643,18 +657,140 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
     func stop() { terminate(.stopped) }
 
     private func terminate(_ reason: RunStatus) {
-        lock.lock()
-        guard exitTime == nil, self.reason == nil else { lock.unlock(); return }
-        self.reason = reason
-        lock.unlock()
-        guard alive else { check(); return }
-        let tree = ProcessService.taskTree(leader: pid, startedSeconds: pidStartSeconds, startedMicroseconds: pidStartMicroseconds)
-        guard !tree.isEmpty, alive else { check(); return }
-        let grace = self.grace
-        Task.detached { [weak self] in
-            _ = await ProcessService.stop(tree, grace: grace)
-            self?.check()
+        let claimed = lock.withLock {
+            guard exitTime == nil, !stopInProgress else { return false }
+            stopInProgress = true
+            return true
         }
+        guard claimed else { return }
+        Task.detached { [self] in
+            let result = await stopProcesses(reason)
+            lock.withLock {
+                stopOutcome = result
+                stopInProgress = false
+            }
+            check()
+        }
+    }
+
+    private func stopProcesses(_ reason: RunStatus) async -> RunOutcome {
+        let tree = ProcessService.taskTree(leader: pid, startedSeconds: pidStartSeconds, startedMicroseconds: pidStartMicroseconds)
+        guard !tree.isEmpty, let leader, leader.pbi_status != UInt32(SZOMB) else {
+            return RunOutcome(status: .interrupted, summary: "The app could not verify the task before stopping it.")
+        }
+        let ownsGroup = leader.pbi_pgid == UInt32(pid) && pid != getpgrp()
+        let outside = ownsGroup ? tree.filter { $0.processGroup != pid } : tree
+        async let detached = ProcessService.stop(outside, grace: grace)
+        let groupError = ownsGroup ? await stopGroup(tree.filter { $0.processGroup == pid }) : nil
+        let result = await detached
+        var details = result.failed.sorted(by: { $0.key < $1.key }).map { "PID \($0.key): \($0.value)" }
+        if let groupError { details.insert(groupError, at: 0) }
+        if result.failed.isEmpty, !(await waitForProcessesToExit(outside)) {
+            details.append("Task descendants remained alive after escalation.")
+        }
+        guard details.isEmpty else {
+            return RunOutcome(status: .interrupted, summary: (["Could not confirm that all task processes stopped."] + details).joined(separator: "\n"))
+        }
+        return RunOutcome(status: reason)
+    }
+
+    private func stopGroup(_ original: [ProcessEntry]) async -> String? {
+        var known = Dictionary(uniqueKeysWithValues: original.map { ($0.pid, $0) })
+        // Only send group signals when a verified member still anchors the group ID.
+        func verified(_ members: [pid_t: proc_bsdinfo]) -> Bool {
+            if leader?.pbi_pgid == UInt32(pid) { return true }
+            if members.contains(where: { id, info in known[id].map { matching($0, info) } == true }) { return true }
+            guard let marker else { return false }
+            var buffer = [UInt8](repeating: 0, count: ProcessService.argumentBufferCapacity())
+            return members.contains { id, info in
+                guard info.pbi_uid == getuid(),
+                      ProcessService.processArguments(id, buffer: &buffer).taskRun == marker,
+                      let current = ProcessService.details(id) else { return false }
+                return current.pbi_pgid == UInt32(pid) && current.pbi_uid == info.pbi_uid &&
+                    current.pbi_start_tvsec == info.pbi_start_tvsec && current.pbi_start_tvusec == info.pbi_start_tvusec
+            }
+        }
+
+        func groupExists() -> Bool { killpg(pid, 0) == 0 || errno != ESRCH }
+
+        guard leader?.pbi_pgid == UInt32(pid) else { return groupExists() ? "The process group could not be verified." : nil }
+        if killpg(pid, SIGTERM) != 0 && errno != ESRCH {
+            return "Could not signal the process group: \(String(cString: strerror(errno)))."
+        }
+        // A stopped member must continue before it can respond to TERM.
+        if leader?.pbi_pgid == UInt32(pid) { _ = killpg(pid, SIGCONT) }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(max(0, grace)))
+        var groupError: String?
+        while groupExists() {
+            let members = groupMembers() ?? [:]
+            let confirmed = verified(members)
+            if confirmed {
+                for (id, info) in members {
+                    known[id] = ProcessEntry(pid: id, name: "", owner: "", uid: info.pbi_uid,
+                                             startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
+                                             parentPID: pid_t(info.pbi_ppid), processGroup: pid)
+                }
+            }
+            if ContinuousClock.now >= deadline {
+                if !confirmed {
+                    groupError = "The process group could not be verified after the leader exited."
+                } else if killpg(pid, SIGKILL) != 0 && errno != ESRCH {
+                    groupError = "Could not force-stop the process group: \(String(cString: strerror(errno)))."
+                }
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+
+        // A descendant may have moved out of the group during the grace period. Address
+        // it by its original birth only, using the same tree stop checks as the app.
+        let escaped = known.values.filter { entry in
+            guard let info = ProcessService.details(entry.pid), matching(entry, info) else { return false }
+            return info.pbi_pgid != UInt32(pid)
+        }
+        let escapedResult = await ProcessService.stop(escaped, grace: 0)
+        if let groupError { return groupError }
+        if !escapedResult.failed.isEmpty { return "A process that left the task group could not be stopped." }
+
+        if await waitForProcessesToExit(escaped, includingGroup: true) { return nil }
+        return "Task processes remained alive after escalation."
+    }
+
+    private func matching(_ entry: ProcessEntry, _ info: proc_bsdinfo) -> Bool {
+        entry.uid == info.pbi_uid && entry.startedSeconds == info.pbi_start_tvsec &&
+            entry.startedMicroseconds == info.pbi_start_tvusec
+    }
+
+    // A successful signal is not yet an exit. Give the kernel time to finish it.
+    private func waitForProcessesToExit(_ entries: [ProcessEntry], includingGroup: Bool = false) async -> Bool {
+        let exitDeadline = ContinuousClock.now.advanced(by: .seconds(1))
+        repeat {
+            let knownAlive = entries.contains { entry in
+                guard let info = ProcessService.details(entry.pid), matching(entry, info) else { return false }
+                return info.pbi_status != UInt32(SZOMB)
+            }
+            if !knownAlive {
+                if !includingGroup { return true }
+                if let members = groupMembers(), members.values.allSatisfy({ $0.pbi_status == UInt32(SZOMB) }) { return true }
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < exitDeadline
+        return false
+    }
+
+    private func groupMembers() -> [pid_t: proc_bsdinfo]? {
+        let selector = UInt32(PROC_PGRP_ONLY)
+        let count = Int(proc_listpids(selector, UInt32(pid), nil, 0)) / MemoryLayout<pid_t>.size
+        var pids = [pid_t](repeating: 0, count: max(16, count + 16))
+        let bytes = pids.withUnsafeMutableBytes { proc_listpids(selector, UInt32(pid), $0.baseAddress, Int32($0.count)) }
+        guard bytes >= 0, Int(bytes) < pids.count * MemoryLayout<pid_t>.size else { return nil }
+        var members: [pid_t: proc_bsdinfo] = [:]
+        for member in pids.prefix(Int(bytes) / MemoryLayout<pid_t>.size) where member > 1 {
+            guard let info = ProcessService.details(member), info.pbi_pgid == UInt32(pid) else { continue }
+            members[member] = info
+        }
+        return members
     }
 
     func waitForExit() async -> RunOutcome {

@@ -9,7 +9,7 @@ func expect(_ condition: Bool, _ message: String, file: StaticString = #file, li
 
 struct NoLauncher: TaskLauncher {
     func launch(_ request: LaunchRequest) throws -> any RunningTask { throw LaunchFailure(message: "checks never launch") }
-    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? { nil }
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)? { nil }
 }
 
 struct Online: NetworkWaiter { func waitForNetwork(timeout: TimeInterval) async -> Bool { true } }
