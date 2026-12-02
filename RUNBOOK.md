@@ -1,56 +1,39 @@
-# Runbook — open review items
+# Runbook — review follow-up
 
-State after the 2026-12-01 review loop (three Codex review rounds, fixes merged in `main` 400a808).
-The last fix round was reviewed by the lead only: **start the next session with one more Codex review round**
-on the current `main` (same three areas: UI/run loop, background tasks, system layer) before new work.
+The three December 2 review rounds and their corrective passes are complete on integration branch `review-fixes-2`. The review reports, worker reports and verification logs are in the local session folder `.lead/2026-12-02-runbook-continue/`.
 
-Finding ids match the review reports. Local copies (not in git): `.lead/2026-12-01-review-loop/reports/`
-(`rev-tasks-0N.md`, `rev-ui-0N-findings.md`, `rev-sys-0N-findings.md`); lead journal and state in the same folder.
-Line numbers in the reports are from review time and may have moved.
+## Scheduler and storage
 
-## 1. Main-actor store and launch work — major, architectural (needs a decision)
+- UI-2, UI-R2-6, TASK-R2-10. TaskEngine serializes store transactions off the main actor. Up to four launch preparations can run concurrently. A separate reader handles log previews. The UI applies revision-ordered snapshots. Regression checks cover responsiveness under lock contention, a stalled launcher, and batched claim and PID writes before children resume.
+- TASK-16, TASK-R2-3. The app watches for config replacement. New tasks carry their effective date across an offline CLI add and scheduler startup.
+- TASK-21, TASK-27. Scheduling checks cover the first occurrence of repeated local times. Retention orders logs by absolute start time.
+- TASK-R4-1/2/5/6. Ready children can start while another launch probe waits. A child resumes only after PID persistence and a config-locked definition check. Run timing uses the release timestamp. Changes to the network requirement supersede pending waits.
+- TASK-R4-4, UI-R4-1/2/4. CLI Run requests identify the task generation and queue behind pending edits. The editor freezes the submitted form until Save finishes. Reopening Tasks or refreshing retries unavailable log previews.
 
-- **UI-2**: the Tasks switch and editor save call `TaskScheduler.setEnabled`/`update` on the main actor, which wait on
-  the blocking `flock` in `TaskStore.modify`. A CLI process holding the lock freezes the menu for that time
-  (~0.4 s reproduced with a 400 ms lock hold).
-- **UI-R2-6**: a due slot persists its claim and calls `launcher.launch` on the main actor; launch resolves argv,
-  opens the log, probes the working folder and spawns. A stalled network folder stalls the whole menu.
-- **TASK-R2-10**: every claim, PID and result does a whole-state encode + `fsync` + rename on the main actor
-  (25/50 simultaneous runs: 0.36/1.39 s end to end).
-- **Fix direction**: one serial background executor for store transactions and launch preparation; the main actor
-  applies committed results. Keep the durability gates: claim and PID saved before the child is resumed
-  (TASK-01), the scheduler lock per support folder (TASK-12). Bounded lock wait for interactive edits.
+- TASK-R5-1/3. A contended release lock yields the transaction queue so a pending Stop can cancel the suspended child. Network waits can start even when all launch preparation slots are occupied.
+- UI-R4-6/7. A corrected absolute executable gets an immediate argv preview. Run now retains the displayed executable and checks the clicked task generation and execution inputs before launch.
 
-## 2. Background tasks — smaller items
+- UI-R5-1/2/3/4. Recovery uses the timeout recorded before launch. Legacy state falls back to the task definition. Run approval checks the encoded execution inputs, Refresh revalidates log actions while preserving completed output, and CLI rejection feedback is scoped to its task.
 
-- **TASK-16** (major): CLI edits rely on one distributed notification with no acknowledgement; a dropped
-  notification leaves the app on stale config. Fix: watch the config file for atomic replacement (ignore
-  unchanged content and own writes — avoid a reload loop), and make the CLI say "saved" until applied.
-- **TASK-R2-3** (major): a task added through the CLI while the app is closed gets its anchor set at first scheduler
-  load, so slots between the add and that load are lost; `--list-tasks` shows no `nextRun` until then. Fix: start
-  runtime from the persisted effective date.
-- **TASK-21** (minor): on DST fall-back, `nextRun` for daily/weekly returns the second occurrence of the repeated hour
-  while `decide` returns none, so the UI/CLI advertise a run that will not happen. Canonicalize to the first occurrence.
-- **TASK-27** (minor): log retention sorts wall-clock file names; in the repeated DST hour it prunes the wrong file.
-  Order by absolute start time.
+## Process capture and stopping
 
-## 3. System layer — minor
+- SYS-06, SYS-R4-3. Process capture verifies listener ownership and parent edges across PID reuse and backward wall-clock changes.
+- SYS-07, SYS-R2-5, SYS-R2-6. Labels use structured arguments. Stop ordering caches validated ancestor depths. Collapsed command previews bound their text layout.
+- SYS-R3-3, SYS-R4-1. Ambiguous detached Codex workers remain visible and count toward the badge. Bulk stop excludes uncertain workers when a same-user daemon could own them.
+- SYS-14. An identity-bound signal is preferred when available. The numeric fallback retains an interval between verifying the birth identity and signalling the PID.
+- SYS-R3-2, TASK-R3-7, SYS-R4-2. Stopping an adopted run requires individual process identity evidence and kernel-verified signals. Incomplete cleanup reports possible survivor PIDs. A reparented descendant without a readable marker or retained lineage may survive.
 
-- **SYS-06**: process metadata comes from separate calls joined by PID; a stale parent edge after PID reuse in the
-  same second can put a wrong process into a stop tree. Validate edges with both birth timestamps.
-- **SYS-14**: birth check and `kill` are separate calls (PID-reuse window). Pin owned children; use identity-bound
-  signalling where available.
-- **SYS-07**: quotes/backslashes in an executable name make the short label include positional arguments.
-  Keep argv as structured tokens for labels.
-- **SYS-R2-5**: Stop recomputes ancestor depth inside the sort comparator (quadratic on deep trees).
-- **SYS-R2-6**: a collapsed command preview lays out the full command text on the main thread on each refresh.
+- SYS-R5-1/2/3. A traced child’s reported parent cannot establish ownership on its own. Bulk stopping detached Codex workers requires evidence beyond a miss in the default archive when a same-user daemon exists. After an adopted stop, history reports the limits of the observed cleanup.
+- TASK-R5-2. Managed run logs distinguish preparation from execution and measure elapsed execution from resume.
 
-## 4. Not measured
+## Operating limits
 
-- Idle CPU with the popover **open** (needs clicks): only the offscreen tests cover it. Closed popover, release build:
-  ~0.2 s CPU per 2 minutes, RSS ~85 MB stable.
+- If all four preparation workers block on filesystem operations, further launches wait for a slot. A blocked log read delays later previews. State persistence still depends on the support volume.
+- If the app exits after resume but before persisting the release timestamp, recovery starts the verified survivor’s timeout clock at observation. Older state without a recorded timeout uses the current definition.
+- An adopted run can leave descendants outside the observable tree or group. Its stop history reports Interrupted and the observed cleanup scope. Ordinary process Stop retains the numeric signal fallback described above.
 
-## Leftovers on disk
+## Verification
 
-Worker clones `~/domains/processes-app-review`, `-fix-core`, `-fix-ui`, `-fix-sys` are idle and can be deleted
-(the reports were copied into `.lead/` above).
+Run `./scripts/test.sh` and `swift build --build-system native -c release`. For app measurements, point `PROCESSES_SUPPORT_DIR` at an empty temporary directory. The open-popover idle CPU measurement remains outstanding.
+
+On `74208d9` the offscreen suite printed 79 PASS results. macOS omitted the environment of `/bin/sleep` for one conditional probe; the fixture executable covered marker parsing. The strict release build passed. With the popover closed, the release process used 0.17 seconds of CPU over 120 seconds (0.14% of one core). A CLI run of `/usr/bin/true` in a temporary store completed with exit code 0 and a populated next run.
