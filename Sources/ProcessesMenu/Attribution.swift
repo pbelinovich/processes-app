@@ -659,23 +659,40 @@ struct ProcessAncestry {
 }
 
 extension ProcessService {
-    static func stop(_ tree: [ProcessEntry], grace: TimeInterval = 3) async -> StopResult {
+    static func stopOrder(_ tree: [ProcessEntry]) -> [ProcessEntry] {
         let unique = Dictionary(tree.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
-        func depth(_ entry: ProcessEntry) -> Int {
-            var seen: Set<pid_t> = [entry.pid]
-            var current = entry
-            var depth = 0
-            while let parent = ProcessAncestry.parent(of: current, in: unique, includeSystemRoot: true),
-                  seen.insert(parent).inserted {
-                depth += 1
-                current = unique[parent]!
+        let parents = unique.compactMapValues { ProcessAncestry.parent(of: $0, in: unique, includeSystemRoot: true) }
+        var depths: [pid_t: Int] = [:]
+        for start in unique.keys where depths[start] == nil {
+            var path: [pid_t] = []
+            var indices: [pid_t: Int] = [:]
+            var next: pid_t? = start
+            while let pid = next, depths[pid] == nil, indices[pid] == nil {
+                indices[pid] = path.count
+                path.append(pid)
+                next = parents[pid]
             }
-            return depth
+            var depth = next.flatMap { depths[$0] } ?? -1
+            if let next, let cycleStart = indices[next] {
+                // Each member could reach every other member before repeating a PID.
+                let cycle = path[cycleStart...]
+                depth = cycle.count - 1
+                for pid in cycle { depths[pid] = depth }
+                path.removeSubrange(cycleStart...)
+            }
+            for pid in path.reversed() {
+                depth += 1
+                depths[pid] = depth
+            }
         }
-        let ordered = unique.values.sorted {
-            let left = depth($0), right = depth($1)
+        return unique.values.sorted {
+            let left = depths[$0.pid]!, right = depths[$1.pid]!
             return left == right ? $0.pid > $1.pid : left > right
         }
+    }
+
+    static func stop(_ tree: [ProcessEntry], grace: TimeInterval = 3) async -> StopResult {
+        let ordered = stopOrder(tree)
         var failed: [pid_t: String] = [:]
         var pending: [ProcessEntry] = []
         var stopped: [pid_t] = []

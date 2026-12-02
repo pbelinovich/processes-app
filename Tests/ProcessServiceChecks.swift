@@ -80,9 +80,26 @@ enum ProcessServiceChecks {
         checkIncompleteArguments()
         checkEmptyArgvZero()
         checkStructuredArgv()
+        checkStopOrder()
         try checkExitedIdentity()
         try await checkMarkersAndStopping()
         print("PASS: RSS, parent PID, PGID, command, cwd, TCP listener, whitelist parser, self/stale identity protection, inherited marker, child-first tree stop, TERM-to-KILL escalation")
+    }
+
+    static func checkStopOrder() {
+        let root: pid_t = 160_000
+        func node(_ pid: pid_t, parent: pid_t, microseconds: UInt64 = 1) -> ProcessEntry {
+            ProcessEntry(pid: pid, name: "fixture", owner: "synthetic", uid: getuid(), startedSeconds: 1,
+                         startedMicroseconds: microseconds, parentPID: parent)
+        }
+        let chain = (root..<(root + 6_000)).map { node($0, parent: $0 - 1) }
+        precondition(ProcessService.stopOrder(chain).map(\.pid) == Array(chain.reversed().map(\.pid)))
+        let cycle = [node(10, parent: 11), node(11, parent: 12), node(12, parent: 10),
+                     node(13, parent: 10), node(14, parent: 0), node(9, parent: 13)]
+        precondition(ProcessService.stopOrder(cycle + [cycle[0]]).map(\.pid) == [9, 13, 12, 11, 10, 14])
+        let invalidEdge = [node(14, parent: 0, microseconds: 2), node(13, parent: 14)]
+        precondition(ProcessService.stopOrder(invalidEdge).map(\.pid) == [14, 13])
+        print("PASS: child-first stop order for a 6,000-process chain, PID ties, cycles and invalid birth edges")
     }
 
     static func checkExitedIdentity() throws {
