@@ -138,6 +138,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private let scroll = NSScrollView()
     let systemSummary = SystemSummaryView()
     private let sampleSystem: @Sendable () async -> SystemInformation
+    private var inFlightSystemSample: Task<SystemInformation, Never>?
     private var systemTask: Task<Void, Never>?
     private var systemRefreshPending = false
     private var panelIsOpen = false
@@ -501,14 +502,27 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         }
     }
 
+    /// The popover and quick menu can await the same sample across a visibility change.
+    func systemSample() -> Task<SystemInformation, Never> {
+        if let inFlightSystemSample { return inFlightSystemSample }
+        let sample = Task { [weak self, sampleSystem] in
+            let information = await sampleSystem()
+            self?.inFlightSystemSample = nil
+            return information
+        }
+        inFlightSystemSample = sample
+        return sample
+    }
+
     private func refreshSystemInformation() {
         guard panelIsOpen else { return }
         guard systemTask == nil else {
             systemRefreshPending = true
             return
         }
-        systemTask = Task { [weak self, sampleSystem] in
-            let information = await sampleSystem()
+        let sample = systemSample()
+        systemTask = Task { [weak self] in
+            let information = await sample.value
             guard let self else { return }
             systemTask = nil
             guard panelIsOpen else { return }

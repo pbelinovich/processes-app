@@ -350,6 +350,8 @@ enum RefreshChecks {
         controller.startUpdating()
         defer { controller.stopUpdating() }
         try await waitUntil { await samples.count == 1 }
+        controller.stopUpdating()
+        let menuJoiningPopover = controller.systemSample()
         for _ in 0..<5 {
             controller.stopUpdating()
             controller.startUpdating()
@@ -357,8 +359,10 @@ enum RefreshChecks {
         }
         try await Task.sleep(for: .milliseconds(30))
         let activeCount = await samples.count
-        precondition(activeCount == 1, "Reopening must not overlap a detached system sample")
+        precondition(activeCount == 1, "Reopening and opening the menu must join the outstanding system sample")
         await samples.complete(cpu: 11)
+        let menuInformation = await menuJoiningPopover.value
+        precondition(menuInformation.cpuPercent == 11, "The quick menu receives the same sample as the popover")
         try await waitUntil { await samples.count == 2 }
         precondition(label.stringValue.contains("11 %"))
         controller.refreshNow()
@@ -367,11 +371,17 @@ enum RefreshChecks {
         try await Task.sleep(for: .milliseconds(30))
         let countWhileClosed = await samples.count
         precondition(countWhileClosed == 2 && label.stringValue.contains("11 %"), "Closing drops the queued sample and leaves the footer alone")
-        controller.startUpdating()
+        let menuSample = controller.systemSample()
         try await waitUntil { await samples.count == 3 }
+        controller.startUpdating()
+        try await Task.sleep(for: .milliseconds(30))
+        let countWithOpenPopover = await samples.count
+        precondition(countWithOpenPopover == 3, "Opening the popover joins an in-flight quick menu sample")
         await samples.complete(cpu: 44)
+        let menuOnlyInformation = await menuSample.value
+        precondition(menuOnlyInformation.cpuPercent == 44)
         try await waitUntil { label.stringValue.contains("44 %") }
-        print("PASS: system samples coalesce across reopen and skip hidden footer updates")
+        print("PASS: quick menu and popover share samples, coalesce reopen and skip hidden footer updates")
     }
 
     @MainActor

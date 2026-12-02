@@ -329,9 +329,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.performClose(nil)
         quickMenuTask = Task { [weak self] in
             guard let self else { return }
-            async let systemInformation = SystemInformation.read()
+            let systemSample = controller.systemSample()
             await controller.prepareSleepMenu()
-            let information = await systemInformation
+            let information = await systemSample.value
             defer { quickMenuTask = nil }
             guard let button = item.button else { return }
             quickSleepItem.isEnabled = controller.preventSleep.isEnabled
