@@ -24,12 +24,26 @@ enum ProcessService {
         return result
     }
 
+    /// Darwin can temporarily report the tracer as a traced process's parent.
+    /// Its BSD snapshot reads PPID and tracing status separately. Require both
+    /// samples to agree before using the displayed PPID as ownership evidence.
+    static func parentEvidence(in info: proc_bsdinfo, comparedTo earlier: proc_bsdinfo?) -> ProcessParentObservation {
+        let traced = UInt32(PROC_FLAG_TRACED)
+        guard let earlier, ProcessGeneration(earlier) == ProcessGeneration(info),
+              earlier.pbi_ppid == info.pbi_ppid, earlier.pbi_flags & traced == 0,
+              info.pbi_flags & traced == 0 else { return .unverified }
+        return .notSampled
+    }
+
     /// Each child's PPID was read after the first sample and before the final parent read.
     /// Both samples must agree with the process generation included in the result.
     static func verifyParentObservations(_ entries: [ProcessEntry], before: [pid_t: proc_bsdinfo],
                                          readCurrent: (pid_t) -> proc_bsdinfo? = details) -> [ProcessEntry] {
         let byPID = Dictionary(entries.map { ($0.pid, $0.generation) }, uniquingKeysWith: { first, _ in first })
-        let parentPIDs = Set(entries.map(\.parentPID))
+        let parentPIDs = Set(entries.compactMap { entry -> pid_t? in
+            if case .unverified = entry.parentObservation { return nil }
+            return entry.parentPID
+        })
         var verified: [pid_t: ProcessGeneration] = [:]
         for pid in parentPIDs {
             guard let generation = byPID[pid], before[pid].map(ProcessGeneration.init) == generation,
@@ -37,6 +51,7 @@ enum ProcessService {
             verified[pid] = generation
         }
         return entries.map { entry in
+            if case .unverified = entry.parentObservation { return entry }
             var observed = entry
             observed.parentObservation = verified[entry.parentPID].map(ProcessParentObservation.verified) ?? .unverified
             return observed
@@ -71,7 +86,8 @@ enum ProcessService {
             }
             captured.append(ProcessEntry(pid: pid, name: "", owner: "", uid: info.pbi_uid,
                                          startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
-                                         parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid)))
+                                         parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid),
+                                         parentObservation: parentEvidence(in: info, comparedTo: initial[pid])))
         }
         let observations = verifyParentObservations(captured, before: initial)
         guard hasLeader, let after = details(leader), isLeader(after) else { return [] }
@@ -146,7 +162,8 @@ enum ProcessService {
                                 residentBytes: residentBytes, command: arguments.command,
                                 listeningPorts: observedPorts(ports, before: initial[pid], after: current),
                                 workingDirectory: directory, agentMarker: arguments.marker,
-                                backgroundTaskRun: arguments.taskRun, argv: arguments.argv)
+                                backgroundTaskRun: arguments.taskRun, argv: arguments.argv,
+                                parentObservation: parentEvidence(in: current, comparedTo: initial[pid]))
         }
         let observed = verifyParentObservations(entries, before: initial)
         let resolved = resolvingMarkers(observed, candidates: markerCandidates)
