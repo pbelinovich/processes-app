@@ -597,12 +597,14 @@ private final class TaskEngine: @unchecked Sendable {
     }
 
     private func queueLaunches(_ launches: [ReadyLaunch]) {
+        guard !launches.isEmpty else { return }
         ready.append(contentsOf: launches)
         scheduleLaunchPump()
     }
 
     private func scheduleLaunchPump() {
-        guard !launchPumpScheduled, !ready.isEmpty, inFlightLaunches < launchLimit else { return }
+        // Classify new claims even when every preparation slot is occupied.
+        guard !launchPumpScheduled, !ready.isEmpty else { return }
         launchPumpScheduled = true
         enqueue { $0.prepareLaunches() }
     }
@@ -1112,6 +1114,8 @@ private final class TaskEngine: @unchecked Sendable {
             store.removeLogs(removed.id, creationID: removed.creationID)
         }
         evaluate(stateChanged: true)
+        // An edit can add a network requirement to a claim queued behind a full worker pool.
+        scheduleLaunchPump()
     }
 
     private func detachRun(_ id: String) {

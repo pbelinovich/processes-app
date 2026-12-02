@@ -1410,6 +1410,54 @@ enum TaskSchedulerChecks {
             expect(launcher.runs.count == jobs.count && launcher.runs.allSatisfy(\.resumed), "all queued tasks proceed after capacity opens")
         }
 
+        for requiresAtClaim in [true, false] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network,
+                                          now: { clock.now }, calendar: { clock.calendar })
+            await scheduler.start()
+            let blockers = (1...4).map { task("Blocked launch \($0)", .interval(minutes: 5)) }
+            let blockerIDs = Set(blockers.map(\.id))
+            for job in blockers { try await scheduler.add(job) }
+            var job = task("Wait while workers are busy", .interval(minutes: 60))
+            job.needsNetwork = requiresAtClaim
+            try await scheduler.add(job)
+            let gate = DispatchSemaphore(value: 0)
+            launcher.afterSpawn = { request in
+                if blockerIDs.contains(request.taskID) {
+                    expect(gate.wait(timeout: .now() + .seconds(10)) == .success, "the saturated launches were released")
+                }
+            }
+            clock.now += 300
+            await scheduler.evaluate()
+            try await waitFor("all four launch slots are occupied") { launcher.requests.count == 4 }
+            try await scheduler.runNow(job.id)
+            let current = try store.loadState().file.tasks[job.id]?.current
+            expect(current?.pid == nil && current != nil, "the later claim is durable before waiting")
+            if !requiresAtClaim {
+                _ = try store.modify(now: { clock.now }) { $0.tasks[$0.tasks.count - 1].needsNetwork = true }
+                await scheduler.reloadFromDisk()
+            }
+            try await waitFor("the later network wait begins with all slots still occupied") {
+                let waiting = await network.count
+                return waiting == 1 && scheduler.status(job.id) == .waitingForNetwork
+            }
+            await network.allowFirst(online: false)
+            try await waitFor("the network timeout is consumed before any slot frees") {
+                scheduler.status(job.id) != .waitingForNetwork
+            }
+            expect(launcher.requests.count == 4 && launcher.runs.allSatisfy { !$0.resumed },
+                   "the network wait did not consume another preparation slot")
+            for _ in blockers { gate.signal() }
+            await scheduler.waitUntilIdle()
+            let launched = launcher.requests.filter { $0.taskID == job.id }
+            let remainingWaits = await network.count
+            expect(launched.count == 1 && launched[0].runID == current?.runID &&
+                   launched[0].notes.first?.contains("no network") == true && remainingWaits == 0,
+                   "the same claim prepares once capacity opens without starting a second network wait")
+        }
+        print("TASK-R5-3 saturated pool: a later claim and a new network requirement both wait before any worker frees")
+
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
             let reads = PreviewReads()
