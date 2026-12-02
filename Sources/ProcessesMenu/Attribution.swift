@@ -204,7 +204,7 @@ enum Attribution {
     static func executable(_ command: String) -> String {
         let first: String
         if command.first == "\"" { first = String(command.dropFirst().prefix { $0 != "\"" }) }
-        else { first = command.split(separator: " ").first.map(String.init) ?? "" }
+        else { first = String(command.drop(while: { $0 == " " }).prefix { $0 != " " }) }
         // setproctitle can replace argv[0] with "npm exec … --browser chrome".
         // Its arguments must not make npm itself look like a Chrome executable.
         return ProcessDisplayName.launchers.first(where: { first.hasPrefix($0 + " ") }) ?? first

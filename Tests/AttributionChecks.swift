@@ -132,6 +132,9 @@ enum AttributionChecks {
         precondition(Attribution.role(entry(605, "node", command: "\"npm exec @playwright/mcp --browser chrome\"")) == .mcp)
         precondition(Attribution.role(entry(606, "zsh", command: "zsh -c \"echo inspecting @playwright/mcp\"")) == .helper)
         precondition(!Attribution.isCodexDaemon(entry(604, "codex", command: "codex exec inspect /app-server-daemon/log")))
+        let inline = "zsh -c " + String(repeating: "codex /app-server-daemon/bin/codex chrome ", count: 4_096)
+        let inlineShell = entry(607, "zsh", command: inline)
+        precondition(Attribution.executable(inline) == "zsh" && Attribution.agentKind(inlineShell) == nil)
         precondition(Attribution.role(entry(601, "firefox", command: "/cache/ms-playwright/firefox/firefox")) == .browser)
         precondition(Attribution.role(entry(602, "MiniBrowser", command: "/cache/ms-playwright/webkit/pw_run.sh")) == .browser)
 
