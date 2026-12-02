@@ -187,10 +187,12 @@ final class TaskScheduler {
 
     /// For checks: waits for pending launches and runs and applies the final committed snapshot.
     func waitUntilIdle() async {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
         while true {
             let (current, preparing) = await engine.submit { ($0.snapshot, $0.hasLaunchWork) }
             apply(current)
             if current.pending.isEmpty && current.running.isEmpty && !preparing { return }
+            precondition(ContinuousClock.now < deadline, "Timed out waiting for the task scheduler to become idle")
             try? await Task.sleep(for: .milliseconds(20))
         }
     }
@@ -282,8 +284,8 @@ private final class TaskLogPreviewReader {
     }
 }
 
-/// All mutable engine state and its I/O are confined to the private serial queue.
-/// Async network and process waits post replies to that queue with their captured run ID.
+/// The serial queue owns mutable scheduler state and durable transactions.
+/// Launch preparation, network waits and exit watchers post replies with their captured run ID.
 private final class TaskEngine: @unchecked Sendable {
     private let executor = TaskWorkExecutor()
     private let launchQueue = DispatchQueue(label: "local.processes.tasks.prepare", qos: .utility, attributes: .concurrent)
@@ -764,6 +766,7 @@ private final class TaskEngine: @unchecked Sendable {
 
     private func release(_ staged: [StagedLaunch]) {
         let gateFailure: String?
+        var starts: [String: Date] = [:]
         do {
             try store.withConfigForLaunch(lockTimeout: editLockTimeout) { latest in
                 let tasks = Dictionary(uniqueKeysWithValues: latest.tasks.map { ($0.id, $0) })
@@ -772,12 +775,9 @@ private final class TaskEngine: @unchecked Sendable {
                     let id = item.task.id
                     guard isPending(item.ready), tasks[id] == item.task else { continue }
                     let startedAt = now()
-                    state.tasks[id]?.lastStartedAt = startedAt
-                    state.tasks[id]?.current?.startedAt = startedAt
-                    clearPending(id)
-                    running[id] = launch.handle
                     // Config writers cannot invalidate this definition before the signal.
                     launch.handle.resume()
+                    starts[id] = startedAt
                 }
             }
             gateFailure = nil
@@ -789,7 +789,11 @@ private final class TaskEngine: @unchecked Sendable {
         for launch in staged {
             let item = launch.item
             let id = item.task.id
-            if running[id] === launch.handle {
+            if let startedAt = starts[id] {
+                state.tasks[id]?.lastStartedAt = startedAt
+                state.tasks[id]?.current?.startedAt = startedAt
+                clearPending(id)
+                running[id] = launch.handle
                 watch(id, runID: item.ready.runID, handle: launch.handle)
                 finishPreparation()
                 released.append(item)

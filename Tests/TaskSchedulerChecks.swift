@@ -275,6 +275,9 @@ enum TaskSchedulerChecks {
             TaskDefinition(name: name, executable: "/bin/echo", arguments: ["hi"], workingDirectory: work.path, schedule: schedule)
         }
         func history(_ scheduler: TaskScheduler, _ id: String) -> [RunRecord] { scheduler.runtime(id)?.history ?? [] }
+        func waitForStart(_ scheduler: TaskScheduler, _ id: String) async throws {
+            try await waitFor("the run has a committed release time") { scheduler.runtime(id)?.current?.startedAt != nil }
+        }
 
         // 1. Sleep through several slots: one catch-up on wake, then the normal schedule.
         do {
@@ -284,11 +287,11 @@ enum TaskSchedulerChecks {
             try await scheduler.add(daily)
             expect(scheduler.nextWake == at("2026-03-01 12:00"), "timer armed for the first slot")
             clock.now = at("2026-03-01 12:00:01")
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
             expect(launcher.requests.count == 1 && history(scheduler, daily.id).last?.trigger == .scheduled, "on-time run")
             clock.now = at("2026-03-04 08:00") // slept through 2nd and 3rd
-            await scheduler.evaluate(); await settle()
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
             expect(launcher.requests.count == 2, "several missed slots run exactly once after wake (got \(launcher.requests.count))")
             expect(history(scheduler, daily.id).last?.trigger == .catchUp, "marked as catch-up")
             expect(scheduler.runtime(daily.id)?.lastDueAt == at("2026-03-03 12:00"), "records when it should have fired")
@@ -298,10 +301,10 @@ enum TaskSchedulerChecks {
             // 2. Shutdown / app not running: a new instance reading the same files catches up once.
             clock.now = at("2026-03-07 10:00")
             let restarted = await makeScheduler(store, launcher, clock)
-            await settle()
+            await restarted.waitUntilIdle()
             expect(launcher.requests.count == 3, "catch-up after the app was not running")
             let again = await makeScheduler(store, launcher, clock)
-            await settle()
+            await again.waitUntilIdle()
             expect(launcher.requests.count == 3, "a further restart does not repeat the run")
             _ = restarted; _ = again
         }
@@ -314,7 +317,7 @@ enum TaskSchedulerChecks {
             limited.catchUpLimitHours = 2
             try await scheduler.add(limited)
             clock.now = at("2026-03-01 18:00")
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
             expect(launcher.requests.isEmpty && history(scheduler, limited.id).last?.status == .skipped, "too late: skipped, not run")
             expect(scheduler.status(limited.id) == .finished(history(scheduler, limited.id).last!), "skipped is shown")
         }
@@ -329,7 +332,7 @@ enum TaskSchedulerChecks {
             while clock.now < end {
                 clock.now = clock.now.addingTimeInterval(10 * 60)
                 await scheduler.evaluate()
-                for _ in 0..<40 { await Task.yield() }
+                if scheduler.isActive(night.id) { await scheduler.waitUntilIdle() }
             }
             expect(launcher.requests.count == days, "one run per day across DST from \(start), got \(launcher.requests.count)")
             let slots = history(scheduler, night.id).compactMap(\.slot)
@@ -345,15 +348,15 @@ enum TaskSchedulerChecks {
             let noon = task("Noon", .daily(hour: 12, minute: 0))
             try await scheduler.add(noon)
             clock.now = at("2026-12-01 12:00:30")
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
             clock.calendar = zoned("Asia/Tokyo")
             clock.now = at("2026-12-01 13:00") // 21:00 in Tokyo
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
             expect(launcher.requests.count == 1, "moving east does not repeat today's run")
             expect(scheduler.nextWake == at("2026-12-02 12:00", "Asia/Tokyo"), "next run at 12:00 Tokyo time")
             clock.calendar = zoned("America/New_York")
             clock.now = at("2026-12-02 08:00", "America/New_York") // missed Tokyo noon while flying west
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
             expect(launcher.requests.count == 2, "a slot missed during the zone change runs once")
             expect(scheduler.nextWake == at("2026-12-02 12:00", "America/New_York"), "then local noon in the new zone")
         }
@@ -366,7 +369,7 @@ enum TaskSchedulerChecks {
             let every10 = task("Every 10", .interval(minutes: 10))
             try await scheduler.add(every10)
             clock.now = clock.now.addingTimeInterval(10 * 60 + 1)
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); try await waitForStart(scheduler, every10.id)
             expect(launcher.requests.count == 1, "first interval run")
             do {
                 try await scheduler.runNow(every10.id)
@@ -375,16 +378,16 @@ enum TaskSchedulerChecks {
             expect(launcher.requests.count == 1, "run now while running is refused")
             for minutes in [20, 30] {
                 clock.now = at("2026-12-01 10:00").addingTimeInterval(Double(minutes) * 60 + 1)
-                await scheduler.evaluate(); await settle()
+                await scheduler.evaluate()
             }
             expect(launcher.requests.count == 1, "no concurrent second run")
             expect(history(scheduler, every10.id).filter { $0.status == .skipped }.count == 2, "two slots skipped while running")
             if case .running = scheduler.status(every10.id) {} else { expect(false, "shown as running") }
             clock.now = at("2026-12-01 10:35")
-            launcher.runs[0].finish(RunOutcome(status: .succeeded, exitCode: 0)); await settle()
+            launcher.runs[0].finish(RunOutcome(status: .succeeded, exitCode: 0)); await scheduler.waitUntilIdle()
             expect(launcher.requests.count == 1, "finishing does not trigger an immediate extra run")
             clock.now = at("2026-12-01 10:40:01")
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); try await waitForStart(scheduler, every10.id)
             expect(launcher.requests.count == 2, "schedule resumes at the next slot")
         }
 
@@ -395,17 +398,22 @@ enum TaskSchedulerChecks {
             let scheduler = await makeScheduler(store, launcher, clock)
             let job = task("Slot boundary", .interval(minutes: 5))
             try await scheduler.add(job)
-            try await scheduler.runNow(job.id); await settle()
+            try await scheduler.runNow(job.id); try await waitForStart(scheduler, job.id)
             let slot = at("2026-12-01 11:05")
             clock.now = slot.addingTimeInterval(0.5)
             let exit = slot.addingTimeInterval(overlap ? 0.25 : -0.25)
             launcher.runs[0].finish(RunOutcome(status: .succeeded, endedAt: exit))
             if !overlap { await scheduler.evaluate() } // timer arrives before the completion callback
-            await settle()
+            if overlap { await scheduler.waitUntilIdle() }
+            else {
+                try await waitFor("the next slot starts after the previous run exits") {
+                    launcher.requests.count == 2 && scheduler.runtime(job.id)?.current?.startedAt != nil
+                }
+            }
             let skipped = history(scheduler, job.id).contains { $0.slot == slot && $0.status == .skipped }
             expect(skipped == overlap && launcher.requests.count == (overlap ? 1 : 2),
                    "the slot is only skipped when it precedes the leader's exit")
-            if !overlap { launcher.runs[1].finish(RunOutcome(status: .succeeded)); await settle() }
+            if !overlap { launcher.runs[1].finish(RunOutcome(status: .succeeded)); await scheduler.waitUntilIdle() }
         }
 
         do {
@@ -414,17 +422,17 @@ enum TaskSchedulerChecks {
             let scheduler = await makeScheduler(store, launcher, clock)
             let job = task("Recreated task", .interval(minutes: 10))
             try await scheduler.add(job)
-            try await scheduler.runNow(job.id); await settle()
+            try await scheduler.runNow(job.id); try await waitForStart(scheduler, job.id)
             let oldRun = launcher.runs[0]
             oldRun.deferStop = true
             try await scheduler.delete(scheduler.tasks.first { $0.id == job.id }!)
             try await scheduler.add(job)
-            try await scheduler.runNow(job.id); await settle()
+            try await scheduler.runNow(job.id); try await waitForStart(scheduler, job.id)
             let newRunID = scheduler.runtime(job.id)?.current?.runID
             oldRun.finish(RunOutcome(status: .stopped)); await settle()
             expect(scheduler.isActive(job.id) && newRunID != nil && scheduler.runtime(job.id)?.current?.runID == newRunID
                    && history(scheduler, job.id).isEmpty, "completion of the removed run leaves the replacement run alone")
-            launcher.runs[1].finish(RunOutcome(status: .succeeded)); await settle()
+            launcher.runs[1].finish(RunOutcome(status: .succeeded)); await scheduler.waitUntilIdle()
             expect(history(scheduler, job.id).last?.id == newRunID, "only the replacement run is recorded")
         }
 
@@ -435,7 +443,7 @@ enum TaskSchedulerChecks {
             let job = task("Job", .daily(hour: 12, minute: 0))
             try await crashed.add(job)
             clock.now = at("2026-12-01 12:00:01")
-            await crashed.evaluate(); await settle()
+            await crashed.evaluate(); try await waitForStart(crashed, job.id)
             let saved = try JSONDecoder.processes.decode(TaskStateFile.self, from: Data(contentsOf: store.stateURL))
             expect(saved.tasks[job.id]?.current?.pid == launcher.runs[0].pid, "PID is on disk while the run is going")
             clock.now = at("2026-12-01 12:05")
@@ -455,7 +463,7 @@ enum TaskSchedulerChecks {
             let job = task("Job", .daily(hour: 12, minute: 0))
             try await crashed.add(job)
             clock.now = at("2026-12-01 12:00:01")
-            await crashed.evaluate(); await settle()
+            await crashed.evaluate(); try await waitForStart(crashed, job.id)
             let survivor = FakeRun(pid: launcher.runs[0].pid, auto: nil)
             launcher.adoptable = survivor
             let recovered = await makeScheduler(store, launcher, clock)
@@ -467,7 +475,7 @@ enum TaskSchedulerChecks {
             } catch TaskScheduler.EditError.runAlreadyActive {}
             await settle()
             expect(launcher.requests.count == 1, "no second run beside an adopted one")
-            survivor.finish(RunOutcome(status: .interrupted, summary: "exit code unknown")); await settle()
+            survivor.finish(RunOutcome(status: .interrupted, summary: "exit code unknown")); await recovered.waitUntilIdle()
             expect(history(recovered, job.id).last?.status == .interrupted && launcher.requests.count == 1, "adopted run completes once")
         }
 
@@ -505,10 +513,10 @@ enum TaskSchedulerChecks {
             let job = task("Job", .interval(minutes: 30))
             try await scheduler.add(job)
             clock.now = at("2026-12-01 11:30:01")
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); try await waitForStart(scheduler, job.id)
             try await scheduler.setEnabled(scheduler.tasks.first { $0.id == job.id }!, false)
             if case .running = scheduler.status(job.id) {} else { expect(false, "still running after disable") }
-            launcher.runs[0].finish(RunOutcome(status: .succeeded, exitCode: 0)); await settle()
+            launcher.runs[0].finish(RunOutcome(status: .succeeded, exitCode: 0)); await scheduler.waitUntilIdle()
             expect(scheduler.status(job.id) == .disabled && history(scheduler, job.id).last?.status == .succeeded, "finished, now disabled")
             clock.now = at("2026-12-01 14:00")
             await scheduler.evaluate(); await settle()
@@ -516,9 +524,9 @@ enum TaskSchedulerChecks {
             // Re-enabling does not catch up the disabled period.
             try await scheduler.setEnabled(scheduler.tasks.first { $0.id == job.id }!, true); await settle()
             expect(launcher.requests.count == 1, "enabling starts counting from now")
-            try await scheduler.runNow(job.id); await settle()
+            try await scheduler.runNow(job.id); try await waitForStart(scheduler, job.id)
             expect(launcher.requests.count == 2 && scheduler.runtime(job.id)?.current?.trigger == .manual, "run now works")
-            try await scheduler.stop(job.id); await settle()
+            try await scheduler.stop(job.id); await scheduler.waitUntilIdle()
             expect(history(scheduler, job.id).last?.status == .stopped && history(scheduler, job.id).last?.trigger == .manual && scheduler.failedTaskNames.isEmpty, "stopped by user is not a failure")
         }
 
@@ -537,12 +545,12 @@ enum TaskSchedulerChecks {
             edit("--enable-task", at: at("2026-12-01 11:45"))
             clock.now = at("2026-12-01 11:50")
             let reopened = await makeScheduler(store, launcher, clock)
-            await settle()
+            await reopened.waitUntilIdle()
             expect(launcher.requests.isEmpty && reopened.runtime(job.id)?.anchor == at("2026-12-01 11:45")
                    && reopened.nextRun(job.id) == at("2026-12-01 12:15"), "offline enabling starts a new schedule at the edit time")
             clock.now = at("2026-12-01 12:20")
             let later = await makeScheduler(store, launcher, clock)
-            await settle()
+            await later.waitUntilIdle()
             expect(launcher.requests.count == 1 && history(later, job.id).last?.slot == at("2026-12-01 12:15"),
                    "a missed slot after re-enabling still catches up")
         }
@@ -561,7 +569,7 @@ enum TaskSchedulerChecks {
             expect(scheduler.configError == nil && scheduler.runtime(job.id)?.current == nil
                    && history(scheduler, job.id).last?.status == .interrupted, "repair activates recovery for persisted claims")
             clock.now = at("2026-12-01 11:20")
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
             expect(launcher.requests.count == 1, "future slots run after repairing startup damage")
         }
 
@@ -593,7 +601,7 @@ enum TaskSchedulerChecks {
             let job = task("New schedule", .interval(minutes: 5))
             try await scheduler.add(job)
             clock.now = at("2026-12-01 11:05")
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
             expect(scheduler.runtime(job.id)?.lastDueAt == clock.now, "old revision consumed its slot")
             clock.now = at("2026-12-01 10:05")
             let original = scheduler.tasks[0]
@@ -741,14 +749,15 @@ enum TaskSchedulerChecks {
             _ = try store.modify(now: { clock.now }) { $0.tasks[0].needsNetwork.toggle() }
             clock.now += 300
             await scheduler.evaluate()
-            await settle()
+            if initiallyRequired { await scheduler.waitUntilIdle() }
+            else { try await waitFor("the new network setting starts a wait") { await network.count == 1 } }
             let waits = await network.count
             expect(waits == (initiallyRequired ? 0 : 1) && launcher.requests.count == (initiallyRequired ? 1 : 0),
                    "a due slot reconciles the latest network setting before deciding to wait")
             if !initiallyRequired {
                 _ = try store.modify(now: { clock.now }) { $0.tasks[0].arguments = ["after wait"] }
                 await network.allowFirst()
-                await settle()
+                await scheduler.waitUntilIdle()
                 expect(launcher.requests.map(\.argv) == [["/bin/echo", "after wait"]],
                        "the launch definition is checked again after the network wait")
             }
@@ -763,9 +772,7 @@ enum TaskSchedulerChecks {
             try await scheduler.add(job)
             clock.now = clock.now.addingTimeInterval(edit == "manual" ? 1 : 600)
             if edit == "manual" { try await scheduler.runNow(job.id) } else { await scheduler.evaluate() }
-            await settle()
-            let waiting = await network.count
-            expect(waiting == 1, "the claimed run waits for its network")
+            try await waitFor("the claimed run waits for its network") { await network.count == 1 }
             _ = try store.modify(now: { clock.now }) { config in
                 switch edit {
                 case "disable": config.tasks[0].enabled = false
@@ -779,7 +786,7 @@ enum TaskSchedulerChecks {
                 }
             }
             await network.allowFirst()
-            await settle()
+            await scheduler.waitUntilIdle()
             if edit == "command" || edit == "manual" {
                 expect(launcher.requests.map(\.argv) == [["/bin/echo", "updated"]], "pending run uses latest argv")
             } else {
@@ -854,16 +861,17 @@ enum TaskSchedulerChecks {
             job.needsNetwork = true
             try await scheduler.add(job)
             try await scheduler.runNow(job.id)
-            await settle()
-            let waiting = await network.count
-            expect(waiting == 1 && scheduler.status(job.id) == .waitingForNetwork, "run is held before spawning")
+            try await waitFor("run is held before spawning") {
+                let waiting = await network.count
+                return waiting == 1 && scheduler.status(job.id) == .waitingForNetwork
+            }
             try store.write(Data("{bad".utf8), to: store.configURL)
             if reload {
                 await scheduler.reloadFromDisk()
                 expect(!scheduler.isActive(job.id), "reload immediately cancels the pending start")
             }
             await network.allowFirst()
-            await settle()
+            await scheduler.waitUntilIdle()
             expect(launcher.requests.isEmpty && history(scheduler, job.id).last?.status == .stopped
                    && scheduler.configError != nil, "broken disk config prevents spawning with or without a reload")
         }
@@ -875,18 +883,18 @@ enum TaskSchedulerChecks {
             var job = task("Reused ID", .interval(minutes: 30))
             job.needsNetwork = true
             try await scheduler.add(job)
-            try await scheduler.runNow(job.id); await settle()
+            try await scheduler.runNow(job.id)
+            try await waitFor("the removed task has a pending callback") { await network.count == 1 }
             try await scheduler.delete(scheduler.tasks.first { $0.id == job.id }!)
             try await scheduler.add(job)
-            try await scheduler.runNow(job.id); await settle()
-            let waiting = await network.count
-            expect(waiting == 2, "both network callbacks are pending")
+            try await scheduler.runNow(job.id)
+            try await waitFor("both network callbacks are pending") { await network.count == 2 }
             await network.allowFirst()
             await settle()
             expect(scheduler.status(job.id) == .waitingForNetwork && launcher.requests.isEmpty,
                    "the removed task's callback leaves the new task waiting")
             await network.allowFirst()
-            await settle()
+            await scheduler.waitUntilIdle()
             expect(launcher.requests.count == 1, "only the new task starts")
         }
 
@@ -911,7 +919,7 @@ enum TaskSchedulerChecks {
             expect(preserved == original, "unreadable state was not replaced")
             clock.now = clock.now.addingTimeInterval(300)
             await scheduler.evaluate(retryState: true)
-            await settle()
+            await scheduler.waitUntilIdle()
             expect(scheduler.warning == nil && scheduler.nextWake != nil && launcher.requests.count == 1,
                    "waking after the state is readable again activates scheduling and catches up")
         }
@@ -923,7 +931,7 @@ enum TaskSchedulerChecks {
             job.needsNetwork = true
             try await scheduler.add(job)
             clock.now = at("2026-12-01 12:00:01")
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
             expect(launcher.requests.count == 1 && launcher.requests[0].notes.first?.contains("no network") == true, "runs after the network wait")
         }
 
@@ -967,7 +975,7 @@ enum TaskSchedulerChecks {
             }
             if failClaim { try blockSave() } else { launcher.afterSpawn = { _ in try blockSave() } }
             try await scheduler.runNow(job.id)
-            await settle()
+            await scheduler.waitUntilIdle()
             expect(history(scheduler, job.id).last?.status == .launchFailed && scheduler.runtime(job.id)?.current == nil,
                    "failed write is reported as a launch failure")
             if failClaim {
@@ -985,10 +993,10 @@ enum TaskSchedulerChecks {
             let job = task("Broken tool", .daily(hour: 12, minute: 0))
             try await scheduler.add(job)
             clock.now = at("2026-12-01 12:00:01")
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
             expect(history(scheduler, job.id).last?.status == .launchFailed && scheduler.failedTaskNames == ["Broken tool"], "launch failure recorded")
             launcher.failLaunch = false
-            try await scheduler.runNow(job.id); await settle()
+            try await scheduler.runNow(job.id); await scheduler.waitUntilIdle()
             expect(scheduler.failedTaskNames.isEmpty, "a later success clears the indicator")
             expect(launcher.requests[0].argv == ["/bin/echo", "hi"], "argv passed without a shell")
             expect(launcher.requests[0].environment["PROCESSES_TASK_RUN"] == "\(job.id)/\(launcher.requests[0].runID)", "run marker set")

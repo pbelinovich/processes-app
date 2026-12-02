@@ -281,7 +281,7 @@ struct TaskStore: Sendable {
             if let deadline, failure == EWOULDBLOCK || failure == EINTR {
                 let remaining = ContinuousClock.now.duration(to: deadline)
                 guard remaining > .zero else { throw Failure.configLockTimedOut }
-                // flock has no timed API. Retry only on this worker during a contended edit.
+                // flock has no timed API. Poll on the worker up to the caller's deadline.
                 let pause = min(remaining, .milliseconds(20)).components
                 Thread.sleep(forTimeInterval: Double(pause.seconds) + Double(pause.attoseconds) / 1e18)
             } else if failure != EINTR {
