@@ -130,6 +130,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     var onOpenWindow: (() -> Void)?
     private let editorWindow = TaskEditorWindow()
     private var expandedTask: String?
+    private let taskPreview = TaskPreviewResolver()
+    private let taskDateContext: () -> TaskRowModel.DateContext
+    private var renderedTaskDates: TaskRowModel.DateContext?
     private var fullTaskHistory = false
     private var taskTicker: Timer?
     private var completedTaskTails: [String: (runID: String, path: String, lines: [String])] = [:]
@@ -137,6 +140,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private let scroll = NSScrollView()
     let systemSummary = SystemSummaryView()
     private let sampleSystem: @Sendable () async -> SystemInformation
+    private var inFlightSystemSample: Task<SystemInformation, Never>?
     private var systemTask: Task<Void, Never>?
     private var systemRefreshPending = false
     private var panelIsOpen = false
@@ -153,12 +157,16 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private let sleepVerificationInterval: TimeInterval
     private var sleepVerificationTimer: Timer?
     private var snapshot: AttributedSnapshot = .empty
+    private var hasCurrentFullSnapshot = false
+    private var latestBadgeCount: Int?
     private var projectByPID: [pid_t: String]?
     private(set) var rows: [ProcessRow] = []
+    private var renderedTab: Int?
     private var otherExpanded = false
     private var timer: Timer?
     private var backgroundUpdates = false
-    private let captureSnapshot: (@Sendable () async -> AttributedSnapshot)?
+    enum CaptureMode: Sendable { case badge, full }
+    private let captureSnapshot: @Sendable (CaptureMode) async -> AttributedSnapshot
     private var refreshTask: Task<Void, Never>?
     private var refreshPending = false
     private var bulkStopCheck: Task<Void, Never>?
@@ -177,16 +185,22 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     var onSnapshot: ((AttributedSnapshot) -> Void)?
     var onSleepState: ((Bool?) -> Void)?
 
-    init(captureSnapshot: (@Sendable () async -> AttributedSnapshot)? = nil, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil,
+    init(captureSnapshot: @escaping @Sendable (CaptureMode) async -> AttributedSnapshot = { mode in
+            await Task.detached(priority: .utility) {
+                mode == .badge ? Attribution.badgeSnapshot() : Attribution.snapshot()
+            }.value
+        }, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil,
         sleepVerificationInterval: TimeInterval = 60,
         stopProcessTree: @escaping @Sendable ([ProcessEntry]) async -> StopResult = { await ProcessService.stop($0) },
-        sampleSystem: @escaping @Sendable () async -> SystemInformation = { await SystemInformation.read() }) {
+        sampleSystem: @escaping @Sendable () async -> SystemInformation = { await SystemInformation.read() },
+        taskDateContext: @escaping () -> TaskRowModel.DateContext = { .init() }) {
         self.captureSnapshot = captureSnapshot
         self.sleepControl = sleepControl
         self.setIdleSleepAssertion = setIdleSleepAssertion ?? IdleSleepAssertion().setEnabled
         self.sleepVerificationInterval = sleepVerificationInterval
         self.stopProcessTree = stopProcessTree
         self.sampleSystem = sampleSystem
+        self.taskDateContext = taskDateContext
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -429,7 +443,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         showCachedRows()
         refreshSleepState()
         scheduleRefresh(every: 3, tolerance: 0.3)
-        refreshNow()
+        refreshSystemInformation()
+        requestProcessRefresh()
         view.window?.makeFirstResponder(search)
     }
 
@@ -451,6 +466,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         timer = nil
         taskTicker?.invalidate()
         taskTicker = nil
+        taskPreview.cancelPendingLookup()
         if backgroundUpdates { scheduleRefresh(every: 15, tolerance: 3) }
         // A pending snapshot and stop continue when the popover closes.
     }
@@ -460,6 +476,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         let refreshTimer = Timer(timeInterval: seconds, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.refreshTaskDatesIfNeeded()
                 self.refreshSystemInformation()
                 self.refreshIfNeeded()
             }
@@ -470,7 +487,12 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     @objc func refreshNow() {
+        if panelIsOpenForTasks { rebuildRows() }
         refreshSystemInformation()
+        requestProcessRefresh()
+    }
+
+    private func requestProcessRefresh() {
         if refreshTask != nil || bulkStopCheck != nil { refreshPending = true }
         refreshIfNeeded()
     }
@@ -478,22 +500,27 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private func refreshIfNeeded() {
         guard refreshTask == nil, bulkStopCheck == nil else { return }
         refreshPending = false
-        let badgeOnly = !panelIsOpen && captureSnapshot == nil
+        let mode: CaptureMode = !panelIsOpen || panelIsOpenForTasks ? .badge : .full
         refreshTask = Task { [weak self, captureSnapshot] in
-            let result: AttributedSnapshot
-            if let captureSnapshot {
-                result = await captureSnapshot()
-            } else {
-                result = await Task.detached(priority: .utility) {
-                    badgeOnly ? Attribution.badgeSnapshot() : Attribution.snapshot()
-                }.value
-            }
+            let result = await captureSnapshot(mode)
             guard let self else { return }
-            if badgeOnly { onSnapshot?(result) }
+            if mode == .badge { receiveBadge(result) }
             else { receive(result) }
             refreshTask = nil
             if refreshPending { refreshIfNeeded() }
         }
+    }
+
+    /// The popover and quick menu can await the same sample across a visibility change.
+    func systemSample() -> Task<SystemInformation, Never> {
+        if let inFlightSystemSample { return inFlightSystemSample }
+        let sample = Task { [weak self, sampleSystem] in
+            let information = await sampleSystem()
+            self?.inFlightSystemSample = nil
+            return information
+        }
+        inFlightSystemSample = sample
+        return sample
     }
 
     private func refreshSystemInformation() {
@@ -502,8 +529,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             systemRefreshPending = true
             return
         }
-        systemTask = Task { [weak self, sampleSystem] in
-            let information = await sampleSystem()
+        let sample = systemSample()
+        systemTask = Task { [weak self] in
+            let information = await sample.value
             guard let self else { return }
             systemTask = nil
             guard panelIsOpen else { return }
@@ -515,8 +543,17 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         }
     }
 
+    private func receiveBadge(_ result: AttributedSnapshot) {
+        latestBadgeCount = result.leftoverCount
+        // Equal counts can still represent different processes.
+        hasCurrentFullSnapshot = false
+        if panelIsOpen, !panelIsOpenForTasks { rebuildRows() }
+        onSnapshot?(result)
+    }
+
     func receive(_ result: AttributedSnapshot) {
         snapshot = result
+        hasCurrentFullSnapshot = true
         projectByPID = nil
         if !expandedSessions.isEmpty || !searchDisclosure.isEmpty {
             let sessionIDs = Set((result.liveSessions + result.leftoverSessions).map(\.id))
@@ -542,8 +579,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     func selectTab(_ index: Int) {
         _ = view
         tabs.selectedSegment = index
-        updateSearchPlaceholder()
-        rebuildRows()
+        filtersChanged()
     }
 
     func setQuery(_ value: String) {
@@ -553,7 +589,12 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func controlTextDidChange(_ obj: Notification) { searchDisclosure = [:]; searchOtherExpanded = nil; rebuildRows() }
-    @objc private func filtersChanged() { updateSearchPlaceholder(); rebuildRows() }
+    @objc private func filtersChanged() {
+        let leavingTasks = panelIsOpen && renderedTab == Self.tasksTab && !panelIsOpenForTasks
+        updateSearchPlaceholder()
+        rebuildRows()
+        if leavingTasks { requestProcessRefresh() }
+    }
 
     private func updateSearchPlaceholder() {
         search.placeholderString = tabs.selectedSegment == Self.tasksTab ? "Name, command, or folder" : "Name, port, project, or PID"
@@ -569,10 +610,13 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         session.processes.filter { $0.depth == 0 && matches($0.entry, query: query, project: session.projectPath + " " + session.kind.displayName) }
     }
 
-    private func rebuildRows() {
+    private func rebuildRows(taskDates: TaskRowModel.DateContext? = nil) {
         guard panelIsOpen else { return }
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !query.isEmpty, tabs.selectedSegment != Self.tasksTab, projectByPID == nil { indexProjects() }
+        let showsProcesses = !panelIsOpenForTasks
+        let loadingProcesses = showsProcesses && !hasCurrentFullSnapshot
+        if !query.isEmpty, showsProcesses, !loadingProcesses, projectByPID == nil { indexProjects() }
+        if tabs.selectedSegment != Self.tasksTab { taskPreview.cancelPendingLookup() }
         var nextRows: [ProcessRow] = []
         var processCount = 0
         let now = Int(Date().timeIntervalSince1970)
@@ -600,8 +644,12 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
                 for item in ordered { appendProcess(item, leftover: leftover) }
             }
         }
-        if tabs.selectedSegment == Self.tasksTab {
-            appendTaskRows(query: query, rows: &nextRows)
+        if panelIsOpenForTasks {
+            let dates = taskDates ?? taskDateContext()
+            renderedTaskDates = dates
+            appendTaskRows(query: query, dateContext: dates, rows: &nextRows)
+        } else if loadingProcesses {
+            nextRows.append(.message("Loading processes…"))
         } else if tabs.selectedSegment == 1 {
             let matching = snapshot.all.filter { matches($0, query: query) }
             processCount = matching.count
@@ -634,10 +682,17 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             }
         }
         if nextRows.isEmpty { nextRows = [.message("No results found")] }
-        let text = statusMessage ?? (tabs.selectedSegment == Self.tasksTab ? taskStatusLine
-            : tabs.selectedSegment == 1
-            ? "Processes: \(processCount) · RSS · every 3 s"
-            : "Sessions: \(snapshot.liveSessions.count) · left behind: \(snapshot.leftoverCount) · every 3 s")
+        let defaultStatus: String
+        if panelIsOpenForTasks {
+            defaultStatus = taskStatusLine
+        } else if loadingProcesses {
+            defaultStatus = latestBadgeCount.map { "Left behind: \($0)" } ?? ""
+        } else if tabs.selectedSegment == 1 {
+            defaultStatus = "Processes: \(processCount) · RSS · every 3 s"
+        } else {
+            defaultStatus = "Sessions: \(snapshot.liveSessions.count) · left behind: \(snapshot.leftoverCount) · every 3 s"
+        }
+        let text = statusMessage ?? defaultStatus
         if status.stringValue != text { status.stringValue = text }
         let tooltip = stopErrors ?? text
         if status.toolTip != tooltip { status.toolTip = tooltip }
@@ -645,8 +700,52 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         updateTaskTicker()
     }
 
+    /// Find a cheap alignment before asking the diff to find the best one.
+    /// Each mismatch either consumes the edit budget or ends the check.
+    static func rowChanges(from previous: [ProcessRow.Identity], to next: [ProcessRow.Identity])
+        -> CollectionDifference<ProcessRow.Identity>? {
+        if previous == next { return CollectionDifference([]) }
+        var budget = 24
+        guard abs(previous.count - next.count) <= budget else { return nil }
+        var oldIndex = 0
+        var newIndex = 0
+        while oldIndex < previous.count, newIndex < next.count {
+            if previous[oldIndex] == next[newIndex] {
+                oldIndex += 1
+                newIndex += 1
+                continue
+            }
+            guard budget > 0 else { return nil }
+            let oldLookahead = previous[(oldIndex + 1)..<min(previous.count, oldIndex + budget + 1)]
+            let newLookahead = next[(newIndex + 1)..<min(next.count, newIndex + budget + 1)]
+            let removal = oldLookahead.firstIndex(of: next[newIndex]).map { $0 - oldIndex }
+            let insertion = newLookahead.firstIndex(of: previous[oldIndex]).map { $0 - newIndex }
+            if let insertion, insertion <= (removal ?? budget) {
+                newIndex += insertion
+                budget -= insertion
+            } else if let removal {
+                oldIndex += removal
+                budget -= removal
+            } else {
+                oldIndex += 1
+                newIndex += 1
+                budget -= 2
+            }
+        }
+        guard previous.count - oldIndex + next.count - newIndex <= budget else { return nil }
+        return next.difference(from: previous)
+    }
+
     private func applyRows(_ nextRows: [ProcessRow]) {
-        let changes = nextRows.map(\.identity).difference(from: rows.map(\.identity))
+        let tab = tabs.selectedSegment
+        let changes = renderedTab == tab ? Self.rowChanges(from: rows.map(\.identity), to: nextRows.map(\.identity)) : nil
+        renderedTab = tab
+        guard let changes else {
+            rows = nextRows
+            table.reloadData()
+            resizeForRows()
+            return
+        }
         var removed = IndexSet()
         var inserted = IndexSet()
         for change in changes {
@@ -763,7 +862,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private func confirmStopAll() {
-        guard stopTask == nil, bulkStopCheck == nil else { return }
+        guard hasCurrentFullSnapshot, stopTask == nil, bulkStopCheck == nil else { return }
         let items = snapshot.leftoverSessions.flatMap { $0.processes.filter { $0.depth == 0 } }
         guard !items.isEmpty else { return }
         let alert = NSAlert()
@@ -785,12 +884,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         bulkStopCheck = Task { [weak self, captureSnapshot] in
             await inFlight?.value
             // Start a full capture after confirmation, even if the popover has closed.
-            let fresh: AttributedSnapshot
-            if let captureSnapshot {
-                fresh = await captureSnapshot()
-            } else {
-                fresh = await Task.detached(priority: .utility) { Attribution.snapshot() }.value
-            }
+            let fresh = await captureSnapshot(.full)
             guard let self else { return }
             receive(fresh)
             bulkStopCheck = nil
@@ -816,7 +910,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func stopItems(_ items: [AttributedProcess]) {
-        guard stopTask == nil, bulkStopCheck == nil else { return }
+        guard hasCurrentFullSnapshot, stopTask == nil, bulkStopCheck == nil else { return }
         var seen: Set<pid_t> = []
         let tree = items.flatMap(\.tree).filter { seen.insert($0.pid).inserted }
         guard !tree.isEmpty else { return }
@@ -900,8 +994,18 @@ func uiProcessCount(_ count: Int) -> String {
 // MARK: Background tasks tab
 
 extension ProcessListController {
-    private func appendTaskRows(query: String, rows: inout [ProcessRow]) {
-        guard let scheduler else { rows.append(.message("Background tasks are not available")); return }
+    private func refreshTaskDatesIfNeeded() {
+        guard panelIsOpenForTasks else { return }
+        let dates = taskDateContext()
+        if dates != renderedTaskDates { rebuildRows(taskDates: dates) }
+    }
+
+    private func appendTaskRows(query: String, dateContext: TaskRowModel.DateContext, rows: inout [ProcessRow]) {
+        guard let scheduler else {
+            taskPreview.cancelPendingLookup()
+            rows.append(.message("Background tasks are not available"))
+            return
+        }
         if let error = scheduler.configError {
             let copy = error.backup.map { " A copy is at \(($0 as NSString).abbreviatingWithTildeInPath)." } ?? ""
             rows.append(.notice("⚠ \(error.message) Nothing will run.\(copy)", error.backup == nil ? nil : "Start over…") { [weak self] in
@@ -929,10 +1033,11 @@ extension ProcessListController {
         } else if tasks.isEmpty && !query.isEmpty {
             rows.append(.message("No results found"))
         }
-        let dateContext = TaskRowModel.DateContext()
+        let expandedDefinition = tasks.first { $0.id == expandedTask }
+        let command = taskPreview.command(for: expandedDefinition) { [weak self] in self?.tasksDidChange() }
         for task in tasks {
             let expanded = expandedTask == task.id
-            let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded, dateContext: dateContext) { run in
+            let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded, dateContext: dateContext, command: command) { run in
                 completedTail(for: task.id, run: run)
             }
             rows.append(.task(model, expanded))
@@ -1019,7 +1124,16 @@ extension ProcessListController {
 
     private func setTask(_ task: TaskDefinition, enabled: Bool) {
         do { try scheduler?.setEnabled(task, enabled) }
-        catch { statusMessage = error.localizedDescription }
+        catch {
+            statusMessage = error.localizedDescription
+            // The switch changes before its action. An unchanged row diff will leave it alone.
+            let id = task.id
+            if let current = scheduler?.tasks.first(where: { $0.id == id }),
+               let row = rows.firstIndex(where: { $0.identity == .task(id) }),
+               let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? TaskCell {
+                cell.toggle.state = current.enabled ? .on : .off
+            }
+        }
         rebuildRows()
     }
 

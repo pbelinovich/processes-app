@@ -20,14 +20,99 @@ enum TaskUIChecks {
         }
     }
 
+    private actor HeldPreviewLookups {
+        private(set) var lookups: [TaskPreviewResolver.Lookup] = []
+        private var pending: CheckedContinuation<TaskPreviewResolver.Executable, Never>?
+
+        func resolve(_ lookup: TaskPreviewResolver.Lookup) async -> TaskPreviewResolver.Executable {
+            lookups.append(lookup)
+            return await withCheckedContinuation { pending = $0 }
+        }
+
+        func complete(_ path: String) {
+            let continuation = pending
+            pending = nil
+            continuation?.resume(returning: .init(path: path, isExecutable: true))
+        }
+    }
+
+    @MainActor
+    private static func waitUntil(attempts: Int = 200, _ condition: () async -> Bool) async throws {
+        for _ in 0..<attempts {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        preconditionFailure("Timed out waiting for the task UI")
+    }
+
+    @MainActor
+    private static func checkPreviewResolution() async throws {
+        let lookups = HeldPreviewLookups()
+        let resolver = TaskPreviewResolver(resolve: { await lookups.resolve($0) })
+        var first = TaskDefinition(name: "Preview", executable: "fixture", workingDirectory: "/tmp", schedule: .daily(hour: 12, minute: 0))
+        first.path = "/old"
+        var second = first
+        second.environment["PATH"] = "/updated"
+        var updates = 0
+        precondition(resolver.command(for: first) { updates += 1 } == nil)
+        try await waitUntil { await lookups.lookups.count == 1 }
+        precondition(resolver.command(for: second) { updates += 1 } == nil)
+        await lookups.complete("/old/fixture")
+        try await waitUntil { await lookups.lookups.count == 2 }
+        precondition(updates == 0, "Completing an obsolete PATH lookup must not publish a preview")
+        await lookups.complete("/updated/fixture")
+        try await waitUntil { updates == 1 }
+        second.arguments = ["new argument"]
+        second.timeoutMinutes = 90
+        let cached = resolver.command(for: second) { preconditionFailure("Reused lookup must not publish again") }
+        precondition(cached?.argv == ["/updated/fixture", "new argument"], "Arguments and unrelated edits reuse the executable lookup")
+        let paths = await lookups.lookups.map(\.path)
+        precondition(paths == ["/old", "/updated"], "Only changes to effective lookup inputs probe again")
+    }
+
+    @MainActor
+    private static func checkTaskDateRefresh(in directory: URL) async throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let fixtureNow = utc.date(from: DateComponents(year: 2027, month: 1, day: 6, hour: 13))!
+        var displayNow = fixtureNow
+        let sleep = SleepControl(run: { _, _ in .init(status: 0, output: "") })
+        let list = ProcessListController(captureSnapshot: { _ in .empty }, sleepControl: sleep,
+            sampleSystem: { .init(cpuPercent: nil, memoryBytes: nil, freeDiskBytes: nil, uptime: 0) },
+            taskDateContext: { .init(now: displayNow, calendar: utc) })
+        list.scheduler = try UITaskFixtures.scheduler(in: directory, now: fixtureNow)
+        list.scheduler?.calendar = { utc }
+        list.selectTab(ProcessListController.tasksTab)
+        list.startUpdating()
+        defer { list.stopUpdating() }
+
+        func reportTitle() -> String {
+            let index = list.rows.firstIndex {
+                if case .task(let model, _) = $0 { return model.task.id == "report" }
+                return false
+            }!
+            return (list.tableView(list.table, viewFor: nil, row: index) as! TaskCell).titleLabel.stringValue
+        }
+
+        precondition(reportTitle().contains("next tomorrow "), "The next run begins on the following calendar day")
+        displayNow = utc.startOfDay(for: utc.date(byAdding: .day, value: 1, to: fixtureNow)!)
+        try await waitUntil(attempts: 500) { !reportTitle().contains("next tomorrow ") }
+        displayNow = fixtureNow
+        list.refreshNow()
+        precondition(reportTitle().contains("next tomorrow "), "Explicit Refresh updates Tasks date labels synchronously")
+        print("PASS: a visible Tasks tab refreshes relative dates at rollover and on Refresh")
+    }
+
     @MainActor
     static func main() async throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        try await checkPreviewResolution()
         let output = ProcessInfo.processInfo.environment["PROCESSES_SCREENSHOT_DIR"] ?? "/tmp/processes-ui-04"
         try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-task-ui-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
+        try await checkTaskDateRefresh(in: root.appendingPathComponent("date-refresh"))
 
         func cache(_ view: NSView, name: String) throws {
             guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { fatalError("No bitmap") }
@@ -79,6 +164,9 @@ enum TaskUIChecks {
             // A fresh controller: resizing an already laid-out offscreen window does not move the header.
             let (expanded, expandedWindow) = try controller(dark: dark)
             expanded.toggleTask("report")
+            try await waitUntil {
+                expanded.rows.contains { if case .taskDetails(let model, _) = $0 { return model.commandText.hasPrefix("/opt/homebrew/bin/gh") }; return false }
+            }
             layout(expanded, expandedWindow)
             try cache(expanded.view, name: dark ? "task-expanded-dark" : "task-expanded-light")
             withExtendedLifetime(expandedWindow) {}
@@ -87,6 +175,7 @@ enum TaskUIChecks {
         // Interactions and states.
         let network = HeldNetwork()
         let (list, window) = try controller(dark: true, login: false, network: network)
+        let storeDirectory = root.appendingPathComponent("store-\(index)")
         layout(list, window)
         precondition(list.openAtLogin.state == .off && list.openAtLogin.title == "Open at login", "login checkbox reflects the system state")
         precondition(!list.openAtLogin.frame.intersects(list.preventSleep.frame) && list.view.bounds.contains(list.openAtLogin.frame)
@@ -174,6 +263,10 @@ enum TaskUIChecks {
 
         list.activateRow(taskRow(list, "report"))
         let completedDetail = taskRow(list, "report") + 1
+        try await waitUntil {
+            guard case .taskDetails(let model, _) = list.rows[completedDetail] else { return false }
+            return model.commandText.hasPrefix("/opt/homebrew/bin/gh")
+        }
         guard case .taskDetails(let originalReport, _) = list.rows[completedDetail],
               let reportLog = originalReport.logPath else { fatalError() }
         precondition(!originalReport.tail.isEmpty)
@@ -202,7 +295,12 @@ enum TaskUIChecks {
 
         list.activateRow(taskRow(list, "backup"))
         precondition(list.rows.filter { if case .taskDetails = $0 { return true }; return false }.count == 1, "only one task expands at a time")
-        guard case .taskDetails(let backupModel, _) = list.rows[taskRow(list, "backup") + 1] else { fatalError() }
+        let backupDetail = taskRow(list, "backup") + 1
+        try await waitUntil {
+            guard case .taskDetails(let model, _) = list.rows[backupDetail] else { return false }
+            return model.commandText.hasPrefix("/usr/bin/rsync")
+        }
+        guard case .taskDetails(let backupModel, _) = list.rows[backupDetail] else { fatalError() }
         let fields = TaskDetailsCell.fieldValues(backupModel)
         precondition(fields.contains { $0.0 == "Last run" && $0.1.contains("Failed: exit 23") && $0.1.contains("not mounted") }, "last result with exit code and summary")
         precondition(fields.contains { $0.0 == "Command" && $0.1.hasPrefix("/usr/bin/rsync -a") }, "command shows the exact argv")
@@ -210,7 +308,16 @@ enum TaskUIChecks {
         precondition(list.rows.filter { if case .task = $0 { return true }; return false }.count == 1, "search filters tasks by command")
         list.setQuery("")
         let toggleRow = taskRow(list, "report")
-        let cell = list.tableView(list.table, viewFor: nil, row: toggleRow) as! TaskCell
+        list.table.scrollRowToVisible(toggleRow)
+        let cell = list.table.view(atColumn: 0, row: toggleRow, makeIfNecessary: true) as! TaskCell
+        let lock = storeDirectory.appendingPathComponent(".tasks.lock")
+        if FileManager.default.fileExists(atPath: lock.path) { try FileManager.default.removeItem(at: lock) }
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+        cell.toggle.state = .off
+        cell.toggle.sendAction(cell.toggle.action, to: cell.toggle.target)
+        precondition(scheduler.tasks.first { $0.id == "report" }?.enabled == true && cell.toggle.state == .on,
+                     "A failed config transaction restores the displayed switch from the committed task")
+        try FileManager.default.removeItem(at: lock)
         cell.toggle.state = .off
         cell.toggle.sendAction(cell.toggle.action, to: cell.toggle.target)
         precondition(scheduler.tasks.first { $0.id == "report" }?.enabled == false && scheduler.status("report") == .disabled, "switch disables the task")
@@ -226,11 +333,35 @@ enum TaskUIChecks {
             editor.view.layoutSubtreeIfNeeded()
             editorWindow.setContentSize(editor.view.fittingSize)
             editor.view.layoutSubtreeIfNeeded()
+            try await waitUntil { editor.preview.string.contains("[0] /usr/bin/rsync") }
             precondition(editor.preview.string.contains("[0] /usr/bin/rsync") && editor.preview.string.contains("[2] ~/Pictures/")
                          && editor.preview.string.contains("without administrator rights"), "preview lists argv: \(editor.preview.string)")
             try cache(editor.view, name: dark ? "task-editor-dark" : "task-editor-light")
             withExtendedLifetime(editorWindow) {}
         }
+        let compactEditor = TaskEditorController(task: scheduler.tasks.first { $0.id == "backup" })
+        let compactWindow = NSWindow(contentViewController: compactEditor)
+        compactWindow.styleMask = [.titled, .closable]
+        let visibleFrame = NSRect(x: 100, y: 45, width: 850, height: 570)
+        TaskEditorWindow.fit(compactWindow, within: visibleFrame, centered: true)
+        compactEditor.view.layoutSubtreeIfNeeded()
+        let formScroll = compactEditor.view.subviews.compactMap { $0 as? NSScrollView }.first!
+        let actions = compactEditor.view.subviews.compactMap { $0 as? NSStackView }.first!
+        let actionsFrame = actions.frame
+        precondition(visibleFrame.contains(compactWindow.frame) && formScroll.documentView!.frame.height > formScroll.contentSize.height,
+                     "A weekly direct form fits a short screen by scrolling its contents")
+        precondition(compactEditor.view.bounds.contains(actionsFrame) && !actionsFrame.intersects(formScroll.frame)
+                     && actions.arrangedSubviews.compactMap { $0 as? NSButton }.map(\.title) == ["Cancel", "Save"],
+                     "Cancel and Save stay within the window outside the scroll view")
+        try await waitUntil { compactEditor.preview.string.contains("[0] /usr/bin/rsync") }
+        compactEditor.environment.string = (1...12).map { "export FIELD\($0)=example" }.joined(separator: "\n")
+        compactEditor.saveTask()
+        let errorsRect = compactEditor.errors.convert(compactEditor.errors.bounds, to: formScroll.documentView)
+        precondition(formScroll.documentVisibleRect.intersects(errorsRect) && actions.frame == actionsFrame
+                     && visibleFrame.contains(compactWindow.frame),
+                     "Validation scrolls the error into view and keeps the action buttons visible")
+        withExtendedLifetime(compactWindow) {}
+
         let editor = TaskEditorController(task: nil, defaultFolder: NSTemporaryDirectory())
         _ = editor.view
         editor.name.stringValue = "Check"
@@ -277,20 +408,50 @@ enum TaskUIChecks {
         conflictingEditor.onSave = { try scheduler.update($0, original: $1!) }
         conflictingEditor.executable.stringValue = "/usr/bin/false"
         conflictingEditor.changed()
-        precondition(conflictingEditor.preview.string.contains("/usr/bin/false"), "the editor previews its pending direct command")
+        try await waitUntil { conflictingEditor.preview.string.contains("/usr/bin/false") }
         _ = try scheduler.store.modify { config in
             let index = config.tasks.firstIndex { $0.id == original.id }!
             config.tasks[index].mode = .shell
             config.tasks[index].script = "echo latest"
         }
         conflictingEditor.saveTask()
-        precondition(!closed && conflictingEditor.errors.stringValue.contains("command changed")
+        precondition(!closed && conflictingEditor.errors.stringValue == TaskScheduler.EditError.commandConflict(conflictingEditor.current()).localizedDescription
                      && conflictingEditor.current().argv() == ["/bin/zsh", "-c", "echo latest"]
                      && conflictingEditor.preview.string.contains("echo latest"), "a command conflict refreshes the form and refuses the save")
         conflictingEditor.script.string = "echo reapplied"
         conflictingEditor.saveTask()
         precondition(closed && scheduler.tasks.first { $0.id == original.id }?.script == "echo reapplied",
                      "reapplying the command uses the refreshed baseline")
+        let oldBin = root.appendingPathComponent("old-bin", isDirectory: true)
+        let newBin = root.appendingPathComponent("new-bin", isDirectory: true)
+        for bin in [oldBin, newBin] {
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: false)
+            try FileManager.default.createSymbolicLink(at: bin.appendingPathComponent("fixture-command"),
+                                                      withDestinationURL: URL(fileURLWithPath: "/usr/bin/true"))
+        }
+        var executionOriginal = original
+        executionOriginal.executable = "fixture-command"
+        executionOriginal.path = oldBin.path
+        executionOriginal.workingDirectory = oldBin.path
+        var executionLatest = executionOriginal
+        executionLatest.environment["PATH"] = newBin.path
+        executionLatest.workingDirectory = newBin.path
+        let executionEditor = TaskEditorController(task: executionOriginal)
+        var executionEditorClosed = false
+        executionEditor.onClose = { executionEditorClosed = true }
+        executionEditor.onSave = { _, _ in throw TaskScheduler.EditError.commandConflict(executionLatest) }
+        _ = executionEditor.view
+        try await waitUntil { executionEditor.preview.string.contains("[0] \(oldBin.path)/fixture-command") }
+        executionEditor.arguments.string = "edited"
+        executionEditor.changed()
+        executionEditor.saveTask()
+        try await waitUntil { executionEditor.preview.string.contains("[0] \(newBin.path)/fixture-command") }
+        precondition(!executionEditorClosed && executionEditor.current() == executionLatest
+                     && executionEditor.preview.string.contains("in   \(newBin.path)")
+                     && executionEditor.errors.stringValue == TaskScheduler.EditError.commandConflict(executionLatest).localizedDescription,
+                     "An execution-input conflict keeps the editor open and shows the refreshed PATH and folder")
+        print("PASS: the editor reloads an execution-input conflict and retains its error after preview resolution")
+
         var unusual = scheduler.tasks.first { $0.id == "backup" }!
         unusual.arguments = ["one\nargument", "ends", #"\e"#, ""]
         unusual.environment = ["MULTILINE": "one\r\ntwo=three\\", "MODE": "original"]
@@ -308,6 +469,21 @@ enum TaskUIChecks {
         unusualEditor.environment.string = "MULTILINE=single"
         precondition(unusualEditor.current().arguments == ["one", "argument", "ends"]
                      && unusualEditor.current().environment == ["MULTILINE": "single"], "edited args and env still use the form syntax")
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        func paste(_ text: String, into field: NSTextView) {
+            field.string = ""
+            field.setSelectedRange(NSRange(location: 0, length: 0))
+            pasteboard.clearContents()
+            precondition(pasteboard.setString(text, forType: .string))
+            precondition(field.readSelection(from: pasteboard, type: .string))
+        }
+        paste("first\r\n" + #"second\r\nline"# + "\r\n", into: unusualEditor.arguments)
+        paste("FIRST=yes\r\n" + #"SECOND=no\r\nline"# + "\r\n", into: unusualEditor.environment)
+        precondition(unusualEditor.current().arguments == ["first", "second\r\nline"]
+                     && unusualEditor.current().environment == ["FIRST": "yes", "SECOND": "no\r\nline"],
+                     "CRLF paste splits form lines and preserves escaped CRLF inside values")
 
         // Menu bar: failure dot keeps size and alignment; orange count unaffected.
         for color in [NSColor.black, .white, .systemOrange] {

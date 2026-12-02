@@ -18,15 +18,28 @@ final class InlineDetailsCell: NSTableCellView {
     static func textHeight(_ string: String, font: NSFont, width: CGFloat = 414) -> CGFloat {
         ceil((string as NSString).boundingRect(with: NSSize(width: width, height: 100_000), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height) + 4
     }
-    static func commandHeight(_ item: AttributedProcess, full: Bool) -> CGFloat {
-        let height = max(16, textHeight(item.entry.command, font: .monospacedSystemFont(ofSize: 11, weight: .regular)))
-        return full ? height : min(46, height)
+    private static let commandFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    private static let previewHeight: CGFloat = 46
+
+    private static func commandLayout(_ command: String, full: Bool) -> (text: String, height: CGFloat, hasMore: Bool) {
+        var text = command
+        var truncated = false
+        if !full {
+            let scalars = command.unicodeScalars
+            let prefix = scalars.prefix(512)
+            truncated = prefix.endIndex != scalars.endIndex
+            if truncated { text = String(prefix) }
+        }
+        let height = text.isEmpty ? 16 : max(16, textHeight(text, font: commandFont))
+        return (text.isEmpty ? "Unavailable" : text, full ? height : min(previewHeight, height),
+                truncated || height > previewHeight)
     }
     static func height(for item: AttributedProcess, fullCommand: Bool) -> CGFloat {
         let folder = max(16, textHeight(item.entry.workingDirectory, font: .systemFont(ofSize: 12)))
         let ports = max(16, textHeight(item.entry.listeningPorts.map { ":" + $0 }.joined(separator: ", "), font: .systemFont(ofSize: 12)))
-        let moreHeight: CGFloat = commandHeight(item, full: true) > 46 ? 22 : 0
-        return 6 + folder + 4 + commandHeight(item, full: fullCommand) + moreHeight + 4 + 16 + 4 + ports + 4 + 16 + 8 + 24 + 8
+        let command = commandLayout(item.entry.command, full: fullCommand)
+        let moreHeight: CGFloat = command.hasMore ? 22 : 0
+        return 6 + folder + 4 + command.height + moreHeight + 4 + 16 + 4 + ports + 4 + 16 + 8 + 24 + 8
     }
 
     init(item: AttributedProcess, fullCommand: Bool) {
@@ -34,8 +47,9 @@ final class InlineDetailsCell: NSTableCellView {
         self.fullCommand = fullCommand
         super.init(frame: .zero)
         let entry = item.entry
+        let command = Self.commandLayout(entry.command, full: fullCommand)
         addField("Folder", entry.workingDirectory.isEmpty ? "Unavailable" : entry.workingDirectory, height: max(16, Self.textHeight(entry.workingDirectory, font: .systemFont(ofSize: 12))))
-        addField("Command", entry.command.isEmpty ? "Unavailable" : entry.command, height: Self.commandHeight(item, full: fullCommand), mono: true)
+        addField("Command", command.text, height: command.height, mono: true)
         addField("PID / PPID", "\(entry.pid) / \(entry.parentPID)", height: 16)
         let ports = entry.listeningPorts.map { ":" + $0 }.joined(separator: ", ")
         addField("Ports", ports.isEmpty ? "—" : ports, height: max(16, Self.textHeight(ports, font: .systemFont(ofSize: 12))))
@@ -48,7 +62,7 @@ final class InlineDetailsCell: NSTableCellView {
         more.attributedTitle = NSAttributedString(string: more.title, attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.linkColor])
         more.target = self
         more.action = #selector(showAll)
-        more.isHidden = Self.commandHeight(item, full: true) <= 46
+        more.isHidden = !command.hasMore
         addSubview(more)
         if let port = entry.listeningPorts.first {
             let button = PointerButton(title: "Open :\(port)", target: self, action: #selector(openPort))
@@ -78,7 +92,7 @@ final class InlineDetailsCell: NSTableCellView {
         label.font = .systemFont(ofSize: 11)
         label.textColor = .secondaryLabelColor
         let text = NSTextField(wrappingLabelWithString: value)
-        text.font = mono ? .monospacedSystemFont(ofSize: 11, weight: .regular) : .systemFont(ofSize: 12)
+        text.font = mono ? Self.commandFont : .systemFont(ofSize: 12)
         text.isSelectable = true
         text.usesSingleLineMode = false
         text.cell?.wraps = true

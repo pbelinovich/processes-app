@@ -1,6 +1,10 @@
 import AppKit
 
 private enum TaskEditorText {
+    static func normalizedLines(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
     static func escape(_ value: String) -> String {
         var result = ""
         for scalar in value.unicodeScalars {
@@ -41,6 +45,10 @@ private enum TaskEditorText {
     }
 }
 
+private final class TaskEditorFormView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 /// Add / edit form. Shows exactly what will run, as whom, where, with which PATH, before saving.
 @MainActor
 final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextViewDelegate {
@@ -49,6 +57,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     private var initialForm: TaskDefinition?
     private var initialArguments = ""
     private var initialEnvironment = ""
+    private let previewResolver = TaskPreviewResolver()
+    private var previewContent: PreviewContent?
     var onSave: ((TaskDefinition, TaskDefinition?) throws -> Void)?
     var onClose: (() -> Void)?
 
@@ -71,6 +81,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     let environment = TaskEditorController.textView()
     let preview = TaskEditorController.textView()
     let errors = NSTextField(wrappingLabelWithString: "")
+    private let saveButton = PointerButton(title: "", target: nil, action: nil)
+    private var contentHeightLimit: NSLayoutConstraint!
     private var executableRow: NSGridRow!
     private var argumentsRow: NSGridRow!
     private var scriptRow: NSGridRow!
@@ -241,25 +253,58 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
 
         let cancel = PointerButton(title: "Cancel", target: self, action: #selector(cancel))
         cancel.keyEquivalent = "\u{1b}"
-        let save = PointerButton(title: isNew ? "Add Task" : "Save", target: self, action: #selector(saveTask))
-        save.keyEquivalent = "\r"
-        let buttons = NSStackView(views: [cancel, save])
+        saveButton.title = isNew ? "Add Task" : "Save"
+        saveButton.target = self
+        saveButton.action = #selector(saveTask)
+        saveButton.keyEquivalent = "\r"
+        let buttons = NSStackView(views: [cancel, saveButton])
         let root = UIBackgroundView()
-        for child in [grid, buttons] as [NSView] {
-            child.translatesAutoresizingMaskIntoConstraints = false
-            root.addSubview(child)
-        }
+        let form = TaskEditorFormView()
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.documentView = form
+        let clip = scroll.contentView
+        form.addSubview(grid)
+        root.addSubview(scroll)
+        root.addSubview(buttons)
+        for child in [grid, form, scroll, buttons] as [NSView] { child.translatesAutoresizingMaskIntoConstraints = false }
+
+        let naturalHeight = scroll.heightAnchor.constraint(equalTo: form.heightAnchor)
+        naturalHeight.priority = .defaultLow
+        contentHeightLimit = root.heightAnchor.constraint(lessThanOrEqualToConstant: 0)
         NSLayoutConstraint.activate([
-            grid.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
-            grid.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            grid.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -16),
-            buttons.topAnchor.constraint(equalTo: grid.bottomAnchor, constant: 12),
+            grid.topAnchor.constraint(equalTo: form.topAnchor, constant: 16),
+            grid.leadingAnchor.constraint(equalTo: form.leadingAnchor, constant: 16),
+            grid.trailingAnchor.constraint(lessThanOrEqualTo: form.trailingAnchor, constant: -16),
+            grid.bottomAnchor.constraint(equalTo: form.bottomAnchor),
+            form.topAnchor.constraint(equalTo: clip.topAnchor),
+            form.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            form.widthAnchor.constraint(equalTo: clip.widthAnchor),
+            scroll.topAnchor.constraint(equalTo: root.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            naturalHeight,
+            buttons.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 12),
             buttons.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
             buttons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
             root.widthAnchor.constraint(equalToConstant: 540)
         ])
         view = root
         loadForm()
+    }
+
+    func constrainHeight(to height: CGFloat) {
+        _ = view
+        contentHeightLimit.constant = height
+        contentHeightLimit.isActive = true
+    }
+
+    private func showError(_ message: String) {
+        errors.stringValue = message
+        view.layoutSubtreeIfNeeded()
+        errors.scrollToVisible(errors.bounds)
     }
 
     private func loadForm() {
@@ -317,7 +362,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         result.mode = mode.selectedSegment == 1 ? .shell : .direct
         result.executable = executable.stringValue.trimmingCharacters(in: .whitespaces)
         if arguments.string != initialArguments {
-            var lines = arguments.string.split(separator: "\n", omittingEmptySubsequences: false)
+            var lines = TaskEditorText.normalizedLines(arguments.string).split(separator: "\n", omittingEmptySubsequences: false)
             while lines.last?.isEmpty == true { lines.removeLast() }
             result.arguments = lines.map { $0 == #"\e"# ? "" : TaskEditorText.unescape($0) }
         }
@@ -341,7 +386,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         result.path = pathValue.isEmpty ? nil : pathValue
         if environment.string != initialEnvironment {
             var variables: [String: String] = [:]
-            for line in environment.string.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+            for line in TaskEditorText.normalizedLines(environment.string).split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
                 let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
                 variables[String(parts[0]).trimmingCharacters(in: .whitespaces)] = parts.count > 1 ? TaskEditorText.unescape(parts[1]) : ""
             }
@@ -350,18 +395,48 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         return result
     }
 
-    static func previewText(_ task: TaskDefinition) -> String {
-        guard !task.hasEmbeddedNUL else { return "Task fields must not contain NUL characters." }
-        let argv = task.argv()
-        var lines = ["As \(NSUserName()), without administrator rights:"]
-        for (index, argument) in argv.enumerated() { lines.append("  [\(index)] \(argument)") }
-        if task.mode == .direct, !argv[0].hasPrefix("/") || !FileManager.default.isExecutableFile(atPath: argv[0]) {
-            lines.append("  ⚠ “\(task.executable)” is not an executable in PATH")
+    private struct PreviewContent: Equatable {
+        let command: TaskPreviewResolver.Command?
+        let executable: String
+        let folder: String
+        let path: String
+        let environmentKeys: [String]
+        let hasEmbeddedNUL: Bool
+
+        var isResolving: Bool { !hasEmbeddedNUL && command == nil }
+
+        var text: String {
+            guard !hasEmbeddedNUL else { return "Task fields must not contain NUL characters." }
+            var lines = ["As \(NSUserName()), without administrator rights:"]
+            if let command {
+                for (index, argument) in command.argv.enumerated() { lines.append("  [\(index)] \(argument)") }
+                if command.executableMissing { lines.append("  ⚠ “\(executable)” is not an executable in PATH") }
+            } else {
+                lines.append("  Resolving executable…")
+            }
+            lines.append("in   \((folder as NSString).expandingTildeInPath)")
+            lines.append("PATH \(path)")
+            if !environmentKeys.isEmpty {
+                lines.append("+ \(environmentKeys.count) variable(s): " + environmentKeys.joined(separator: ", "))
+            }
+            return lines.joined(separator: "\n")
         }
-        lines.append("in   \(task.expandedWorkingDirectory)")
-        lines.append("PATH \(task.environment["PATH"] ?? task.effectivePath)")
-        if !task.environment.isEmpty { lines.append("+ \(task.environment.count) variable(s): " + task.environment.keys.sorted().joined(separator: ", ")) }
-        return lines.joined(separator: "\n")
+    }
+
+    private func updatePreview(_ task: TaskDefinition) {
+        let invalid = task.hasEmbeddedNUL
+        let command = previewResolver.command(for: invalid ? nil : task) { [weak self] in
+            guard let self else { return }
+            updatePreview(current())
+        }
+        let content = PreviewContent(command: command, executable: task.mode == .direct ? task.executable : "",
+                                     folder: task.workingDirectory, path: task.environment["PATH"] ?? task.effectivePath,
+                                     environmentKeys: task.environment.keys.sorted(), hasEmbeddedNUL: invalid)
+        guard content != previewContent else { return }
+        previewContent = content
+        saveButton.isEnabled = !content.isResolving
+        let text = content.text
+        if preview.string != text { preview.string = text }
     }
 
     @objc func changed() {
@@ -374,8 +449,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         timeRow.isHidden = schedule == 0
         weekdayRow.isHidden = schedule != 2
         limit.isEnabled = limitEnabled.state == .on
-        let value = current()
-        preview.string = Self.previewText(value)
+        updatePreview(current())
         errors.stringValue = ""
     }
 
@@ -406,11 +480,13 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
 
     @objc func saveTask() {
         let value = current()
+        updatePreview(value)
+        guard previewContent?.isResolving != true else { return }
         let problems = value.validationErrors
         guard problems.isEmpty else {
             let examples = Array(problems.prefix(3))
             let heading = problems.count > examples.count ? ["\(problems.count) problems. First \(examples.count) shown."] : []
-            errors.stringValue = (heading + examples).joined(separator: "\n")
+            showError((heading + examples).joined(separator: "\n"))
             return
         }
         do {
@@ -419,9 +495,9 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         } catch TaskScheduler.EditError.commandConflict(let latest) {
             task = latest
             loadForm()
-            errors.stringValue = TaskScheduler.EditError.commandConflict(latest).localizedDescription
+            showError(TaskScheduler.EditError.commandConflict(latest).localizedDescription)
         } catch {
-            errors.stringValue = error.localizedDescription
+            showError(error.localizedDescription)
         }
     }
 }
@@ -441,9 +517,30 @@ final class TaskEditorWindow: NSObject, NSWindowDelegate {
         window.level = .floating
         controller.onClose = { [weak self] in self?.window?.close() }
         self.window = window
-        window.center()
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        if let screen { Self.fit(window, within: screen.visibleFrame, centered: true) }
+        else { window.center() }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+    }
+
+    static func fit(_ window: NSWindow, within visibleFrame: NSRect, centered: Bool) {
+        guard let controller = window.contentViewController as? TaskEditorController else { return }
+        let maximum = window.contentRect(forFrameRect: visibleFrame).height
+        controller.constrainHeight(to: maximum)
+        let content = controller.view.fittingSize
+        let oldFrame = window.frame
+        let size = window.frameRect(forContentRect: NSRect(origin: .zero, size: content)).size
+        let x = centered ? visibleFrame.midX - size.width / 2 : oldFrame.minX
+        let y = centered ? visibleFrame.midY - size.height / 2 : oldFrame.maxY - size.height
+        let origin = NSPoint(x: max(visibleFrame.minX, min(x, visibleFrame.maxX - size.width)),
+                             y: max(visibleFrame.minY, min(y, visibleFrame.maxY - size.height)))
+        window.setFrame(NSRect(origin: origin, size: size), display: false)
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard let window, let screen = window.screen else { return }
+        Self.fit(window, within: screen.visibleFrame, centered: false)
     }
 
     func windowWillClose(_ notification: Notification) { window = nil }

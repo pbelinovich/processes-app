@@ -4,13 +4,14 @@ import AppKit
 enum RefreshChecks {
     private actor HeldScans {
         let holdCount: Int
-        private(set) var count = 0
+        private(set) var modes: [ProcessListController.CaptureMode] = []
+        var count: Int { modes.count }
         private var waiting: [CheckedContinuation<AttributedSnapshot, Never>] = []
 
         init(holdCount: Int = .max) { self.holdCount = holdCount }
 
-        func capture() async -> AttributedSnapshot {
-            count += 1
+        func capture(_ mode: ProcessListController.CaptureMode) async -> AttributedSnapshot {
+            modes.append(mode)
             guard count <= holdCount else { return .empty }
             return await withCheckedContinuation { waiting.append($0) }
         }
@@ -107,7 +108,7 @@ enum RefreshChecks {
             precondition(executable == "/usr/bin/pmset" && arguments == ["-g"], "Read-only sleep fixture")
             return await reads.read()
         })
-        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep)
+        let controller = ProcessListController(captureSnapshot: { _ in .empty }, sleepControl: sleep)
         var snapshots = 0
         var sleepUpdates = 0
         controller.onSnapshot = { _ in snapshots += 1 }
@@ -136,7 +137,7 @@ enum RefreshChecks {
         let fixture = HeldSleepRead()
         let sleep = SleepControl(run: { await fixture.run($0, $1) })
         var idleAssertion: Bool?
-        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep, setIdleSleepAssertion: { idleAssertion = $0 })
+        let controller = ProcessListController(captureSnapshot: { _ in .empty }, sleepControl: sleep, setIdleSleepAssertion: { idleAssertion = $0 })
         var confirmed: Bool?
         controller.onSleepState = { confirmed = $0 }
         controller.startUpdating()
@@ -165,7 +166,7 @@ enum RefreshChecks {
         let sleep = SleepControl(run: { await fixture.run($0, $1) })
         var assertionHeld = false
         var releaseAttempts = 0
-        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep,
+        let controller = ProcessListController(captureSnapshot: { _ in .empty }, sleepControl: sleep,
                                                setIdleSleepAssertion: { disabled in
             if !disabled && assertionHeld {
                 releaseAttempts += 1
@@ -184,7 +185,7 @@ enum RefreshChecks {
 
         let powerFixture = HeldSleepRead(disabled: true)
         let powerSleep = SleepControl(run: { await powerFixture.run($0, $1) })
-        let powerController = ProcessListController(captureSnapshot: { .empty }, sleepControl: powerSleep, setIdleSleepAssertion: { _ in })
+        let powerController = ProcessListController(captureSnapshot: { _ in .empty }, sleepControl: powerSleep, setIdleSleepAssertion: { _ in })
         confirmed = nil
         powerController.onSleepState = { confirmed = $0 }
         powerController.startBackgroundUpdating()
@@ -205,7 +206,7 @@ enum RefreshChecks {
     @MainActor
     private static func checkCoalescing() async throws {
         let scans = HeldScans()
-        let controller = ProcessListController(captureSnapshot: { await scans.capture() })
+        let controller = ProcessListController(captureSnapshot: { await scans.capture($0) })
         var seen: [Int] = []
         controller.onSnapshot = { seen.append($0.leftoverCount) }
 
@@ -225,6 +226,76 @@ enum RefreshChecks {
         let totalCount = await scans.count
         precondition(totalCount == 2 && seen.last == 0, "Forced requests coalesce into one published rerun")
         print("PASS: forced snapshot refreshes coalesce without overlap")
+    }
+
+    @MainActor
+    private static func checkTasksCaptureMode() async throws {
+        let scans = HeldScans()
+        let controller = ProcessListController(captureSnapshot: { await scans.capture($0) })
+        controller.selectTab(ProcessListController.tasksTab)
+        controller.showCachedRows()
+        defer { controller.stopUpdating() }
+
+        var published = 0
+        controller.onSnapshot = { _ in published += 1 }
+        controller.refreshNow()
+        try await waitUntil { await scans.modes == [.badge] }
+        controller.selectTab(1)
+        let activeModes = await scans.modes
+        precondition(activeModes == [.badge], "A tab change must not overlap a badge capture")
+        await scans.complete(.empty)
+        try await waitUntil { await scans.modes == [.badge, .full] }
+        await scans.complete(UIFixtures.agents)
+        try await waitUntil { published == 2 }
+        precondition(controller.rows.contains { if case .process = $0 { return true }; return false },
+                     "Returning to process rows immediately requests a full capture")
+        print("PASS: Tasks uses badge captures and queues a full capture when leaving the tab")
+    }
+
+    @MainActor
+    private static func checkBadgeReadiness() async throws {
+        let scans = HeldScans()
+        let stops = RecordedStops()
+        let controller = ProcessListController(captureSnapshot: { await scans.capture($0) }, stopProcessTree: { await stops.stop($0) })
+        controller.receive(.empty)
+        let full = UIFixtures.agents
+        var badge = AttributedSnapshot.empty
+        badge.badgeCount = full.leftoverCount
+        precondition(badge.leftoverCount > 0)
+        var published = 0
+        controller.onSnapshot = { _ in published += 1 }
+
+        controller.refreshNow()
+        try await waitUntil { await scans.modes == [.badge] }
+        await scans.complete(badge)
+        try await waitUntil { published == 1 }
+        controller.showCachedRows()
+        defer { controller.stopUpdating() }
+        func isLoading() -> Bool {
+            guard controller.rows.count == 1, case .message("Loading processes…") = controller.rows[0] else { return false }
+            return true
+        }
+        precondition(isLoading(), "A positive badge supersedes the cached empty full result")
+        controller.refreshNow()
+        try await waitUntil { await scans.modes == [.badge, .full] }
+        precondition(isLoading(), "Do not show cached process controls while waiting for full rows")
+        await scans.complete(full)
+        try await waitUntil { published == 2 }
+        precondition(controller.rows.contains { if case .leftovers = $0 { return true }; return false },
+                     "Leftover rows and controls become available after the full result")
+
+        controller.stopUpdating()
+        controller.refreshNow()
+        try await waitUntil { await scans.modes == [.badge, .full, .badge] }
+        await scans.complete(badge)
+        try await waitUntil { published == 3 }
+        controller.showCachedRows()
+        precondition(isLoading(), "Even an unchanged badge count cannot vouch for cached process identities")
+        controller.stopItems(full.leftoverSessions.flatMap(\.processes))
+        try await Task.sleep(for: .milliseconds(30))
+        let requestedStops = await stops.trees
+        precondition(requestedStops.isEmpty, "An action captured from old rows cannot stop processes after a newer badge")
+        print("PASS: a newer badge shows loading and gates stop actions until a full scan")
     }
 
     @MainActor
@@ -248,7 +319,7 @@ enum RefreshChecks {
         ], otherServers: [], all: [])
         let scans = HeldScans(holdCount: 2)
         let stops = RecordedStops()
-        let controller = ProcessListController(captureSnapshot: { await scans.capture() }, stopProcessTree: { await stops.stop($0) })
+        let controller = ProcessListController(captureSnapshot: { await scans.capture($0) }, stopProcessTree: { await stops.stop($0) })
         controller.refreshNow()
         try await waitUntil { await scans.count == 1 }
         controller.stopConfirmedLeftovers([before, resumed])
@@ -268,6 +339,22 @@ enum RefreshChecks {
 
     @MainActor
     private static func checkRowUpdates() {
+        let identities = (1...2500).map { ProcessRow.Identity.process(pid_t($0)) }
+        precondition(ProcessListController.rowChanges(from: identities, to: Array(identities.reversed())) == nil,
+                     "A broad RSS reorder must skip the structural diff")
+        let insertedAtFront: [ProcessRow.Identity] = [.process(2501)] + identities
+        precondition(ProcessListController.rowChanges(from: identities, to: insertedAtFront)?.count == 1,
+                     "Shifting every index by one still preserves rows")
+        let movedEarlier = [identities[20]] + Array(identities[..<20]) + Array(identities[21...])
+        precondition(ProcessListController.rowChanges(from: identities, to: movedEarlier)?.count == 2,
+                     "Moving one row within a large snapshot still preserves its neighbors")
+
+        let grouped = identities.prefix(100).flatMap { [ProcessRow.Identity.gap, $0] }
+        var newGroup = grouped
+        newGroup.insert(contentsOf: [.gap, .process(2501)], at: 40)
+        precondition(ProcessListController.rowChanges(from: grouped, to: newGroup)?.count == 2,
+                     "Repeated section gaps still allow a local insertion in a large table")
+
         let first = UIFixtures.entry(91_110, "unchanged", memory: 64)
         var second = UIFixtures.entry(91_111, "changes", memory: 8)
         func snapshot(_ entries: [ProcessEntry]) -> AttributedSnapshot {
@@ -310,11 +397,13 @@ enum RefreshChecks {
     private static func checkSystemSampleCoalescing() async throws {
         let samples = HeldSystemSamples()
         let sleep = SleepControl(run: { _, _ in .init(status: 0, output: "") })
-        let controller = ProcessListController(captureSnapshot: { .empty }, sleepControl: sleep, sampleSystem: { await samples.read() })
+        let controller = ProcessListController(captureSnapshot: { _ in .empty }, sleepControl: sleep, sampleSystem: { await samples.read() })
         let label = controller.systemSummary.subviews.compactMap { $0 as? NSTextField }.first!
         controller.startUpdating()
         defer { controller.stopUpdating() }
         try await waitUntil { await samples.count == 1 }
+        controller.stopUpdating()
+        let menuJoiningPopover = controller.systemSample()
         for _ in 0..<5 {
             controller.stopUpdating()
             controller.startUpdating()
@@ -322,8 +411,10 @@ enum RefreshChecks {
         }
         try await Task.sleep(for: .milliseconds(30))
         let activeCount = await samples.count
-        precondition(activeCount == 1, "Reopening must not overlap a detached system sample")
+        precondition(activeCount == 1, "Reopening and opening the menu must join the outstanding system sample")
         await samples.complete(cpu: 11)
+        let menuInformation = await menuJoiningPopover.value
+        precondition(menuInformation.cpuPercent == 11, "The quick menu receives the same sample as the popover")
         try await waitUntil { await samples.count == 2 }
         precondition(label.stringValue.contains("11 %"))
         controller.refreshNow()
@@ -332,11 +423,17 @@ enum RefreshChecks {
         try await Task.sleep(for: .milliseconds(30))
         let countWhileClosed = await samples.count
         precondition(countWhileClosed == 2 && label.stringValue.contains("11 %"), "Closing drops the queued sample and leaves the footer alone")
-        controller.startUpdating()
+        let menuSample = controller.systemSample()
         try await waitUntil { await samples.count == 3 }
+        controller.startUpdating()
+        try await Task.sleep(for: .milliseconds(30))
+        let countWithOpenPopover = await samples.count
+        precondition(countWithOpenPopover == 3, "Opening the popover joins an in-flight quick menu sample")
         await samples.complete(cpu: 44)
+        let menuOnlyInformation = await menuSample.value
+        precondition(menuOnlyInformation.cpuPercent == 44)
         try await waitUntil { label.stringValue.contains("44 %") }
-        print("PASS: system samples coalesce across reopen and skip hidden footer updates")
+        print("PASS: quick menu and popover share samples, coalesce reopen and skip hidden footer updates")
     }
 
     @MainActor
@@ -344,6 +441,8 @@ enum RefreshChecks {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         try await checkCoalescing()
+        try await checkTasksCaptureMode()
+        try await checkBadgeReadiness()
         try await checkConfirmedStops()
         checkRowUpdates()
         try await checkSystemSampleCoalescing()
