@@ -15,7 +15,7 @@ enum ProcessRow {
     case task(TaskRowModel, Bool)
     case taskDetails(TaskRowModel, Bool)
 
-    enum Identity: Equatable {
+    enum Identity: Hashable {
         case leftovers, session(String), process(pid_t), details(pid_t), message, other, gap
         case notice(String, String?), taskSection, task(String), taskDetails(String)
     }
@@ -155,6 +155,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var snapshot: AttributedSnapshot = .empty
     private var projectByPID: [pid_t: String]?
     private(set) var rows: [ProcessRow] = []
+    private var renderedTab: Int?
     private var otherExpanded = false
     private var timer: Timer?
     private var backgroundUpdates = false
@@ -645,8 +646,50 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         updateTaskTicker()
     }
 
+    /// Certify a small edit distance with an ordered common subsequence before running the diff.
+    static func rowChanges(from previous: [ProcessRow.Identity], to next: [ProcessRow.Identity])
+        -> CollectionDifference<ProcessRow.Identity>? {
+        if previous == next { return CollectionDifference([]) }
+        let budget = 24
+        guard abs(previous.count - next.count) <= budget else { return nil }
+        if previous.count + next.count <= 2 * budget { return next.difference(from: previous) }
+
+        var previousIndices: [ProcessRow.Identity: Int] = [:]
+        for (index, identity) in previous.enumerated() { previousIndices[identity] = index }
+        let minimumMatches = (previous.count + next.count - budget + 1) / 2
+        var matchCount = 0
+        var last = -1
+        for (index, identity) in next.enumerated() {
+            guard let oldIndex = previousIndices[identity], oldIndex > last,
+                  abs(oldIndex - index) <= budget else { continue }
+            matchCount += 1
+            last = oldIndex
+        }
+        if matchCount < minimumMatches {
+            // A row moved earlier can hide nearby survivors in the forward pass.
+            matchCount = 0
+            last = previous.count
+            for index in next.indices.reversed() {
+                guard let oldIndex = previousIndices[next[index]], oldIndex < last,
+                      abs(oldIndex - index) <= budget else { continue }
+                matchCount += 1
+                last = oldIndex
+            }
+        }
+        guard matchCount >= minimumMatches else { return nil }
+        return next.difference(from: previous)
+    }
+
     private func applyRows(_ nextRows: [ProcessRow]) {
-        let changes = nextRows.map(\.identity).difference(from: rows.map(\.identity))
+        let tab = tabs.selectedSegment
+        let changes = renderedTab == tab ? Self.rowChanges(from: rows.map(\.identity), to: nextRows.map(\.identity)) : nil
+        renderedTab = tab
+        guard let changes else {
+            rows = nextRows
+            table.reloadData()
+            resizeForRows()
+            return
+        }
         var removed = IndexSet()
         var inserted = IndexSet()
         for change in changes {

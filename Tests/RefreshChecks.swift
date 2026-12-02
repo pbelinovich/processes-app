@@ -268,6 +268,16 @@ enum RefreshChecks {
 
     @MainActor
     private static func checkRowUpdates() {
+        let identities = (1...2500).map { ProcessRow.Identity.process(pid_t($0)) }
+        precondition(ProcessListController.rowChanges(from: identities, to: Array(identities.reversed())) == nil,
+                     "A broad RSS reorder must skip the structural diff")
+        let insertedAtFront: [ProcessRow.Identity] = [.process(2501)] + identities
+        precondition(ProcessListController.rowChanges(from: identities, to: insertedAtFront)?.count == 1,
+                     "Shifting every index by one still preserves rows")
+        let movedEarlier = [identities[20]] + Array(identities[..<20]) + Array(identities[21...])
+        precondition(ProcessListController.rowChanges(from: identities, to: movedEarlier)?.count == 2,
+                     "Moving one row within a large snapshot still preserves its neighbors")
+
         let first = UIFixtures.entry(91_110, "unchanged", memory: 64)
         var second = UIFixtures.entry(91_111, "changes", memory: 8)
         func snapshot(_ entries: [ProcessEntry]) -> AttributedSnapshot {
