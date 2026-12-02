@@ -320,6 +320,47 @@ enum TaskUIChecks {
     }
 
     @MainActor
+    private static func checkCLIRunFeedback() {
+        let list = ProcessListController(captureSnapshot: { _ in .empty },
+            sampleSystem: { .init(cpuPercent: nil, memoryBytes: nil, freeDiskBytes: nil, uptime: 0) })
+        list.receive(.empty)
+        list.selectTab(ProcessListController.tasksTab)
+        list.showCachedRows()
+        defer { list.stopUpdating() }
+
+        func footerContains(_ snippet: String) -> Bool {
+            list.view.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains(snippet) }
+        }
+        func report(_ taskID: String, rejection: String? = nil) {
+            let token = list.beginCLIRunRequest(for: taskID)
+            list.finishCLIRunRequest(for: taskID, token: token, rejection: rejection)
+        }
+        report("first", rejection: "Original rejection")
+        report("second", rejection: "Latest rejection")
+        precondition(footerContains("“second”. Latest rejection"), "The latest failed CLI submission identifies its task")
+        report("unrelated")
+        precondition(footerContains("Latest rejection"), "An unrelated success does not clear the currently displayed rejection")
+        report("second")
+        precondition(footerContains("Original rejection") && !footerContains("Latest rejection"),
+                     "Success clears only the matching task's rejection and reveals the other unresolved task")
+
+        for tab in [0, 1] {
+            list.selectTab(tab)
+            precondition(!footerContains("CLI run rejected"), "Process tabs never show task CLI feedback")
+        }
+        list.selectTab(ProcessListController.tasksTab)
+        list.refreshNow()
+        precondition(footerContains("Original rejection"), "A refresh retains feedback for the unresolved task")
+
+        let older = list.beginCLIRunRequest(for: "first")
+        report("first")
+        list.finishCLIRunRequest(for: "first", token: older, rejection: "Late rejection")
+        precondition(!footerContains("CLI run rejected") && footerContains("Tasks"),
+                     "Successful submission clears its error and an older response cannot restore it")
+        print("PASS: CLI feedback is scoped to Tasks and successful submissions clear only matching errors")
+    }
+
+    @MainActor
     private static func checkTaskDateRefresh(in directory: URL) async throws {
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -364,6 +405,7 @@ enum TaskUIChecks {
         defer { try? FileManager.default.removeItem(at: root) }
         try await checkLogRecovery(in: root.appendingPathComponent("log-recovery"))
         try await checkRunButtonExpectation(in: root.appendingPathComponent("clicked-run"))
+        checkCLIRunFeedback()
         try await checkTaskDateRefresh(in: root.appendingPathComponent("date-refresh"))
 
         func cache(_ view: NSView, name: String) throws {

@@ -186,6 +186,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private let stopProcessTree: @Sendable ([ProcessEntry]) async -> StopResult
     private var stopTask: Task<Void, Never>?
     private var followupTask: Task<Void, Never>?
+    private var cliRunSubmissions: [String: UUID] = [:]
+    private var cliRunRejections: [(taskID: String, reason: String)] = []
     private var statusMessage: String?
     private var stopErrors: String?
     private var stoppingPIDs: Set<pid_t> = []
@@ -715,9 +717,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         } else {
             defaultStatus = "Sessions: \(snapshot.liveSessions.count) · left behind: \(snapshot.leftoverCount) · every 3 s"
         }
-        let text = statusMessage ?? defaultStatus
+        let cliStatus = panelIsOpenForTasks ? cliRunStatus : nil
+        let text = cliStatus ?? statusMessage ?? defaultStatus
         if status.stringValue != text { status.stringValue = text }
-        let tooltip = stopErrors ?? text
+        let tooltip = cliStatus ?? stopErrors ?? text
         if status.toolTip != tooltip { status.toolTip = tooltip }
         applyRows(nextRows)
         updateTaskTicker()
@@ -1129,9 +1132,25 @@ extension ProcessListController {
         return "Tasks: \(scheduler.tasks.count) · enabled \(enabled) · running \(running)" + (failed > 0 ? " · failed \(failed)" : "")
     }
 
-    func reportCLIRunRejection(_ reason: String) {
-        statusMessage = "CLI run rejected. " + reason
-        if panelIsOpenForTasks { rebuildRows() }
+    private var cliRunStatus: String? {
+        guard let rejection = cliRunRejections.last else { return nil }
+        let name = scheduler?.tasks.first { $0.id == rejection.taskID }?.name ?? rejection.taskID
+        return "CLI run rejected for “\(name)”. \(rejection.reason)"
+    }
+
+    func beginCLIRunRequest(for taskID: String) -> UUID {
+        let token = UUID()
+        cliRunSubmissions[taskID] = token
+        return token
+    }
+
+    func finishCLIRunRequest(for taskID: String, token: UUID, rejection: String?) {
+        guard cliRunSubmissions[taskID] == token else { return }
+        cliRunSubmissions.removeValue(forKey: taskID)
+        let previous = cliRunRejections.firstIndex { $0.taskID == taskID }
+        if let previous { cliRunRejections.remove(at: previous) }
+        if let rejection { cliRunRejections.append((taskID, rejection)) }
+        if panelIsOpenForTasks, previous != nil || rejection != nil { rebuildRows() }
     }
 
     /// The scheduler changed (run started/finished, task edited).

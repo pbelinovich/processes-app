@@ -20,9 +20,14 @@ enum TaskCLI {
             creationID = task.creationID
         }
 
+        static func taskID(in userInfo: [AnyHashable: Any]?) -> String? {
+            guard let id = userInfo?[taskKey] as? String, !id.isEmpty, !id.containsNUL else { return nil }
+            return id
+        }
+
         /// An explicit legacy marker is distinct from a missing or malformed generation.
         init?(userInfo: [AnyHashable: Any]?) {
-            guard let id = userInfo?[Self.taskKey] as? String, !id.isEmpty, !id.containsNUL,
+            guard let id = Self.taskID(in: userInfo),
                   let generation = userInfo?[Self.generationKey] as? String else { return nil }
             self.id = id
             if generation == Self.legacyGeneration {

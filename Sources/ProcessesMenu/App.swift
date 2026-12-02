@@ -236,25 +236,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         })
         systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.runNotification), object: scope, queue: .main) { [weak self] note in
             let request = TaskCLI.RunRequest(userInfo: note.userInfo)
-            Task { @MainActor in await self?.receiveCLIRun(request) }
+            let taskID = request?.id ?? TaskCLI.RunRequest.taskID(in: note.userInfo)
+            Task { @MainActor in await self?.receiveCLIRun(request, taskID: taskID) }
         })
         await scheduler.start(watchingConfig: true)
     }
 
-    private func receiveCLIRun(_ request: TaskCLI.RunRequest?) async {
-        let reason: String
+    private func receiveCLIRun(_ request: TaskCLI.RunRequest?, taskID: String?) async {
+        let token = taskID.map { controller.beginCLIRunRequest(for: $0) }
+        let reason: String?
         if let request {
             do {
                 try await scheduler.runFromCLI(request)
-                return
+                reason = nil
             } catch {
                 reason = error.localizedDescription
             }
         } else {
             reason = "The request did not identify a task generation. Retry with the current Processes CLI."
         }
-        Logger(subsystem: "local.processes.menubar", category: "TaskCLI").notice("CLI run rejected: \(reason, privacy: .private)")
-        controller.reportCLIRunRejection(reason)
+        if let reason {
+            Logger(subsystem: "local.processes.menubar", category: "TaskCLI").notice("CLI run rejected: \(reason, privacy: .private)")
+        }
+        if let taskID, let token {
+            controller.finishCLIRunRequest(for: taskID, token: token, rejection: reason)
+        }
     }
 
     /// One wall-clock timer for the nearest slot; DispatchWallTime keeps counting while the Mac sleeps.
