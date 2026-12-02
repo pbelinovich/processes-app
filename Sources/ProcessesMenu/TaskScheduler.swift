@@ -67,7 +67,6 @@ private struct TaskSchedulerSnapshot: Sendable {
 @MainActor
 final class TaskScheduler {
     typealias EditError = TaskEditError
-    let store: TaskStore
     var armTimer: ((Date?) -> Void)?
     var onChange: (() -> Void)?
 
@@ -85,7 +84,6 @@ final class TaskScheduler {
     init(store: TaskStore, launcher: any TaskLauncher = LiveTaskLauncher(), network: any NetworkWaiter = LiveNetworkWaiter(),
          now: @escaping @Sendable () -> Date = { Date() }, calendar: @escaping @Sendable () -> Calendar = { Calendar.current },
          saveState: @escaping @Sendable (TaskStore, TaskStateFile) throws -> Void = { try $0.save($1) }) {
-        self.store = store
         self.now = now
         self.calendar = calendar
         engine = TaskEngine(store: store, launcher: launcher, network: network, now: now, calendar: calendar, saveState: saveState)
@@ -105,6 +103,19 @@ final class TaskScheduler {
 
     func stopWatchingConfig() {
         engine.enqueue { $0.stopWatchingConfig() }
+    }
+
+    /// A log preview queued behind a slow transaction can be cancelled before opening the file.
+    func previewLog(at path: String, lines: Int?) async -> TaskStore.LogPreview? {
+        let request = LogPreviewCancellation()
+        return await withTaskCancellationHandler {
+            await engine.submit { worker in
+                guard !request.isCancelled else { return nil }
+                return worker.previewLog(at: path, lines: lines)
+            }
+        } onCancel: {
+            request.cancel()
+        }
     }
 
     func reloadFromDisk() async {
@@ -188,6 +199,13 @@ final class TaskScheduler {
     }
 }
 
+private final class LogPreviewCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    func cancel() { lock.withLock { cancelled = true } }
+}
+
 /// All mutable engine state and its I/O are confined to the private serial queue.
 /// Async network and process waits post replies to that queue with their captured run ID.
 private final class TaskEngine: @unchecked Sendable {
@@ -250,6 +268,10 @@ private final class TaskEngine: @unchecked Sendable {
         if schedulerLock == nil { schedulerLock = try store.acquireSchedulerLock() }
         guard schedulerLock != nil else { return nil }
         return store.notificationScope
+    }
+
+    func previewLog(at path: String, lines: Int?) -> TaskStore.LogPreview {
+        store.previewLog(at: path, lines: lines)
     }
 
     var snapshot: TaskSchedulerSnapshot {

@@ -358,6 +358,40 @@ struct TaskStore: Sendable {
         }
     }
 
+    struct LogPreview: Sendable {
+        let available: Bool
+        var lines: [String] = []
+    }
+
+    /// Reads only the bounded tail of a regular run log. A live log only needs availability.
+    func previewLog(at path: String, lines: Int?) -> LogPreview {
+        let unavailable = LogPreview(available: false)
+        guard !path.containsNUL else { return unavailable }
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return unavailable }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return unavailable }
+        guard let lines else { return LogPreview(available: true) }
+        let cap = 8192
+        let truncated = info.st_size > cap
+        do {
+            if truncated { try handle.seek(toOffset: UInt64(info.st_size - off_t(cap))) }
+            let data = try handle.read(upToCount: cap) ?? Data()
+            let text = String(decoding: data, as: UTF8.self)
+            let tail = text.split(separator: "\n").dropFirst(truncated ? 1 : 0).filter { !$0.hasPrefix("# ") }
+                .map { line -> String in
+                    let parts = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: false)
+                    guard parts.count == 4, parts[0].count == 10 else { return String(line) }
+                    return String(parts[1].prefix(8)) + (parts[2] == "err" ? " ! " : "   ") + parts[3]
+                }
+            return LogPreview(available: true, lines: Array(tail.suffix(lines)))
+        } catch {
+            return unavailable
+        }
+    }
+
     func runLogURL(taskID: String, creationID: UUID?, runID: String, startedAt: Date) -> URL {
         let stamp = Self.stampFormatter.string(from: startedAt)
         return logDirectory(taskID, creationID: creationID).appendingPathComponent("\(stamp)-\(runID).log")

@@ -193,7 +193,7 @@ enum TaskUIChecks {
         calendar.timeZone = TimeZone(secondsFromGMT: 3 * 3600)!
         let newZone = TaskRowModel.DateContext(now: date, calendar: calendar)
         func scheduledRow(_ context: TaskRowModel.DateContext) -> ProcessRow {
-            .task(TaskRowModel(scheduledTask, scheduler: scheduler, expanded: false, dateContext: context) { _ in [] }, false)
+            .task(TaskRowModel(scheduledTask, scheduler: scheduler, expanded: false, dateContext: context), false)
         }
         let initialRow = scheduledRow(today)
         precondition(initialRow.hasSameContent(as: scheduledRow(today)))
@@ -264,7 +264,7 @@ enum TaskUIChecks {
         let completedDetail = taskRow(list, "report") + 1
         try await waitUntil {
             guard case .taskDetails(let model, _) = list.rows[completedDetail] else { return false }
-            return model.commandText.hasPrefix("/opt/homebrew/bin/gh")
+            return model.commandText.hasPrefix("/opt/homebrew/bin/gh") && model.logAvailable && !model.tail.isEmpty
         }
         guard case .taskDetails(let originalReport, _) = list.rows[completedDetail],
               let reportLog = originalReport.logPath else { fatalError() }
@@ -410,7 +410,7 @@ enum TaskUIChecks {
         conflictingEditor.executable.stringValue = "/usr/bin/false"
         conflictingEditor.changed()
         try await waitUntil { conflictingEditor.preview.string.contains("/usr/bin/false") }
-        _ = try scheduler.store.modify { config in
+        _ = try TaskStore(directory: storeDirectory).modify { config in
             let index = config.tasks.firstIndex { $0.id == original.id }!
             config.tasks[index].mode = .shell
             config.tasks[index].script = "echo latest"

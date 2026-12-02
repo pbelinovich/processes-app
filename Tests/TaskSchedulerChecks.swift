@@ -1043,15 +1043,24 @@ enum TaskSchedulerChecks {
             let scheduler = await makeScheduler(store, launcher, clock)
             let job = task("Stop during preparation", .interval(minutes: 5))
             try await scheduler.add(job)
+            let path = store.directory.appendingPathComponent("preview.log")
+            try store.write(Data("# header\n2026-12-01 11:00:00.000 out fixture line\n".utf8), to: path)
+            let preview = await scheduler.previewLog(at: path.path, lines: 8)
+            expect(preview?.available == true && preview?.lines == ["11:00:00   fixture line"],
+                   "finished output is read from the bounded log preview")
             let gate = DispatchSemaphore(value: 0)
             launcher.afterSpawn = { _ = gate.wait(timeout: .now() + .seconds(2)) }
             try await scheduler.runNow(job.id)
             for _ in 0..<100 where launcher.requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
             expect(launcher.requests.count == 1, "the child was prepared while still suspended")
             let stop = Task { try await scheduler.stop(job.id) }
+            let closedPreview = Task { await scheduler.previewLog(at: path.path, lines: 8) }
             try await Task.sleep(for: .milliseconds(70))
+            closedPreview.cancel()
             gate.signal()
             try await stop.value
+            let cancelledPreview = await closedPreview.value
+            expect(cancelledPreview == nil, "closing a preview cancels a log read queued behind the launch")
             await scheduler.waitUntilIdle()
             expect(launcher.runs[0].aborted && !launcher.runs[0].resumed && history(scheduler, job.id).last?.status == .stopped,
                    "a Stop queued during a blocked launch aborts the suspended child before it can run")

@@ -135,7 +135,12 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var renderedTaskDates: TaskRowModel.DateContext?
     private var fullTaskHistory = false
     private var taskTicker: Timer?
-    private var completedTaskTails: [String: (runID: String, path: String, lines: [String])] = [:]
+    private struct TaskLogLookup: Equatable {
+        let taskID: String
+        let reference: TaskRowModel.LogReference
+    }
+    private var taskLogPreviews: [String: (reference: TaskRowModel.LogReference, preview: TaskStore.LogPreview)] = [:]
+    private var taskLogRead: (lookup: TaskLogLookup, work: Task<Void, Never>)?
     private let status = NSTextField(labelWithString: "Loading…")
     private let scroll = NSScrollView()
     let systemSummary = SystemSummaryView()
@@ -467,6 +472,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         taskTicker?.invalidate()
         taskTicker = nil
         taskPreview.cancelPendingLookup()
+        updateTaskLogLookup(nil)
         if backgroundUpdates { scheduleRefresh(every: 15, tolerance: 3) }
         // A pending snapshot and stop continue when the popover closes.
     }
@@ -593,7 +599,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         let leavingTasks = panelIsOpen && renderedTab == Self.tasksTab && !panelIsOpenForTasks
         updateSearchPlaceholder()
         rebuildRows()
-        if leavingTasks { requestProcessRefresh() }
+        if leavingTasks {
+            updateTaskLogLookup(nil)
+            requestProcessRefresh()
+        }
     }
 
     private func updateSearchPlaceholder() {
@@ -1006,6 +1015,7 @@ extension ProcessListController {
     private func appendTaskRows(query: String, dateContext: TaskRowModel.DateContext, rows: inout [ProcessRow]) {
         guard let scheduler else {
             taskPreview.cancelPendingLookup()
+            updateTaskLogLookup(nil)
             rows.append(.message("Background tasks are not available"))
             return
         }
@@ -1022,9 +1032,9 @@ extension ProcessListController {
                 self?.rebuildRows()
             })
         }
-        if !completedTaskTails.isEmpty {
+        if !taskLogPreviews.isEmpty {
             let taskIDs = Set(scheduler.tasks.map(\.id))
-            completedTaskTails = completedTaskTails.filter { taskIDs.contains($0.key) }
+            taskLogPreviews = taskLogPreviews.filter { taskIDs.contains($0.key) }
         }
         let tasks = scheduler.tasks.filter { task in
             query.isEmpty || [task.name, task.executable, task.script, task.workingDirectory, task.arguments.joined(separator: " ")]
@@ -1038,22 +1048,36 @@ extension ProcessListController {
         }
         let expandedDefinition = tasks.first { $0.id == expandedTask }
         let command = taskPreview.command(for: expandedDefinition) { [weak self] in self?.tasksDidChange() }
+        var lookup: TaskLogLookup?
         for task in tasks {
             let expanded = expandedTask == task.id
-            let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded, dateContext: dateContext, command: command) { run in
-                completedTail(for: task.id, run: run)
+            let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded, dateContext: dateContext, command: command) { reference in
+                if let cached = taskLogPreviews[task.id], cached.reference == reference { return cached.preview }
+                lookup = TaskLogLookup(taskID: task.id, reference: reference)
+                return nil
             }
             rows.append(.task(model, expanded))
             if expanded { rows.append(.taskDetails(model, fullTaskHistory)) }
         }
+        updateTaskLogLookup(lookup)
     }
 
-    private func completedTail(for taskID: String, run: RunRecord) -> [String] {
-        guard let path = run.logPath else { return [] }
-        if let cached = completedTaskTails[taskID], cached.runID == run.id, cached.path == path { return cached.lines }
-        guard let lines = TaskFormat.tail(of: path, lines: TaskDetailsCell.tailLines) else { return [] }
-        completedTaskTails[taskID] = (run.id, path, lines)
-        return lines
+    private func updateTaskLogLookup(_ lookup: TaskLogLookup?) {
+        guard lookup != taskLogRead?.lookup else { return }
+        taskLogRead?.work.cancel()
+        taskLogRead = nil
+        guard let lookup, panelIsOpenForTasks, let scheduler else { return }
+        let work = Task { [weak self] in
+            let preview = await scheduler.previewLog(at: lookup.reference.path,
+                                                     lines: lookup.reference.includeTail ? TaskDetailsCell.tailLines : nil)
+            guard let self, !Task.isCancelled, taskLogRead?.lookup == lookup else { return }
+            taskLogRead = nil
+            if let preview {
+                taskLogPreviews[lookup.taskID] = (lookup.reference, preview)
+                tasksDidChange()
+            }
+        }
+        taskLogRead = (lookup, work)
     }
 
     var panelIsOpenForTasks: Bool { panelIsOpen && tabs.selectedSegment == Self.tasksTab }
