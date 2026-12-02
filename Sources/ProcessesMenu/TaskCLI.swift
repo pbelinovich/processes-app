@@ -1,8 +1,9 @@
 import Foundation
+import Darwin
 
 /// Command-line access to background tasks for people and coding agents:
 /// `/Applications/Processes.app/Contents/MacOS/ProcessesMenu --tasks-help`.
-/// Edits go through the same locked read-modify-write as the app; a running app reloads at once.
+/// Edits go through the same locked read-modify-write as the app; the scheduler picks up changes asynchronously.
 enum TaskCLI {
     static let changedNotification = "local.processes.tasks.changed"
     static let runNotification = "local.processes.tasks.run"
@@ -16,7 +17,8 @@ enum TaskCLI {
         var now: () -> Date = Date.init
         var calendar: Calendar = .current
         var readInput: (String) throws -> Data = { argument in
-            argument == "-" ? FileHandle.standardInput.readDataToEndOfFile() : try Data(contentsOf: URL(fileURLWithPath: argument))
+            if argument == "-" { return try FileHandle.standardInput.readToEnd() ?? Data() }
+            return try Data(contentsOf: URL(fileURLWithPath: argument))
         }
         var validate: (TaskDefinition) -> [String] = { $0.validationErrors }
         var isAppRunning: () -> Bool = { false }
@@ -64,18 +66,29 @@ enum TaskCLI {
             case "--remove-task", "--enable-task", "--disable-task":
                 guard let id = value else { throw Failure.usage("\(command) needs a task id.") }
                 let removeOffline = command == "--remove-task" && !environment.isAppRunning()
+                var removed: TaskDefinition?
+                var otherIDs: Set<String> = []
                 _ = try store.modify(now: environment.now) { config in
                     guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw Failure.usage("No task with id \(id).") }
-                    if removeOffline, config.tasks[index].creationID == nil {
-                        if let (snapshot, warning) = try? store.loadState(), warning == nil {
-                            var runtime = snapshot
-                            store.migrateLogs(for: [id], otherIDs: Set(config.tasks.map(\.id)), state: &runtime)
+                    if command == "--remove-task" {
+                        if removeOffline { otherIDs = Set(config.tasks.map(\.id)) }
+                        removed = config.tasks.remove(at: index)
+                    } else {
+                        config.tasks[index].enabled = command == "--enable-task"
+                    }
+                }
+                // Cleanup uses the generation removed under the lock, even after an immediate re-add.
+                if removeOffline, let removed {
+                    if let snapshot = try? store.loadState(), snapshot.warning == nil {
+                        var runtime = snapshot.file
+                        if removed.creationID == nil {
+                            store.migrateLogs(for: [id], otherIDs: otherIDs, state: &runtime)
+                        } else {
+                            store.migrateGenerationLogs(for: removed, state: &runtime)
                         }
                     }
-                    if command == "--remove-task" { config.tasks.remove(at: index) } else { config.tasks[index].enabled = command == "--enable-task" }
+                    store.removeLogs(removed.id, creationID: removed.creationID)
                 }
-                // The app removes logs itself when it reloads; without the app, do it here.
-                if removeOffline { store.removeLogs(id) }
                 environment.notify(changedNotification)
                 return Result(output: "OK" + appliesNote(environment), code: 0)
             case "--run-task":
@@ -114,6 +127,7 @@ enum TaskCLI {
 
         // A folder check may block. Validate against a snapshot, then verify it is still current
         // under the edit lock. A concurrent edit is merged and validated again outside the lock.
+        var original: TaskDefinition?
         for _ in 0..<5 {
             let tasks: [TaskDefinition]
             switch store.loadConfig() {
@@ -122,13 +136,21 @@ enum TaskCLI {
             case .broken(let message, _): throw TaskStore.Failure.damaged(message)
             }
             let task = try decode(input, existing: tasks)
-            let previous = tasks.first { $0.id == task.id }
+            guard let previous = tasks.first(where: { $0.id == task.id }) else {
+                throw Failure.usage("No task with id \(task.id).")
+            }
+            if let original {
+                guard previous.creationID == original.creationID else { throw Failure.staleTask }
+            } else {
+                original = previous
+            }
             try validate(task)
             do {
                 _ = try store.modify(now: environment.now) { config in
                     guard let index = config.tasks.firstIndex(where: { $0.id == task.id }) else {
                         throw Failure.usage("No task with id \(task.id).")
                     }
+                    guard config.tasks[index].creationID == previous.creationID else { throw Failure.staleTask }
                     guard config.tasks[index] == previous else { throw Failure.concurrentEdit }
                     config.tasks[index] = task
                 }
@@ -159,24 +181,32 @@ enum TaskCLI {
         }
     }
 
-    static func list(_ environment: Environment, loadState: (TaskStore) throws -> TaskStateFile = { try $0.loadState().0 }) throws -> String {
+    static func list(_ environment: Environment, loadState: (TaskStore) throws -> TaskStore.LoadedState = { try $0.loadState() }) throws -> String {
         switch environment.store.loadConfig() {
         case .missing: return "[]"
         case .broken(let message, _): throw Failure.usage(message)
         case .loaded(let config):
             guard !config.tasks.isEmpty else { return "[]" }
             let snapshot = try loadState(environment.store)
-            return try json(config.tasks.map { summary($0, environment: environment, snapshot: snapshot) })
+            let schedulerOnline = environment.isAppRunning()
+            return try json(config.tasks.map { summary($0, environment: environment, snapshot: snapshot, schedulerOnline: schedulerOnline) })
         }
     }
 
-    private static func summary(_ task: TaskDefinition, environment: Environment, snapshot: TaskStateFile? = nil) -> [String: Any] {
+    private static func summary(_ task: TaskDefinition, environment: Environment, snapshot: TaskStore.LoadedState? = nil,
+                                schedulerOnline: Bool = false) -> [String: Any] {
         var result: [String: Any] = ["id": task.id, "name": task.name, "enabled": task.enabled, "schedule": task.schedule.summary,
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
         guard let snapshot else { return result }
-        var state = snapshot.tasks[task.id]
+        var state = snapshot.file.tasks[task.id]
         if state?.creationID != task.creationID { state = nil }
-        state?.applyScheduleRevision(of: task)
+        if !snapshot.recovery.needsSafeAnchor(task.id) {
+            if state == nil, let revision = task.scheduleRevision {
+                state = TaskRuntimeState(for: task, fallbackAnchor: revision.effectiveAt)
+            } else {
+                state?.applyScheduleRevision(of: task)
+            }
+        }
         if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now(), calendar: environment.calendar) {
             result["nextRun"] = localISO.string(from: next)
         }
@@ -188,8 +218,15 @@ enum TaskCLI {
             if let log = last.logPath { run["log"] = log }
             result["lastRun"] = run
         }
-        result["running"] = state?.current != nil
+        result["running"] = state?.current.map { schedulerOnline || verifiedLiveProcess($0) } ?? false
         return result
+    }
+
+    private static func verifiedLiveProcess(_ run: CurrentRun) -> Bool {
+        guard let pid = run.pid, pid > 1, let seconds = run.pidStartSeconds, seconds > 0,
+              let microseconds = run.pidStartMicroseconds, let info = ProcessService.details(pid) else { return false }
+        return info.pbi_uid == getuid() && info.pbi_start_tvsec == seconds && info.pbi_start_tvusec == microseconds &&
+            info.pbi_status != UInt32(SZOMB) && info.pbi_status != UInt32(SSTOP)
     }
 
     /// Local time with offset, e.g. 2026-12-02T03:00:00+03:00.
@@ -204,15 +241,17 @@ enum TaskCLI {
     }
 
     private static func appliesNote(_ environment: Environment) -> String {
-        environment.isAppRunning() ? "\nApplied to the running app." : "\nProcesses is not running; the change applies when it starts."
+        environment.isAppRunning() ? "\nSaved. The running app reloads changes asynchronously."
+            : "\nSaved. Processes reads the change when it starts."
     }
 
     enum Failure: LocalizedError {
-        case usage(String), invalid([String]), concurrentEdit
+        case usage(String), invalid([String]), concurrentEdit, staleTask
         var errorDescription: String? {
             switch self {
             case .usage(let message): message
             case .invalid(let errors): "Task not saved:\n- " + errors.joined(separator: "\n- ")
+            case .staleTask: "The task was replaced while it was being validated. Review the current task and try again."
             case .concurrentEdit: "The task changed while it was being validated. Try again."
             }
         }
@@ -223,7 +262,7 @@ enum TaskCLI {
 
     Binary: /Applications/Processes.app/Contents/MacOS/ProcessesMenu
     Never edit ~/Library/Application Support/Processes/tasks.json directly while the app runs: use these commands.
-    They validate, lock the file and make the running app reload at once.
+    They validate, lock and save the file. A running app reloads the changes asynchronously.
 
       --tasks-help                 this text
       --list-tasks                 JSON: id, name, enabled, schedule, argv, folder, nextRun, lastRun, running
@@ -255,6 +294,7 @@ enum TaskCLI {
     Shell only when needed: "mode": "shell", "script": "cd sub && make report" (runs /bin/zsh -c <script>).
 
     Rules:
+      - With Processes closed, "running" is true only for a verified surviving process.
       - Runs as the current user. sudo/doas are refused. Do not put passwords or tokens in arguments or environment
         (names containing TOKEN, SECRET, PASSWORD, API_KEY … are refused); let the command read them from Keychain or a file.
       - A missed run (sleep, shutdown, app closed) runs once when the app is back; overlapping runs are skipped.

@@ -9,7 +9,7 @@ func expect(_ condition: Bool, _ message: String, file: StaticString = #file, li
 
 struct NoLauncher: TaskLauncher {
     func launch(_ request: LaunchRequest) throws -> any RunningTask { throw LaunchFailure(message: "checks never launch") }
-    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? { nil }
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)? { nil }
 }
 
 struct Online: NetworkWaiter { func waitForNetwork(timeout: TimeInterval) async -> Bool { true } }
@@ -61,6 +61,14 @@ enum TaskCLIChecks {
                "only the expected task arguments are accepted")
         expect(!TaskCLI.isInvocation(["ProcessesMenu", "--enable-login-item"]), "other app options keep their own dispatch")
 
+        do {
+            let savedStdin = dup(STDIN_FILENO)
+            expect(savedStdin >= 0 && close(STDIN_FILENO) == 0, "prepare closed stdin")
+            defer { _ = dup2(savedStdin, STDIN_FILENO); close(savedStdin) }
+            let result = TaskCLI.run(["ProcessesMenu", "--add-task", "-"], environment: TaskCLI.Environment(store: store))
+            expect(result.code == 1 && result.output.hasPrefix("Error:"), "closed stdin is reported as a CLI input error")
+        }
+
         // A running app with a scheduler over the same files.
         let scheduler = TaskScheduler(store: store, launcher: NoLauncher(), network: Online())
         scheduler.start()
@@ -70,7 +78,7 @@ enum TaskCLIChecks {
         {"id": "hello", "name": "Hello", "executable": "echo", "arguments": ["a b", "c"], "workingDirectory": "\(work.path)",
          "schedule": {"interval": {"minutes": 60}}}
         """)
-        expect(added.code == 0 && added.output.contains("\"/bin/echo\"") && added.output.contains("\"a b\""), "added: \(added.output)")
+        expect(added.code == 0 && added.output.contains("\"/bin/echo\"") && added.output.contains("\"a b\"") && added.output.contains("Saved."), "added: \(added.output)")
         expect(posted.items.last?.name == TaskCLI.changedNotification && posted.items.last?.scope == store.notificationScope
                && posted.items.last?.scope != otherStore.notificationScope, "only the matching store is told to reload")
         scheduler.reloadFromDisk()
@@ -140,6 +148,60 @@ enum TaskCLIChecks {
                && scheduler.tasks[0].arguments == ["CLI argument"], "saving a stale editor merges only its own changes")
         expect(cli("--enable-task", "hello").code == 0, "restore task after editor checks")
 
+        for update in [
+            #"{"id":"hello","path":"/usr/bin:/bin"}"#,
+            #"{"id":"hello","environment":{"PATH":"/bin:/usr/bin"}}"#,
+            #"{"id":"hello","workingDirectory":"\#(root.path)"}"#,
+        ] {
+            scheduler.reloadFromDisk()
+            let previewed = scheduler.tasks[0]
+            var proposed = previewed
+            proposed.arguments = ["editor argument"]
+            expect(cli("--update-task", "-", stdin: update).code == 0, "CLI updates an execution input")
+            do {
+                try scheduler.update(proposed, original: previewed)
+                fatalError("an execution input changed after the preview")
+            } catch TaskScheduler.EditError.commandConflict(let latest) {
+                expect(!latest.hasSameExecutionContext(as: previewed) && latest.arguments == previewed.arguments,
+                       "the editor receives the latest task and the conflicting save is refused")
+            }
+        }
+        scheduler.reloadFromDisk()
+        let overridden = scheduler.tasks[0]
+        var renamed = overridden
+        renamed.name = "Editor name with an unchanged effective PATH"
+        expect(cli("--update-task", "-", stdin: #"{"id":"hello","path":"/usr/local/bin:/bin"}"#).code == 0,
+               "the CLI changes the path shadowed by the environment override")
+        try scheduler.update(renamed, original: overridden)
+
+        let oldTask = scheduler.tasks[0]
+        validate = { candidate in
+            _ = try! store.modify { $0.tasks.removeAll { $0.id == candidate.id } }
+            var replacement = oldTask
+            replacement.name = "Replacement"
+            _ = try! store.modify { $0.tasks.append(replacement) }
+            return candidate.validationErrors
+        }
+        let staleUpdate = cli("--update-task", "-", stdin: #"{"id":"hello","name":"Stale CLI edit"}"#)
+        validate = { $0.validationErrors }
+        expect(staleUpdate.code == 1 && staleUpdate.output.contains("replaced"), "CLI update rejects a replacement during validation")
+        var staleEdit = oldTask
+        staleEdit.timeoutMinutes += 1
+        for action in [
+            { try scheduler.update(staleEdit, original: oldTask) },
+            { try scheduler.setEnabled(oldTask, false) },
+            { try scheduler.delete(oldTask) },
+        ] {
+            do {
+                try action()
+                fatalError("a stale action modified the replacement")
+            } catch TaskScheduler.EditError.staleTask {}
+        }
+        guard case .loaded(let replacement) = store.loadConfig() else { fatalError() }
+        expect(replacement.tasks.first?.name == "Replacement" && replacement.tasks.first?.enabled == true
+               && replacement.tasks.first?.timeoutMinutes == oldTask.timeoutMinutes, "replacement is unchanged")
+        scheduler.reloadFromDisk()
+
         // The app and the command line edit the same file without losing each other's changes.
         var second = TaskDefinition(name: "From app", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 30))
         second.id = "app"
@@ -157,22 +219,86 @@ enum TaskCLIChecks {
         let listed = cli("--list-tasks")
         let array = try JSONSerialization.jsonObject(with: Data(listed.output.utf8)) as! [[String: Any]]
         expect(array.count == 3 && array.contains { $0["id"] as? String == "hello" && $0["nextRun"] != nil }, "list has next runs: \(listed.output)")
+        do {
+            // One scheduler view still owns the pending claim. The offline view
+            // must check the persisted PID and birth before reporting a run.
+            let job = scheduler.tasks[0]
+            let original = try store.loadState().file
+            var snapshot = original
+            let claimed = Date()
+            snapshot.tasks[job.id]?.current = CurrentRun(runID: "claim", trigger: .manual, claimedAt: claimed)
+            func listedAsRunning() throws -> Bool {
+                try store.save(snapshot)
+                let listing = cli("--list-tasks")
+                let rows = try JSONSerialization.jsonObject(with: Data(listing.output.utf8)) as! [[String: Any]]
+                return rows.first { $0["id"] as? String == job.id }?["running"] as? Bool == true
+            }
+            let onlineClaim = try listedAsRunning()
+            running = false
+            let offlineClaim = try listedAsRunning()
+            expect(onlineClaim && !offlineClaim, "a PID-less pending claim is only running while its scheduler is online")
+            let knownPID = getpid()
+            let info = ProcessService.details(knownPID)!
+            snapshot.tasks[job.id]?.current = CurrentRun(runID: "survivor", trigger: .manual, claimedAt: claimed,
+                                                        pid: knownPID, pidStartSeconds: info.pbi_start_tvsec,
+                                                        pidStartMicroseconds: info.pbi_start_tvusec)
+            let verified = try listedAsRunning()
+            snapshot.tasks[job.id]?.current?.pidStartMicroseconds = info.pbi_start_tvusec + 1
+            let reused = try listedAsRunning()
+            expect(verified && !reused, "offline listing distinguishes a survivor from a bare or reused PID")
+            try store.save(original)
+            running = true
+        }
         var stateLoads = 0
         _ = try TaskCLI.list(TaskCLI.Environment(store: store)) { store in
             stateLoads += 1
-            return try store.loadState().0
+            return try store.loadState()
         }
         expect(stateLoads == 1, "all list rows share one runtime snapshot")
         expect(cli("--run-task", "hello").code == 0 && posted.items.last?.name == TaskCLI.runNotification
                && posted.items.last?.scope == store.notificationScope && posted.items.last?.id == "hello", "scoped run request posted")
         running = false
         expect(cli("--run-task", "hello").code == 1, "run needs the app")
-        try store.prepareDirectory(store.logDirectory("cli"))
-        expect(cli("--remove-task", "cli").code == 0 && !FileManager.default.fileExists(atPath: store.logDirectory("cli").path),
+        let disabledTask = scheduler.tasks.first { $0.id == "cli" }!
+        let disabledLogs = store.logDirectory(disabledTask.id, creationID: disabledTask.creationID)
+        try store.prepareDirectory(disabledLogs)
+        expect(cli("--remove-task", "cli").code == 0 && !FileManager.default.fileExists(atPath: disabledLogs.path),
                "remove without the app deletes logs too")
         running = true
         scheduler.reloadFromDisk()
         expect(Set(scheduler.tasks.map(\.id)) == ["hello", "app"] && scheduler.runtime("cli") == nil, "removal applied")
+
+        let old = scheduler.tasks.first { $0.id == "hello" }!
+        let oldLogs = store.logDirectory(old.id, creationID: old.creationID)
+        try store.write(Data("old".utf8), to: oldLogs.appendingPathComponent("run.log"))
+        let priorPath = store.logDirectory(old.id).appendingPathComponent("unowned.log")
+        try store.write(Data("unowned".utf8), to: priorPath)
+        expect(cli("--remove-task", old.id).code == 0, "remove while the scheduler is listening")
+        expect(cli("--add-task", "-", stdin: #"{"id":"hello","name":"Recreated","executable":"/bin/echo","workingDirectory":"\#(work.path)","schedule":{"interval":{"minutes":5}}}"#).code == 0,
+               "recreate the same ID before the app processes either notification")
+        guard case .loaded(let recreatedConfig) = store.loadConfig(),
+              let recreated = recreatedConfig.tasks.first(where: { $0.id == old.id }) else { fatalError() }
+        let newLogs = store.logDirectory(recreated.id, creationID: recreated.creationID)
+        let newLog = newLogs.appendingPathComponent("run.log")
+        try store.write(Data("new".utf8), to: newLog)
+        scheduler.reloadFromDisk()
+        let newFiles = try FileManager.default.contentsOfDirectory(atPath: newLogs.path)
+        expect(oldLogs != newLogs && !FileManager.default.fileExists(atPath: oldLogs.path) && newFiles == ["run.log"]
+               && FileManager.default.fileExists(atPath: priorPath.path), "cleanup touches only the old generation and unowned logs are not inherited")
+
+        let olderLog = store.logDirectory(recreated.id).appendingPathComponent("recorded.log")
+        try store.write(Data("recorded".utf8), to: olderLog)
+        var matching = TaskRuntimeState(anchor: Date(), creationID: recreated.creationID)
+        matching.append(RunRecord(id: "recorded", trigger: .manual, startedAt: Date(), duration: 0,
+                                  status: .succeeded, logPath: olderLog.path))
+        var migrationSnapshot = TaskStateFile(tasks: [recreated.id: matching])
+        store.migrateGenerationLogs(for: old, state: &migrationSnapshot)
+        expect(FileManager.default.fileExists(atPath: olderLog.path), "a mismatched generation cannot claim an ID-only log")
+        store.migrateGenerationLogs(for: recreated, state: &migrationSnapshot)
+        let moved = newLogs.appendingPathComponent("recorded.log")
+        expect(migrationSnapshot.tasks[recreated.id]?.history.last?.logPath == moved.path
+               && FileManager.default.fileExists(atPath: moved.path) && !FileManager.default.fileExists(atPath: olderLog.path),
+               "a matching generation retains its recorded legacy log")
 
         var legacy = saved
         legacy.creationID = nil
@@ -191,8 +317,8 @@ enum TaskCLIChecks {
         let migrated = store.logDirectory(migration.id).appendingPathComponent("old.log")
         expect(FileManager.default.fileExists(atPath: migrated.path), "a unique legacy folder is migrated")
         try store.write(Data("other".utf8), to: store.logDirectory(underscore.id).appendingPathComponent("other.log"))
-        try scheduler.delete(dot.id)
-        try scheduler.delete(underscore.id)
+        try scheduler.delete(dot)
+        try scheduler.delete(underscore)
         store.removeLogs("")
         expect(FileManager.default.fileExists(atPath: sharedLog.path) && FileManager.default.fileExists(atPath: migrated.path),
                "removing task ids cannot delete ambiguous or unrelated logs")
@@ -205,8 +331,8 @@ enum TaskCLIChecks {
         try store.write(Data("case".utf8), to: caseLog)
         try store.save(TaskConfig(tasks: [upper, lower]))
         scheduler.reloadFromDisk()
-        try scheduler.delete(lower.id)
-        try scheduler.delete(upper.id)
+        try scheduler.delete(lower)
+        try scheduler.delete(upper)
         expect(FileManager.default.fileExists(atPath: caseLog.path), "deleting case aliases never reassigns a legacy shared folder")
 
         let mixedID = "mixed"

@@ -70,7 +70,7 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
         try afterSpawn?()
         return run
     }
-    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? {
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)? {
         adopted.append(pid)
         return suspendedPIDs.contains(pid) ? nil : adoptable
     }
@@ -270,7 +270,7 @@ enum TaskSchedulerChecks {
             scheduler.runNow(job.id); await settle()
             let oldRun = launcher.runs[0]
             oldRun.deferStop = true
-            try scheduler.delete(job.id)
+            try scheduler.delete(scheduler.tasks.first { $0.id == job.id }!)
             try scheduler.add(job)
             scheduler.runNow(job.id); await settle()
             let newRunID = scheduler.runtime(job.id)?.current?.runID
@@ -355,7 +355,7 @@ enum TaskSchedulerChecks {
             try scheduler.add(job)
             clock.now = at("2026-12-01 11:30:01")
             scheduler.evaluate(); await settle()
-            try scheduler.setEnabled(job.id, false)
+            try scheduler.setEnabled(scheduler.tasks.first { $0.id == job.id }!, false)
             if case .running = scheduler.status(job.id) {} else { expect(false, "still running after disable") }
             launcher.runs[0].finish(RunOutcome(status: .succeeded, exitCode: 0)); await settle()
             expect(scheduler.status(job.id) == .disabled && history(scheduler, job.id).last?.status == .succeeded, "finished, now disabled")
@@ -363,7 +363,7 @@ enum TaskSchedulerChecks {
             scheduler.evaluate(); await settle()
             expect(launcher.requests.count == 1 && scheduler.nextRun(job.id) == nil, "disabled task does not run")
             // Re-enabling does not catch up the disabled period.
-            try scheduler.setEnabled(job.id, true); await settle()
+            try scheduler.setEnabled(scheduler.tasks.first { $0.id == job.id }!, true); await settle()
             expect(launcher.requests.count == 1, "enabling starts counting from now")
             scheduler.runNow(job.id); await settle()
             expect(launcher.requests.count == 2 && scheduler.runtime(job.id)?.current?.trigger == .manual, "run now works")
@@ -445,11 +445,34 @@ enum TaskSchedulerChecks {
             scheduler.evaluate(); await settle()
             expect(scheduler.runtime(job.id)?.lastDueAt == clock.now, "old revision consumed its slot")
             clock.now = at("2026-12-01 10:05")
-            var edited = job
+            let original = scheduler.tasks[0]
+            var edited = original
             edited.schedule = .interval(minutes: 2)
-            try scheduler.update(edited, original: job)
+            try scheduler.update(edited, original: original)
             expect(scheduler.runtime(job.id)?.lastDueAt == nil && scheduler.nextWake == at("2026-12-01 10:07"),
                    "an old revision's slot does not delay the new schedule after a clock change")
+        }
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Added offline", .interval(minutes: 5))
+            var environment = TaskCLI.Environment(store: store, now: { clock.now }, calendar: clock.calendar)
+            let input = try TaskStore.encoder.encode(job)
+            environment.readInput = { _ in input }
+            expect(TaskCLI.run(["ProcessesMenu", "--add-task", "-"], environment: environment).code == 0, "offline add")
+            let listing = TaskCLI.run(["ProcessesMenu", "--list-tasks"], environment: environment)
+            let rows = try JSONSerialization.jsonObject(with: Data(listing.output.utf8)) as! [[String: Any]]
+            let next = (rows.first?["nextRun"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
+            expect(next == clock.now.addingTimeInterval(300) && !FileManager.default.fileExists(atPath: store.stateURL.path),
+                   "the offline CLI advertises the first slot without creating runtime state")
+
+            let effectiveAt = clock.now
+            clock.now += 720
+            let scheduler = makeScheduler(store, launcher, clock)
+            await scheduler.waitUntilIdle()
+            expect(scheduler.runtime(job.id)?.anchor == effectiveAt && history(scheduler, job.id).last?.trigger == .catchUp
+                   && history(scheduler, job.id).last?.slot == effectiveAt.addingTimeInterval(600),
+                   "first scheduler startup catches up the latest slot since the offline add")
         }
 
         // Recreating a CLI id while the app is offline does not inherit its prior state.
@@ -478,6 +501,23 @@ enum TaskSchedulerChecks {
                    "the replacement has fresh runtime and never adopts the old run")
         }
 
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Original generation", .interval(minutes: 5))
+            let previous = makeScheduler(store, launcher, clock)
+            try previous.add(job)
+            let old = previous.tasks[0]
+            let oldLog = store.logDirectory(old.id, creationID: old.creationID).appendingPathComponent("old.log")
+            try store.write(Data("old".utf8), to: oldLog)
+            _ = try store.modify(now: { clock.now }) { $0.tasks.removeAll() }
+            let recreated = try store.modify(now: { clock.now }) { $0.tasks.append(job) }.tasks[0]
+            let newLog = store.logDirectory(recreated.id, creationID: recreated.creationID).appendingPathComponent("new.log")
+            try store.write(Data("new".utf8), to: newLog)
+            let restarted = makeScheduler(store, launcher, clock)
+            expect(restarted.tasks[0].creationID == recreated.creationID && !FileManager.default.fileExists(atPath: oldLog.path)
+                   && FileManager.default.fileExists(atPath: newLog.path), "restart cleans the saved old generation without touching its replacement")
+        }
+
         // Decodable but unreasonable runtime values never reach the timer or formatters.
         for damagedAnchor in [true, false] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
@@ -494,7 +534,75 @@ enum TaskSchedulerChecks {
             expect(scheduler.nextWake == clock.now.addingTimeInterval(300), "damaged state cannot re-arm a past slot")
         }
 
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Partly damaged", .interval(minutes: 5))
+            let other = task("Intact", .interval(minutes: 5))
+            try store.save(TaskConfig(tasks: [job, other]))
+            let claim = CurrentRun(runID: "live", slot: nil, trigger: .manual, claimedAt: clock.now,
+                                   pid: 31_338, pidStartSeconds: 5, pidStartMicroseconds: 6)
+            let valid = RunRecord(id: "valid", trigger: .manual, startedAt: clock.now, duration: 2, status: .succeeded)
+            var invalid = valid
+            invalid.id = "invalid-duration"
+            invalid.duration = 1e25
+            let runtime = TaskRuntimeState(anchor: clock.now, current: claim, history: [valid, invalid])
+            let intact = TaskRuntimeState(anchor: clock.now, history: [valid])
+            let encoded = try TaskStore.encoder.encode(TaskStateFile(tasks: [job.id: runtime, other.id: intact]))
+            var object = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+            var tasks = object["tasks"] as! [String: Any]
+            var entry = tasks[job.id] as! [String: Any]
+            entry["history"] = (entry["history"] as! [Any]) + ["invalid record shape"]
+            tasks[job.id] = entry
+            tasks["malformed-runtime"] = "invalid runtime shape"
+            object["tasks"] = tasks
+            let damaged = try JSONSerialization.data(withJSONObject: object)
+            try store.write(damaged, to: store.stateURL)
+            let recovered = try store.loadState(now: clock.now)
+            expect(recovered.warning != nil && recovered.file.tasks[job.id]?.history == [valid] && recovered.file.tasks[job.id]?.current == claim
+                   && recovered.file.tasks[other.id] == intact, "damage preserves good runs, claims and unrelated state")
+            let copy = try FileManager.default.contentsOfDirectory(at: store.directory, includingPropertiesForKeys: nil)
+                .first { $0.lastPathComponent.hasPrefix("state.json.damaged-") }!
+            try store.write(Data("incorrect backup".utf8), to: copy)
+            let scheduler = makeScheduler(store, launcher, clock)
+            let unchanged = try Data(contentsOf: store.stateURL)
+            expect(unchanged == damaged && scheduler.warning?.contains("verified") == true
+                   && scheduler.nextWake == nil && launcher.adopted.isEmpty, "an unverified backup suspends scheduling and leaves live state in place")
+            try FileManager.default.removeItem(at: copy)
+            try FileManager.default.createSymbolicLink(at: copy, withDestinationURL: store.stateURL)
+            scheduler.evaluate(retryState: true)
+            let afterSymlink = try Data(contentsOf: store.stateURL)
+            expect(afterSymlink == damaged && scheduler.warning?.contains("verified") == true && launcher.adopted.isEmpty,
+                   "a symlink to the live file is not a backup of the damaged bytes")
+            try FileManager.default.removeItem(at: copy)
+            scheduler.evaluate(retryState: true)
+            expect(launcher.adopted == [claim.pid!] && history(scheduler, other.id) == [valid],
+                   "recovery resumes only after a verified backup and uses the preserved claim")
+        }
+
         // 12. Network: waits, and starts anyway after the timeout with a note.
+        for initiallyRequired in [true, false] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
+            scheduler.start()
+            var job = task("Fresh network setting", .interval(minutes: 5))
+            job.needsNetwork = initiallyRequired
+            try scheduler.add(job)
+            _ = try store.modify(now: { clock.now }) { $0.tasks[0].needsNetwork.toggle() }
+            clock.now += 300
+            scheduler.evaluate()
+            await settle()
+            let waits = await network.count
+            expect(waits == (initiallyRequired ? 0 : 1) && launcher.requests.count == (initiallyRequired ? 1 : 0),
+                   "a due slot reconciles the latest network setting before deciding to wait")
+            if !initiallyRequired {
+                _ = try store.modify(now: { clock.now }) { $0.tasks[0].arguments = ["after wait"] }
+                await network.allowFirst()
+                await settle()
+                expect(launcher.requests.map(\.argv) == [["/bin/echo", "after wait"]],
+                       "the launch definition is checked again after the network wait")
+            }
+        }
+
         for edit in ["disable", "remove", "reschedule", "command", "manual"] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
             let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
@@ -558,7 +666,7 @@ enum TaskSchedulerChecks {
             job.needsNetwork = true
             try scheduler.add(job)
             scheduler.runNow(job.id); await settle()
-            try scheduler.delete(job.id)
+            try scheduler.delete(scheduler.tasks.first { $0.id == job.id }!)
             try scheduler.add(job)
             scheduler.runNow(job.id); await settle()
             let waiting = await network.count
@@ -604,6 +712,34 @@ enum TaskSchedulerChecks {
             clock.now = at("2026-12-01 12:00:01")
             scheduler.evaluate(); await settle()
             expect(launcher.requests.count == 1 && launcher.requests[0].notes.first?.contains("no network") == true, "runs after the network wait")
+        }
+
+        // Atomic replacements work even when no distributed notification is delivered.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Watched task", .interval(minutes: 5))
+            try store.save(TaskConfig(tasks: [job]))
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: FakeNetwork(online: true), now: { clock.now })
+            var changes = 0
+            scheduler.onChange = { changes += 1 }
+            scheduler.start(watchingConfig: true)
+            defer { scheduler.stopWatchingConfig() }
+            for name in ["First replacement", "Second replacement"] {
+                _ = try store.modify(now: { clock.now }) { $0.tasks[0].name = name }
+                for _ in 0..<40 where scheduler.tasks.first?.name != name { await settle() }
+                expect(scheduler.tasks.first?.name == name, "directory watch picks up each atomic replacement")
+            }
+            let previousChanges = changes
+            try store.save(scheduler.config)
+            try store.save(scheduler.state)
+            for _ in 0..<4 { await settle() }
+            expect(changes == previousChanges, "unchanged definition and runtime writes do not reload or re-arm")
+            var edited = scheduler.tasks[0]
+            let original = edited
+            edited.name = "From the scheduler"
+            try scheduler.update(edited, original: original)
+            for _ in 0..<4 { await settle() }
+            expect(changes == previousChanges + 1, "a scheduler config write is applied once")
         }
 
         // 13. Launch failure shows in the indicator; environment and argv are passed as given.

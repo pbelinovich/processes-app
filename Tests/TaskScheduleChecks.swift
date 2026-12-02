@@ -62,6 +62,19 @@ enum TaskScheduleChecks {
         expect(gap.latestSlot(after: first, upTo: first.addingTimeInterval(3 * 3600), anchor: repeatAnchor, calendar: cal) == nil,
                "no second slot inside the repeated hour")
 
+        for schedule in [gap, .weekly(weekdays: [1], hour: 2, minute: 30)] {
+            let task = TaskDefinition(name: "Repeated hour", executable: "/bin/echo", workingDirectory: "/tmp", schedule: schedule)
+            let state = TaskRuntimeState(anchor: repeatAnchor, lastDueAt: first)
+            for offset in [15.0, 45.0, 60.0] {
+                let now = first.addingTimeInterval(offset * 60)
+                let expected = schedule == gap ? date("2026-10-26 02:30", berlin) : date("2026-11-01 02:30", berlin)
+                expect(ScheduleRules.nextRun(task, state: state, now: now, calendar: cal) == expected,
+                       "nextRun skips the second occurrence even when queried inside the DST fold")
+                expect(ScheduleRules.decide(task, state: state, now: now, calendar: cal) == .none,
+                       "decide agrees that the second occurrence is never due")
+            }
+        }
+
         // Interval: absolute, unaffected by DST; missed slots collapse.
         let hourly = TaskSchedule.interval(minutes: 60)
         let intervalAnchor = date("2026-03-29 00:10", berlin)

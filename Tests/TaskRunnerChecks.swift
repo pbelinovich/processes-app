@@ -20,6 +20,10 @@ func alive(_ pid: pid_t) -> Bool {
 @main
 enum TaskRunnerChecks {
     static func main() async throws {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--hold-for-adoption"]) {
+            sleep(8)
+            return
+        }
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-runner-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = TaskStore(directory: root.appendingPathComponent("Support"))
@@ -222,16 +226,55 @@ enum TaskRunnerChecks {
             expect(error.localizedDescription.contains("not found"), "launch failure explains PATH: \(error)")
         }
 
+        for stopByUser in [true, false] {
+            let ready = work.appendingPathComponent("adopted-ready-\(stopByUser)")
+            let childFile = work.appendingPathComponent("adopted-child-\(stopByUser).pid")
+            let command = request(["/bin/sh", "-c", """
+                trap 'trap "" TERM; "$1" --hold-for-adoption </dev/null >/dev/null 2>&1 & echo $! > "$2"; exit 0' TERM
+                echo ready > "$3"
+                while :; do /bin/sleep 0.05; done
+                """, "fixture", CommandLine.arguments[0], childFile.path, ready.path])
+            let leader = try start(command)
+            for _ in 0..<100 where !FileManager.default.fileExists(atPath: ready.path) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            expect(FileManager.default.fileExists(atPath: ready.path), "adopted fixture installed its TERM handler")
+            let recoveryLauncher = LiveTaskLauncher(stopGrace: 0.2)
+            guard let recovered = recoveryLauncher.adopt(pid: leader.pid, seconds: leader.pidStartSeconds,
+                                                          microseconds: leader.pidStartMicroseconds,
+                                                          timeout: stopByUser ? 30 : 0.1, logURL: nil, marker: command.marker) else {
+                fatalError("live leader could not be adopted")
+            }
+            let began = ContinuousClock.now
+            if stopByUser { recovered.stop() }
+            let recoveredOutcome = await recovered.waitForExit()
+            let child = pid_t((try String(contentsOf: childFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines))!
+            expect(recoveredOutcome.status == (stopByUser ? .stopped : .timedOut) && !alive(child),
+                   "adopted termination waits for the late group child: \(recoveredOutcome)")
+            expect(ContinuousClock.now - began >= .milliseconds(190) && recovered.endedAt == recoveredOutcome.endedAt,
+                   "the leader exit is recorded separately from the grace period")
+        }
+
         // Adoption after a restart: identity checked, outcome is "interrupted" with unknown code.
         let orphan = request(["/bin/sleep", "1"])
         let orphanRun = try start(orphan)
+        let fifo = work.appendingPathComponent("not-a-run-log")
+        expect(mkfifo(fifo.path, 0o600) == 0, "prepare non-regular log fixture")
+        let fifoReader = open(fifo.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        expect(fifoReader >= 0, "open the fixture so an append would otherwise succeed")
+        defer { close(fifoReader) }
+        do {
+            _ = try TaskLogWriter(url: fifo, limit: 1024, append: true)
+            fatalError("adopted log unexpectedly opened a FIFO")
+        } catch TaskStore.Failure.notRegularFile {}
+
         let adopted = launcher.adopt(pid: orphanRun.pid, seconds: orphanRun.pidStartSeconds, microseconds: orphanRun.pidStartMicroseconds,
                                      timeout: 30, logURL: orphan.logURL)
         expect(adopted != nil, "a live run can be adopted")
         expect(launcher.adopt(pid: orphanRun.pid, seconds: orphanRun.pidStartSeconds + 1, microseconds: 0, timeout: 30, logURL: nil) == nil,
                "a different process with the same PID is not adopted")
         outcome = await adopted!.waitForExit()
-        expect(outcome.status == .interrupted, "adopted run ends as interrupted: \(outcome)")
+        expect(outcome.status == .interrupted && adopted?.endedAt == outcome.endedAt, "adopted run ends as interrupted: \(outcome)")
         _ = await orphanRun.waitForExit()
 
         // Suspended start: nothing runs before resume(), and aborting the owned child never resumes it.
@@ -257,15 +300,37 @@ enum TaskRunnerChecks {
         expect(kill(selfStopped.pid, SIGCONT) == 0, "the stopped process was left alone")
         _ = await selfStopped.waitForExit()
 
-        // Log retention: at most 50 per task, newest kept.
+        // The first 49 logs have newer starts. Of the two fall-back runs, keep the
+        // later absolute start even though its local timestamp sorts before the first.
         let retention = TaskDefinition(name: "r", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 1))
-        try store.prepareDirectory(store.logDirectory(retention.id))
-        for index in 0..<57 {
-            try store.write(Data("x".utf8), to: store.logDirectory(retention.id).appendingPathComponent(String(format: "20261201-%06d-r.log", index)))
+        let retentionDir = store.logDirectory(retention.id)
+        let firstStart = ISO8601DateFormatter().date(from: "2026-10-25T00:55:00Z")!
+        let secondStart = ISO8601DateFormatter().date(from: "2026-10-25T01:05:00Z")!
+        let older = retentionDir.appendingPathComponent("20261025-025500-first.log")
+        let newer = retentionDir.appendingPathComponent("20261025-020500-second.log")
+        for (file, startedAt) in [(older, firstStart), (newer, secondStart)] {
+            try store.write(Data("x".utf8), to: file)
+            try FileManager.default.setAttributes([.creationDate: startedAt], ofItemAtPath: file.path)
         }
+        let newLog = store.runLogURL(taskID: retention.id, creationID: nil, runID: "new", startedAt: secondStart + 1)
+        for index in 0..<49 {
+            let file = store.runLogURL(taskID: retention.id, creationID: nil, runID: "n\(index)", startedAt: secondStart + Double(index + 1))
+            try store.write(Data("x".utf8), to: file)
+            // File birth and modification time disagree with the stored absolute start.
+            try FileManager.default.setAttributes([.creationDate: firstStart - 60], ofItemAtPath: file.path)
+        }
+        expect(newLog.lastPathComponent.hasPrefix("20261025-010501.000Z"), "new names encode a UTC start")
         store.pruneLogs(retention.id)
-        let kept = try FileManager.default.contentsOfDirectory(atPath: store.logDirectory(retention.id).path).sorted()
-        expect(kept.count == 50 && kept.first == "20261201-000007-r.log", "keeps the newest 50 logs")
+        let kept = try FileManager.default.contentsOfDirectory(atPath: retentionDir.path)
+        expect(kept.count == 50 && !kept.contains(older.lastPathComponent) && kept.contains(newer.lastPathComponent),
+               "keeps the newest 50 by absolute start across the repeated hour")
+
+        try store.write(Data("old active log".utf8), to: older)
+        try FileManager.default.setAttributes([.creationDate: firstStart], ofItemAtPath: older.path)
+        store.pruneLogs(retention.id, keep: [older.path])
+        let keepingActive = try FileManager.default.contentsOfDirectory(atPath: retentionDir.path)
+        expect(keepingActive.count == 50 && keepingActive.contains(older.lastPathComponent) && !keepingActive.contains(newer.lastPathComponent),
+               "the active log is protected within the retention limit")
         print("PASS: task runner (argv without shell, folder, timestamps, stderr, STATUS, env, 5 MB cap, timeout, hung group, stop, detached child, launch failure, adoption, log retention, permissions)")
     }
 }

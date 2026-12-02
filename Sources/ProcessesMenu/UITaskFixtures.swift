@@ -24,7 +24,7 @@ final class FixtureRun: RunningTask, @unchecked Sendable {
 struct FixtureLauncher: TaskLauncher {
     var run = FixtureRun()
     func launch(_ request: LaunchRequest) throws -> any RunningTask { throw LaunchFailure(message: "Fixtures never launch") }
-    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?) -> (any RunningTask)? { run }
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)? { run }
 }
 
 struct FixtureNetwork: NetworkWaiter {

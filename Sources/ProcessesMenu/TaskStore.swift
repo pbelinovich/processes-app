@@ -3,7 +3,7 @@ import Darwin
 import CryptoKit
 
 /// Files under ~/Library/Application Support/Processes: tasks.json (definitions), state.json (runtime)
-/// and Logs/<task id>/<start>-<run>.log. Directories are 0700, files 0600, writes are atomic.
+/// and Logs/<task generation>/<start>-<run>.log. Directories are 0700, files 0600, writes are atomic.
 struct TaskStore: Sendable {
     let directory: URL
 
@@ -48,14 +48,46 @@ struct TaskStore: Sendable {
     }
 
     var logsURL: URL { directory.appendingPathComponent("Logs", isDirectory: true) }
-    func logDirectory(_ taskID: String) -> URL {
+    func logDirectory(_ taskID: String, creationID: UUID? = nil) -> URL {
         // The full digest fits within NAME_MAX and the key is longer than any legacy key.
         // Normalize just as Swift String equality does for canonically equivalent Unicode ids.
         let key = Self.digest(Data(taskID.precomposedStringWithCanonicalMapping.utf8))
-        return logsURL.appendingPathComponent("task-\(key)", isDirectory: true)
+        let generation = creationID.map { "-\($0.uuidString)" } ?? ""
+        return logsURL.appendingPathComponent("task-\(key)\(generation)", isDirectory: true)
     }
 
     static let logsPerTask = 50
+
+    struct ConfigStamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+    }
+
+    var configStamp: ConfigStamp? {
+        var info = stat()
+        guard stat(configURL.path, &info) == 0 else { return nil }
+        return ConfigStamp(device: info.st_dev, inode: info.st_ino, size: info.st_size,
+                           modifiedSeconds: info.st_mtimespec.tv_sec, modifiedNanoseconds: info.st_mtimespec.tv_nsec,
+                           changedSeconds: info.st_ctimespec.tv_sec, changedNanoseconds: info.st_ctimespec.tv_nsec)
+    }
+
+    /// Atomic replacement changes the parent's entries. Watching the file itself would
+    /// leave the source attached to the old inode after the first replacement.
+    func watchConfigDirectory(on queue: DispatchQueue, change: @escaping @Sendable () -> Void) -> DispatchSourceFileSystemObject? {
+        let fd = open(directory.path, O_EVTONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: queue)
+        source.setEventHandler(handler: change)
+        source.setRegistrationHandler(handler: change)
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return source
+    }
 
     enum LoadResult: Equatable {
         case loaded(TaskConfig)
@@ -96,29 +128,133 @@ struct TaskStore: Sendable {
             guard let data = try read(configURL),
                   (try? decodeConfig(data)) == nil else { throw Failure.unsafeReset }
             let copy = backupURL(for: data, of: configURL)
-            guard copy.path == expectedBackup, (try? read(copy)) == data else { throw Failure.unsafeReset }
+            guard copy.path == expectedBackup, verifiedBackup(copy, matches: data) else { throw Failure.unsafeReset }
             try save(TaskConfig())
         }
     }
 
-    /// A damaged state file is backed up and replaced by an empty one: without history the scheduler
-    /// re-anchors at the current time, which can delay a run but never repeats one.
-    func loadState() throws -> (TaskStateFile, warning: String?) {
+    struct LoadedState {
+        var file: TaskStateFile
+        var warning: String? = nil
+        var recovery: StateRecovery = .none
+    }
+
+    enum StateRecovery {
+        case none
+        case records(Set<String>)
+        case wholeFile
+
+        func needsSafeAnchor(_ id: String) -> Bool {
+            switch self {
+            case .none: false
+            case .records(let ids): ids.contains(id)
+            case .wholeFile: true
+            }
+        }
+    }
+
+    /// Valid runtimes and individual runs survive damage elsewhere in the snapshot.
+    func loadState(now: Date = Date()) throws -> LoadedState {
         let data: Data
         do {
-            guard let snapshot = try read(stateURL) else { return (TaskStateFile(), nil) }
+            guard let snapshot = try read(stateURL) else { return LoadedState(file: TaskStateFile()) }
             data = snapshot
         } catch {
             throw Failure.unreadableState(error.localizedDescription)
         }
         if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1,
-           state.tasks.values.allSatisfy(\.hasValidValues) { return (state, nil) }
-        let copy = backup(data, of: stateURL)
-        return (TaskStateFile(), "state.json was damaged and was reset" + (copy.map { "; a copy is at \($0)" } ?? "") + ".")
+           state.tasks.values.allSatisfy(\.hasValidValues) { return LoadedState(file: state) }
+
+        guard let copy = backup(data, of: stateURL) else {
+            throw Failure.unreadableState("the damaged snapshot could not be backed up and verified")
+        }
+        if let envelope = try? Self.decoder.decode(StateVersion.self, from: data), envelope.version != 1 {
+            throw Failure.unreadableState("unsupported version \(envelope.version)")
+        }
+        if let recovered = try? Self.decoder.decode(RecoveredState.self, from: data) {
+            let anchor = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
+            let tasks = recovered.tasks.compactMapValues { $0.value?.runtime(fallbackAnchor: anchor) }
+            let affected = recovered.tasks.filter { $0.value.value?.needsSafeAnchor != false }
+            return LoadedState(file: TaskStateFile(tasks: tasks),
+                               warning: "state.json was damaged. Invalid records were repaired or set aside in \(copy).",
+                               recovery: .records(Set(affected.keys)))
+        }
+        return LoadedState(file: TaskStateFile(), warning: "state.json was damaged and was reset. A copy is at \(copy).",
+                           recovery: .wholeFile)
     }
 
-    private func read(_ url: URL) throws -> Data? {
-        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+    private struct StateVersion: Decodable { let version: Int }
+
+    private struct RecoveredState: Decodable {
+        let tasks: [String: DecodableRecord<RecoveredRuntime>]
+
+        private enum CodingKeys: String, CodingKey { case tasks }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            tasks = try container.decode([String: DecodableRecord<RecoveredRuntime>].self, forKey: .tasks)
+        }
+    }
+
+    /// Consume a single object so a malformed field or history entry cannot fail its siblings.
+    private struct DecodableRecord<Value: Decodable>: Decodable {
+        let value: Value?
+
+        init(from decoder: Decoder) throws {
+            value = try? decoder.singleValueContainer().decode(Value.self)
+        }
+    }
+
+    private struct RecoveredRuntime: Decodable {
+        let anchor: Date?
+        let lastDueAt: Date?
+        let lastStartedAt: Date?
+        let current: CurrentRun?
+        let history: [RunRecord]
+        let scheduleRevisionID: UUID?
+        let creationID: UUID?
+        let needsSafeAnchor: Bool
+
+        private enum CodingKeys: String, CodingKey {
+            case anchor, lastDueAt, lastStartedAt, current, history, scheduleRevisionID, creationID
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            func timestamp(_ key: CodingKeys) -> Date? {
+                guard let date = try? container.decode(Date.self, forKey: key), date.isTaskTimestamp else { return nil }
+                return date
+            }
+            func hasValue(_ key: CodingKeys) -> Bool {
+                container.contains(key) && (try? container.decodeNil(forKey: key)) != true
+            }
+            lastDueAt = timestamp(.lastDueAt)
+            lastStartedAt = timestamp(.lastStartedAt)
+            let claim = try? container.decode(CurrentRun.self, forKey: .current)
+            current = claim?.hasValidTimestamps == true ? claim : nil
+            // A missing watermark or claim may represent consumed slots. Do not replay those slots.
+            if (hasValue(.lastDueAt) && lastDueAt == nil) || (hasValue(.current) && current == nil) {
+                anchor = nil
+            } else {
+                anchor = timestamp(.anchor)
+            }
+            let records = try? container.decode([DecodableRecord<RunRecord>].self, forKey: .history)
+            history = (records ?? []).compactMap(\.value).filter(\.hasValidValues)
+            scheduleRevisionID = try? container.decode(UUID.self, forKey: .scheduleRevisionID)
+            creationID = try? container.decode(UUID.self, forKey: .creationID)
+            needsSafeAnchor = anchor == nil || (hasValue(.scheduleRevisionID) && scheduleRevisionID == nil) ||
+                (hasValue(.creationID) && creationID == nil)
+        }
+
+        func runtime(fallbackAnchor: Date) -> TaskRuntimeState {
+            TaskRuntimeState(anchor: anchor ?? fallbackAnchor, lastDueAt: lastDueAt, lastStartedAt: lastStartedAt,
+                             current: current, history: history, scheduleRevisionID: scheduleRevisionID, creationID: creationID)
+        }
+    }
+
+    private func read(_ url: URL, followSymlinks: Bool = true) throws -> Data? {
+        let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK
+        let fd = open(url.path, followSymlinks ? flags : flags | O_NOFOLLOW)
         if fd < 0 {
             let failure = errno
             if failure == ENOENT { return nil }
@@ -209,21 +345,48 @@ struct TaskStore: Sendable {
         }
     }
 
-    /// Keeps the newest `logsPerTask` logs, never touching `keep`.
-    func pruneLogs(_ taskID: String, keep: Set<String> = []) {
-        let directory = logDirectory(taskID)
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
-        // Names start with a sortable timestamp.
-        let logs = names.filter { $0.hasSuffix(".log") }.sorted()
-        for name in logs.dropLast(Self.logsPerTask) {
-            let path = directory.appendingPathComponent(name).path
-            if !keep.contains(path) { unlink(path) }
-        }
+    func runLogURL(taskID: String, creationID: UUID?, runID: String, startedAt: Date) -> URL {
+        let stamp = Self.stampFormatter.string(from: startedAt)
+        return logDirectory(taskID, creationID: creationID).appendingPathComponent("\(stamp)-\(runID).log")
     }
 
-    func removeLogs(_ taskID: String) {
+    /// Keeps the newest `logsPerTask` logs by absolute start time, protecting any active log.
+    func pruneLogs(_ taskID: String, creationID: UUID? = nil, keep: Set<String> = []) {
+        let directory = logDirectory(taskID, creationID: creationID)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        let logs = names.filter { $0.hasSuffix(".log") }.map { directory.appendingPathComponent($0) }
+        let candidates = logs.filter { !keep.contains($0.path) }
+        let limit = max(0, Self.logsPerTask - (logs.count - candidates.count))
+        guard candidates.count > limit else { return }
+        let dated = candidates.map { (url: $0, start: Self.logStart($0)) }
+        let oldestFirst = dated.sorted { left, right in
+            left.start == right.start ? left.url.lastPathComponent < right.url.lastPathComponent : left.start < right.start
+        }
+        for log in oldestFirst.dropLast(limit) { unlink(log.url.path) }
+    }
+
+    private static func logStart(_ url: URL) -> Date {
+        let name = url.lastPathComponent
+        let stamp = String(name.prefix(20))
+        if stamp.hasSuffix("Z"), name.dropFirst(20).first == Character("-"),
+           let utc = stampFormatter.date(from: stamp) { return utc }
+        // Legacy names were local wall time. The file birth survives appends and renames.
+        return (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+    }
+
+    func removeLogs(_ taskID: String, creationID: UUID? = nil) {
         guard !taskID.isEmpty else { return }
-        try? FileManager.default.removeItem(at: logDirectory(taskID))
+        try? FileManager.default.removeItem(at: logDirectory(taskID, creationID: creationID))
+    }
+
+    /// The former ID-only directory may contain several generations. Move only logs
+    /// whose ownership is established by a matching current claim or history entry.
+    func migrateGenerationLogs(for task: TaskDefinition, state: inout TaskStateFile) {
+        guard let generation = task.creationID, var runtime = state.tasks[task.id],
+              runtime.creationID == generation else { return }
+        updateRecordedLogPaths(in: &runtime, from: logDirectory(task.id),
+                               to: logDirectory(task.id, creationID: generation))
+        state.tasks[task.id] = runtime
     }
 
     func migrateLogs(for ids: Set<String>, otherIDs: Set<String> = [], state: inout TaskStateFile) {
@@ -261,13 +424,21 @@ struct TaskStore: Sendable {
         let canMoveFolder = !oldKey.contains("_") && oldKey.count < 64 && oldKey.utf8.count <= 64
         if oldExists && canMoveFolder { _ = renamex_np(old.path, new.path, UInt32(RENAME_EXCL)) }
 
+        if var state = runtime {
+            updateRecordedLogPaths(in: &state, from: old, to: new)
+            runtime = state
+        }
+    }
+
+    private func updateRecordedLogPaths(in runtime: inout TaskRuntimeState, from old: URL, to new: URL) {
+        let files = FileManager.default
+        let root = logsURL.resolvingSymlinksInPath().standardizedFileURL.path
         func moveLog(_ path: String?) -> String? {
             guard let path else { return nil }
             let source = URL(fileURLWithPath: path)
             let parent = source.deletingLastPathComponent()
-            guard parent.lastPathComponent == oldKey,
-                  parent.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path ==
-                      logsURL.resolvingSymlinksInPath().standardizedFileURL.path else { return path }
+            guard parent.lastPathComponent == old.lastPathComponent,
+                  parent.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path == root else { return path }
             let target = new.appendingPathComponent(source.lastPathComponent)
             if files.fileExists(atPath: source.path) {
                 guard (try? prepareDirectory(new)) != nil else { return path }
@@ -275,27 +446,29 @@ struct TaskStore: Sendable {
             }
             return files.fileExists(atPath: target.path) && !files.fileExists(atPath: source.path) ? target.path : path
         }
-        if var state = runtime {
-            if let current = state.current { state.current?.logPath = moveLog(current.logPath) }
-            for index in state.history.indices { state.history[index].logPath = moveLog(state.history[index].logPath) }
-            runtime = state
-        }
+
+        if let current = runtime.current { runtime.current?.logPath = moveLog(current.logPath) }
+        for index in runtime.history.indices { runtime.history[index].logPath = moveLog(runtime.history[index].logPath) }
     }
 
     private func backupURL(for data: Data, of url: URL) -> URL {
         url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).damaged-\(Self.digest(data))")
     }
 
+    private func verifiedBackup(_ copy: URL, matches data: Data) -> Bool {
+        (try? read(copy, followSymlinks: false)) == data
+    }
+
     private func backup(_ data: Data, of url: URL) -> String? {
         let copy = backupURL(for: data, of: url)
         if FileManager.default.fileExists(atPath: copy.path) {
-            return (try? read(copy)) == data ? copy.path : nil
+            return verifiedBackup(copy, matches: data) ? copy.path : nil
         }
         do {
             try write(data, to: copy, replaceExisting: false)
-            return copy.path
+            return verifiedBackup(copy, matches: data) ? copy.path : nil
         } catch let error as POSIXError where error.code == .EEXIST {
-            return (try? read(copy)) == data ? copy.path : nil
+            return verifiedBackup(copy, matches: data) ? copy.path : nil
         } catch {
             return nil
         }
@@ -343,10 +516,12 @@ struct TaskStore: Sendable {
         }
     }
 
-    static let stampFormatter: DateFormatter = {
+    private static let stampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd-HHmmss.SSS'Z'"
         return formatter
     }()
 
