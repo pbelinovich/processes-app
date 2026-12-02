@@ -27,6 +27,7 @@ final class FakeRun: RunningTask, @unchecked Sendable {
     let pidStartSeconds: UInt64 = 1_000
     let pidStartMicroseconds: UInt64 = 7
     private let auto: RunOutcome?
+    private let onResume: (@Sendable (pid_t) -> Void)?
     private let lock = NSLock()
     private var didResume = false
     private var didAbort = false
@@ -41,9 +42,14 @@ final class FakeRun: RunningTask, @unchecked Sendable {
         set { lock.withLock { delayedStop = newValue } }
     }
 
-    init(pid: pid_t, auto: RunOutcome?) { self.pid = pid; self.auto = auto }
+    init(pid: pid_t, auto: RunOutcome?, onResume: (@Sendable (pid_t) -> Void)? = nil) {
+        self.pid = pid
+        self.auto = auto
+        self.onResume = onResume
+    }
     func tail(_ count: Int) -> [String] { ["fake output"] }
     func resume() {
+        onResume?(pid)
         lock.withLock { didResume = true }
         if let auto { finish(auto) }
     }
@@ -86,6 +92,7 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
         var suspendedPIDs: Set<pid_t> = []
         var adoptable: FakeRun?
         var afterSpawn: (@Sendable () throws -> Void)?
+        var onResume: (@Sendable (pid_t) -> Void)?
     }
 
     var requests: [LaunchRequest] { lock.withLock { submitted } }
@@ -113,11 +120,16 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
         set { lock.withLock { settings.afterSpawn = newValue } }
     }
 
+    var onResume: (@Sendable (pid_t) -> Void)? {
+        get { lock.withLock { settings.onResume } }
+        set { lock.withLock { settings.onResume = newValue } }
+    }
+
     func launch(_ request: LaunchRequest) throws -> any RunningTask {
         let (run, afterSpawn) = try lock.withLock {
             if settings.failLaunch { throw LaunchFailure(message: "“tool” was not found in PATH.") }
             submitted.append(request)
-            let run = FakeRun(pid: pid_t(40_000 + submitted.count), auto: settings.auto)
+            let run = FakeRun(pid: pid_t(40_000 + submitted.count), auto: settings.auto, onResume: settings.onResume)
             handles.append(run)
             return (run, settings.afterSpawn)
         }
@@ -129,6 +141,25 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
             recovered.append(pid)
             return settings.suspendedPIDs.contains(pid) ? nil : settings.adoptable
         }
+    }
+}
+
+final class StateWrites: @unchecked Sendable {
+    struct Entry {
+        let claims: Int
+        let pids: Set<pid_t>
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+    var writes: [Entry] { lock.withLock { entries } }
+    func reset() { lock.withLock { entries.removeAll() } }
+
+    func save(_ store: TaskStore, _ file: TaskStateFile) throws {
+        expect(!Thread.isMainThread, "state encoding and fsync run on the task queue")
+        try store.save(file)
+        let claims = file.tasks.values.compactMap(\.current)
+        lock.withLock { entries.append(Entry(claims: claims.count, pids: Set(claims.compactMap(\.pid)))) }
     }
 }
 
@@ -947,6 +978,83 @@ enum TaskSchedulerChecks {
             await scheduler.waitUntilIdle()
             expect(launcher.runs[0].resumed, "the child resumes after the probe and PID write")
             print("TASK-RESPONSIVENESS stalled probe: main actor woke in \(elapsed)")
+        }
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let writes = StateWrites()
+            launcher.auto = nil
+            let jobs = (1...50).map { task("Due \($0)", .interval(minutes: 5)) }
+            try store.save(TaskConfig(tasks: jobs))
+            var state = TaskStateFile()
+            for job in jobs {
+                var runtime = TaskRuntimeState(anchor: clock.now)
+                for number in 1...50 {
+                    runtime.append(RunRecord(id: "old-\(number)", trigger: .manual, startedAt: clock.now,
+                                             duration: 1, status: .succeeded, summary: String(repeating: "detail ", count: 45)))
+                }
+                state.tasks[job.id] = runtime
+            }
+            try store.save(state)
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: FakeNetwork(online: true),
+                                          now: { clock.now }, calendar: { clock.calendar },
+                                          saveState: { try writes.save($0, $1) })
+            await scheduler.start()
+            writes.reset()
+            launcher.afterSpawn = {
+                let claimWrite = writes.writes.last
+                expect(claimWrite?.claims == 50 && claimWrite?.pids.isEmpty == true,
+                       "all 50 claims are durable before any child is prepared")
+            }
+            launcher.onResume = { pid in
+                let identityWrite = writes.writes.last
+                expect(identityWrite?.claims == 50 && identityWrite?.pids.count == 50 && identityWrite?.pids.contains(pid) == true,
+                       "all process identities are durable before the first resume")
+            }
+
+            clock.now += 300
+            let start = ContinuousClock.now
+            let evaluate = Task { await scheduler.evaluate() }
+            try await Task.sleep(for: .milliseconds(70))
+            let wake = ContinuousClock.now - start
+            expect(wake < .milliseconds(300), "50 due slots do not block a main-actor heartbeat")
+            await evaluate.value
+            for _ in 0..<400 {
+                if launcher.runs.count == 50 && launcher.runs.allSatisfy(\.resumed) { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let disk = try store.loadState().file
+            let active = disk.tasks.values.compactMap(\.current)
+            expect(launcher.runs.count == 50 && launcher.runs.allSatisfy(\.resumed) && active.count == 50
+                   && active.allSatisfy { $0.pid != nil && $0.pidStartSeconds == 1_000 && $0.pidStartMicroseconds == 7 },
+                   "all 50 children resume with their exact process identity persisted")
+            expect(writes.writes.count == 2, "50 simultaneous launches use one claim and one PID write")
+            for run in launcher.runs { run.finish(RunOutcome(status: .succeeded, endedAt: clock.now)) }
+            await scheduler.waitUntilIdle()
+            let final = try store.loadState().file
+            let resultWrites = writes.writes.count - 2
+            expect(resultWrites >= 1 && resultWrites < 50 && final.tasks.values.allSatisfy { $0.current == nil },
+                   "all completions are persisted with fewer than one write per result")
+            print("TASK-BATCH 50 runs: main actor woke in \(wake); 1 claim, 1 PID, \(resultWrites) result writes")
+        }
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let scheduler = await makeScheduler(store, launcher, clock)
+            let job = task("Stop during preparation", .interval(minutes: 5))
+            try await scheduler.add(job)
+            let gate = DispatchSemaphore(value: 0)
+            launcher.afterSpawn = { _ = gate.wait(timeout: .now() + .seconds(2)) }
+            try await scheduler.runNow(job.id)
+            for _ in 0..<100 where launcher.requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            expect(launcher.requests.count == 1, "the child was prepared while still suspended")
+            let stop = Task { try await scheduler.stop(job.id) }
+            try await Task.sleep(for: .milliseconds(70))
+            gate.signal()
+            try await stop.value
+            await scheduler.waitUntilIdle()
+            expect(launcher.runs[0].aborted && !launcher.runs[0].resumed && history(scheduler, job.id).last?.status == .stopped,
+                   "a Stop queued during a blocked launch aborts the suspended child before it can run")
         }
 
         // 14. Task processes never count as left behind by agents, even if they carried an agent marker.
