@@ -204,6 +204,33 @@ func settle() async {
 }
 
 @MainActor
+func waitFor(_ message: String, until condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while !condition() && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    expect(condition(), message)
+}
+
+final class PreviewReads: @unchecked Sendable {
+    let release = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var opened: [String] = []
+    var paths: [String] { lock.withLock { opened } }
+
+    func read(_ store: TaskStore, path: String, lines: Int?) -> TaskStore.LogPreview {
+        let first = lock.withLock {
+            opened.append(path)
+            return opened.count == 1
+        }
+        if first {
+            expect(release.wait(timeout: .now() + .seconds(10)) == .success, "the preview fixture was released")
+        }
+        return store.previewLog(at: path, lines: lines)
+    }
+}
+
+@MainActor
 func makeScheduler(_ store: TaskStore, _ launcher: FakeLauncher, _ clock: Clock, online: Bool = true) async -> TaskScheduler {
     let scheduler = TaskScheduler(store: store, launcher: launcher, network: FakeNetwork(online: online),
                                   now: { clock.now }, calendar: { clock.calendar })
@@ -1043,27 +1070,54 @@ enum TaskSchedulerChecks {
             let scheduler = await makeScheduler(store, launcher, clock)
             let job = task("Stop during preparation", .interval(minutes: 5))
             try await scheduler.add(job)
-            let path = store.directory.appendingPathComponent("preview.log")
-            try store.write(Data("# header\n2026-12-01 11:00:00.000 out fixture line\n".utf8), to: path)
-            let preview = await scheduler.previewLog(at: path.path, lines: 8)
-            expect(preview?.available == true && preview?.lines == ["11:00:00   fixture line"],
-                   "finished output is read from the bounded log preview")
             let gate = DispatchSemaphore(value: 0)
             launcher.afterSpawn = { _ = gate.wait(timeout: .now() + .seconds(2)) }
             try await scheduler.runNow(job.id)
             for _ in 0..<100 where launcher.requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
             expect(launcher.requests.count == 1, "the child was prepared while still suspended")
             let stop = Task { try await scheduler.stop(job.id) }
-            let closedPreview = Task { await scheduler.previewLog(at: path.path, lines: 8) }
             try await Task.sleep(for: .milliseconds(70))
-            closedPreview.cancel()
             gate.signal()
             try await stop.value
-            let cancelledPreview = await closedPreview.value
-            expect(cancelledPreview == nil, "closing a preview cancels a log read queued behind the launch")
             await scheduler.waitUntilIdle()
             expect(launcher.runs[0].aborted && !launcher.runs[0].resumed && history(scheduler, job.id).last?.status == .stopped,
                    "a Stop queued during a blocked launch aborts the suspended child before it can run")
+        }
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let reads = PreviewReads()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, now: { clock.now },
+                                          readLogPreview: { reads.read($0, path: $1, lines: $2) })
+            await scheduler.start()
+            let job = task("Due during a blocked preview", .interval(minutes: 5))
+            try await scheduler.add(job)
+            let old = store.directory.appendingPathComponent("old.log").path
+            let skipped = store.directory.appendingPathComponent("superseded.log").path
+            let latest = store.directory.appendingPathComponent("latest.log")
+            try store.write(Data("# header\n2026-12-01 11:00:00.000 out fixture line\n".utf8), to: latest)
+            let opened = Task { await scheduler.previewLog(at: old, lines: 8) }
+            try await waitFor("the first preview entered blocking I/O") { reads.paths == [old] }
+            opened.cancel()
+            let cancelled = await opened.value
+            expect(cancelled == nil, "cancelling an active invocation drops its result before I/O returns")
+
+            let intermediate = Task { await scheduler.previewLog(at: skipped, lines: 8) }
+            await settle()
+            let newest = Task { await scheduler.previewLog(at: latest.path, lines: 8) }
+            let superseded = await intermediate.value
+            expect(superseded == nil, "only the latest request waits for the preview worker")
+            clock.now += 300
+            await scheduler.evaluate()
+            try await waitFor("a due launch and completion proceed while the preview is blocked") {
+                history(scheduler, job.id).last?.status == .succeeded
+            }
+            expect(reads.paths == [old], "a stalled preview uses only one reader")
+            reads.release.signal()
+            let preview = await newest.value
+            expect(reads.paths == [old, latest.path] && preview?.available == true && preview?.lines == ["11:00:00   fixture line"],
+                   "only the latest waiting preview reads its bounded output")
+            print("TASK-R4-3 blocked preview: due launch completed and only the latest request read")
         }
 
         // 14. Task processes never count as left behind by agents, even if they carried an agent marker.
