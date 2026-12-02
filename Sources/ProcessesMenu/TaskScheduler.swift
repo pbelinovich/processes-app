@@ -64,6 +64,8 @@ final class TaskScheduler {
     private var pending: [String: Task<Void, Never>] = [:]
     private var waitingForNetwork: Set<String> = []
     private var started = false
+    private var configWatcher: DispatchSourceFileSystemObject?
+    private var configStamp: TaskStore.ConfigStamp?
 
     init(store: TaskStore, launcher: any TaskLauncher = LiveTaskLauncher(), network: any NetworkWaiter = LiveNetworkWaiter(),
          now: @escaping () -> Date = Date.init, calendar: @escaping () -> Calendar = { Calendar.current }) {
@@ -76,9 +78,18 @@ final class TaskScheduler {
 
     // MARK: Lifecycle
 
-    func start() {
+    func start(watchingConfig: Bool = false) {
         guard !started else { return }
         started = true
+        if watchingConfig {
+            configWatcher = store.watchConfigDirectory(on: .main) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.store.configStamp != self.configStamp else { return }
+                    self.reloadFromDisk()
+                }
+            }
+        }
+        configStamp = store.configStamp
         switch store.loadConfig() {
         case .loaded(let loaded): config = loaded
         case .missing: config = TaskConfig()
@@ -89,6 +100,11 @@ final class TaskScheduler {
         loadState()
         guard configError == nil, !stateReadFailed else { notify(); return }
         activateLoadedState()
+    }
+
+    func stopWatchingConfig() {
+        configWatcher?.cancel()
+        configWatcher = nil
     }
 
     private func loadState() {
@@ -226,12 +242,7 @@ final class TaskScheduler {
 
     private func reconcilePending(_ id: String, runID: String) -> TaskDefinition? {
         guard !Task.isCancelled, state.tasks[id]?.current?.runID == runID else { return nil }
-        switch store.loadConfig() {
-        case .broken(let message, let backup): suspendForBrokenConfig(message: message, backup: backup)
-        case .missing: apply(TaskConfig())
-        case .loaded(let latest):
-            if latest != config { apply(latest) }
-        }
+        reloadFromDisk()
         guard configError == nil, !Task.isCancelled, state.tasks[id]?.current?.runID == runID else { return nil }
         return config.tasks.first { $0.id == id }
     }
@@ -376,19 +387,26 @@ final class TaskScheduler {
         })
     }
 
-    /// Re-reads tasks.json after another process (the command line, an agent) changed it.
+    /// Re-reads tasks.json after a notification or a directory event. Identical definitions
+    /// need no timer changes or runtime writes, including events produced by this scheduler.
     func reloadFromDisk() {
         guard started else { return }
+        // Take the stamp before reading. If a writer replaces the file during this read,
+        // its queued event can still detect that newer replacement.
+        configStamp = store.configStamp
+        let loaded: TaskConfig
         switch store.loadConfig() {
-        case .loaded(let loaded):
-            configError = nil
-            apply(loaded)
-        case .missing:
-            configError = nil
-            apply(TaskConfig())
+        case .loaded(let snapshot): loaded = snapshot
+        case .missing: loaded = TaskConfig()
         case .broken(let message, let backup):
-            suspendForBrokenConfig(message: message, backup: backup)
+            if configError?.message != message || configError?.backup != backup {
+                suspendForBrokenConfig(message: message, backup: backup)
+            }
+            return
         }
+        guard loaded != config || configError != nil || stateReadFailed else { return }
+        configError = nil
+        apply(loaded)
     }
 
     private func suspendForBrokenConfig(message: String, backup: String?) {

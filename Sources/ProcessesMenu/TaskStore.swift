@@ -58,6 +58,37 @@ struct TaskStore: Sendable {
 
     static let logsPerTask = 50
 
+    struct ConfigStamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+    }
+
+    var configStamp: ConfigStamp? {
+        var info = stat()
+        guard stat(configURL.path, &info) == 0 else { return nil }
+        return ConfigStamp(device: info.st_dev, inode: info.st_ino, size: info.st_size,
+                           modifiedSeconds: info.st_mtimespec.tv_sec, modifiedNanoseconds: info.st_mtimespec.tv_nsec,
+                           changedSeconds: info.st_ctimespec.tv_sec, changedNanoseconds: info.st_ctimespec.tv_nsec)
+    }
+
+    /// Atomic replacement changes the parent's entries. Watching the file itself would
+    /// leave the source attached to the old inode after the first replacement.
+    func watchConfigDirectory(on queue: DispatchQueue, change: @escaping @Sendable () -> Void) -> DispatchSourceFileSystemObject? {
+        let fd = open(directory.path, O_EVTONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: queue)
+        source.setEventHandler(handler: change)
+        source.setRegistrationHandler(handler: change)
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return source
+    }
+
     enum LoadResult: Equatable {
         case loaded(TaskConfig)
         case missing

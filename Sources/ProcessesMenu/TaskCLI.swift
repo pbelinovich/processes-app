@@ -3,7 +3,7 @@ import Darwin
 
 /// Command-line access to background tasks for people and coding agents:
 /// `/Applications/Processes.app/Contents/MacOS/ProcessesMenu --tasks-help`.
-/// Edits go through the same locked read-modify-write as the app; a running app reloads at once.
+/// Edits go through the same locked read-modify-write as the app; the scheduler picks up changes asynchronously.
 enum TaskCLI {
     static let changedNotification = "local.processes.tasks.changed"
     static let runNotification = "local.processes.tasks.run"
@@ -235,7 +235,8 @@ enum TaskCLI {
     }
 
     private static func appliesNote(_ environment: Environment) -> String {
-        environment.isAppRunning() ? "\nApplied to the running app." : "\nProcesses is not running; the change applies when it starts."
+        environment.isAppRunning() ? "\nSaved. The running app reloads changes asynchronously."
+            : "\nSaved. Processes reads the change when it starts."
     }
 
     enum Failure: LocalizedError {
@@ -255,7 +256,7 @@ enum TaskCLI {
 
     Binary: /Applications/Processes.app/Contents/MacOS/ProcessesMenu
     Never edit ~/Library/Application Support/Processes/tasks.json directly while the app runs: use these commands.
-    They validate, lock the file and make the running app reload at once.
+    They validate, lock and save the file. A running app reloads the changes asynchronously.
 
       --tasks-help                 this text
       --list-tasks                 JSON: id, name, enabled, schedule, argv, folder, nextRun, lastRun, running

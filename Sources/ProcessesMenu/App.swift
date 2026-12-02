@@ -238,7 +238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.scheduler.runNow(id)
             }
         })
-        scheduler.start()
+        scheduler.start(watchingConfig: true)
     }
 
     /// One wall-clock timer for the nearest slot; DispatchWallTime keeps counting while the Mac sleeps.
@@ -300,6 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        scheduler.stopWatchingConfig()
         if let powerSourceNotification { CFRunLoopSourceInvalidate(powerSourceNotification) }
         if let localEventMonitor { NSEvent.removeMonitor(localEventMonitor) }
         if let globalEventMonitor { NSEvent.removeMonitor(globalEventMonitor) }

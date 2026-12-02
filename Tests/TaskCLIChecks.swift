@@ -78,7 +78,7 @@ enum TaskCLIChecks {
         {"id": "hello", "name": "Hello", "executable": "echo", "arguments": ["a b", "c"], "workingDirectory": "\(work.path)",
          "schedule": {"interval": {"minutes": 60}}}
         """)
-        expect(added.code == 0 && added.output.contains("\"/bin/echo\"") && added.output.contains("\"a b\""), "added: \(added.output)")
+        expect(added.code == 0 && added.output.contains("\"/bin/echo\"") && added.output.contains("\"a b\"") && added.output.contains("Saved."), "added: \(added.output)")
         expect(posted.items.last?.name == TaskCLI.changedNotification && posted.items.last?.scope == store.notificationScope
                && posted.items.last?.scope != otherStore.notificationScope, "only the matching store is told to reload")
         scheduler.reloadFromDisk()

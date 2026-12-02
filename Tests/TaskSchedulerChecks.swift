@@ -669,6 +669,34 @@ enum TaskSchedulerChecks {
             expect(launcher.requests.count == 1 && launcher.requests[0].notes.first?.contains("no network") == true, "runs after the network wait")
         }
 
+        // Atomic replacements work even when no distributed notification is delivered.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Watched task", .interval(minutes: 5))
+            try store.save(TaskConfig(tasks: [job]))
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: FakeNetwork(online: true), now: { clock.now })
+            var changes = 0
+            scheduler.onChange = { changes += 1 }
+            scheduler.start(watchingConfig: true)
+            defer { scheduler.stopWatchingConfig() }
+            for name in ["First replacement", "Second replacement"] {
+                _ = try store.modify(now: { clock.now }) { $0.tasks[0].name = name }
+                for _ in 0..<40 where scheduler.tasks.first?.name != name { await settle() }
+                expect(scheduler.tasks.first?.name == name, "directory watch picks up each atomic replacement")
+            }
+            let previousChanges = changes
+            try store.save(scheduler.config)
+            try store.save(scheduler.state)
+            for _ in 0..<4 { await settle() }
+            expect(changes == previousChanges, "unchanged definition and runtime writes do not reload or re-arm")
+            var edited = scheduler.tasks[0]
+            let original = edited
+            edited.name = "From the scheduler"
+            try scheduler.update(edited, original: original)
+            for _ in 0..<4 { await settle() }
+            expect(changes == previousChanges + 1, "a scheduler config write is applied once")
+        }
+
         // 13. Launch failure shows in the indicator; environment and argv are passed as given.
         for failClaim in [true, false] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
