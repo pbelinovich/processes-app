@@ -1,6 +1,10 @@
 import AppKit
 
 private enum TaskEditorText {
+    static func normalizedLines(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
     static func escape(_ value: String) -> String {
         var result = ""
         for scalar in value.unicodeScalars {
@@ -322,7 +326,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         result.mode = mode.selectedSegment == 1 ? .shell : .direct
         result.executable = executable.stringValue.trimmingCharacters(in: .whitespaces)
         if arguments.string != initialArguments {
-            var lines = arguments.string.split(separator: "\n", omittingEmptySubsequences: false)
+            var lines = TaskEditorText.normalizedLines(arguments.string).split(separator: "\n", omittingEmptySubsequences: false)
             while lines.last?.isEmpty == true { lines.removeLast() }
             result.arguments = lines.map { $0 == #"\e"# ? "" : TaskEditorText.unescape($0) }
         }
@@ -346,7 +350,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         result.path = pathValue.isEmpty ? nil : pathValue
         if environment.string != initialEnvironment {
             var variables: [String: String] = [:]
-            for line in environment.string.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+            for line in TaskEditorText.normalizedLines(environment.string).split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
                 let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
                 variables[String(parts[0]).trimmingCharacters(in: .whitespaces)] = parts.count > 1 ? TaskEditorText.unescape(parts[1]) : ""
             }

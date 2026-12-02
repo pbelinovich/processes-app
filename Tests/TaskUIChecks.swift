@@ -383,6 +383,21 @@ enum TaskUIChecks {
         precondition(unusualEditor.current().arguments == ["one", "argument", "ends"]
                      && unusualEditor.current().environment == ["MULTILINE": "single"], "edited args and env still use the form syntax")
 
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        func paste(_ text: String, into field: NSTextView) {
+            field.string = ""
+            field.setSelectedRange(NSRange(location: 0, length: 0))
+            pasteboard.clearContents()
+            precondition(pasteboard.setString(text, forType: .string))
+            precondition(field.readSelection(from: pasteboard, type: .string))
+        }
+        paste("first\r\n" + #"second\r\nline"# + "\r\n", into: unusualEditor.arguments)
+        paste("FIRST=yes\r\n" + #"SECOND=no\r\nline"# + "\r\n", into: unusualEditor.environment)
+        precondition(unusualEditor.current().arguments == ["first", "second\r\nline"]
+                     && unusualEditor.current().environment == ["FIRST": "yes", "SECOND": "no\r\nline"],
+                     "CRLF paste splits form lines and preserves escaped CRLF inside values")
+
         // Menu bar: failure dot keeps size and alignment; orange count unaffected.
         for color in [NSColor.black, .white, .systemOrange] {
             let plain = StatusIcon.make(color: color, sleepDisabled: false)!
