@@ -1,6 +1,19 @@
 import Foundation
 import Darwin
 
+struct ProcessGeneration: Equatable, Sendable {
+    let pid: pid_t
+    let uid: uid_t
+    let seconds: UInt64
+    let microseconds: UInt64
+}
+
+enum ProcessParentObservation: Sendable {
+    case notSampled
+    case unverified
+    case verified(ProcessGeneration)
+}
+
 // Shared contract between the data layer (ProcessService, Attribution) and the UI.
 // Owned by the lead: change only in coordination.
 
@@ -23,8 +36,12 @@ struct ProcessEntry: Identifiable, Sendable {
     var backgroundTaskRun: String? = nil
     /// Structured arguments from PROCARGS2, separate from the display command.
     var argv: [String]? = nil
+    var parentObservation: ProcessParentObservation = .notSampled
     var id: pid_t { pid }
     var canTerminate: Bool { pid > 1 && pid != getpid() && uid == getuid() }
+    var generation: ProcessGeneration {
+        ProcessGeneration(pid: pid, uid: uid, seconds: startedSeconds, microseconds: startedMicroseconds)
+    }
     func wasBorn(noLaterThan other: ProcessEntry) -> Bool {
         (startedSeconds, startedMicroseconds) <= (other.startedSeconds, other.startedMicroseconds)
     }
@@ -86,6 +103,7 @@ enum SessionState: Sendable, Equatable {
     case active                 // live agent or daemon thread without evidence of idleness
     case idle(seconds: Int)     // agent host alive but this session quiet for a long time (e.g. Codex desktop thread)
     case ended                  // no agent process for this session any more
+    case unverified             // detached process with recent or indeterminate activity while a daemon is running
     case host                   // owned by a live agent host (Codex app daemon) itself, not by one of its threads
 }
 
@@ -108,8 +126,9 @@ struct AgentSession: Identifiable, Sendable {
 struct AttributedSnapshot: Sendable {
     /// Sessions whose agent is still working (state == .active or .host).
     let liveSessions: [AgentSession]
-    /// Sessions in .ended or .idle state (never .host) that still have processes: what was left behind. Shown first in the UI.
+    /// Sessions in .ended, .idle or .unverified state with processes still running. Shown first in the UI.
     let leftoverSessions: [AgentSession]
+    var bulkStopSessions: [AgentSession] { leftoverSessions.filter { $0.state != .unverified } }
     /// Listening servers not attributed to any agent (the owner's own dev servers, system services).
     let otherServers: [AttributedProcess]
     /// Raw list for the "All processes" tab.

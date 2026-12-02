@@ -80,10 +80,53 @@ enum ProcessServiceChecks {
         checkIncompleteArguments()
         checkEmptyArgvZero()
         checkStructuredArgv()
+        checkCaptureIdentityAcrossClockCorrection()
         checkStopOrder()
         try checkExitedIdentity()
         try await checkMarkersAndStopping()
         print("PASS: RSS, parent PID, PGID, command, cwd, TCP listener, whitelist parser, self/stale identity protection, inherited marker, child-first tree stop, TERM-to-KILL escalation")
+    }
+
+    static func checkCaptureIdentityAcrossClockCorrection() {
+        let owner = getuid()
+        let parent = ProcessEntry(pid: 159_000, name: "node", owner: "synthetic", uid: owner, startedSeconds: 9_000,
+                                  startedMicroseconds: 10, listeningPorts: ["8080"])
+        let child = ProcessEntry(pid: 159_001, name: "worker", owner: "synthetic", uid: owner, startedSeconds: 8_000,
+                                 startedMicroseconds: 20, parentPID: parent.pid)
+        func info(_ entry: ProcessEntry) -> proc_bsdinfo {
+            var value = proc_bsdinfo()
+            value.pbi_pid = UInt32(entry.pid)
+            value.pbi_uid = entry.uid
+            value.pbi_start_tvsec = entry.startedSeconds
+            value.pbi_start_tvusec = entry.startedMicroseconds
+            return value
+        }
+        let stable = info(parent)
+        var recycled = stable
+        recycled.pbi_start_tvusec += 1
+        let ports = [parent.pid: ["8080"]]
+        // The previously started server's wall-clock birth can be ahead of the clock during lsof.
+        precondition(ProcessService.observedPorts(ports, before: stable, after: stable) == ["8080"])
+        precondition(ProcessService.observedPorts(ports, before: recycled, after: stable).isEmpty)
+        precondition(ProcessService.observedPorts(ports, before: nil, after: stable).isEmpty)
+        let entries = [parent, child]
+        func observed(before: proc_bsdinfo, after: proc_bsdinfo) -> [ProcessEntry] {
+            ProcessService.verifyParentObservations(entries, before: [parent.pid: before]) {
+                $0 == parent.pid ? after : nil
+            }
+        }
+        let matched = observed(before: stable, after: stable)
+        precondition(Attribution.grouped(matched).map { $0.tree.map(\.pid) } == [[parent.pid, child.pid]])
+        precondition(ProcessService.stopOrder(matched).map(\.pid) == [child.pid, parent.pid])
+        for (before, after) in [(recycled, stable), (stable, recycled)] {
+            let mismatched = observed(before: before, after: after)
+            precondition(Attribution.grouped(mismatched).map(\.id) == [parent.pid, child.pid])
+        }
+        // The same verified child observation cannot be paired with a replacement in a later input.
+        let replacement = ProcessEntry(pid: parent.pid, name: parent.name, owner: parent.owner, uid: owner,
+                                       startedSeconds: 7_000, startedMicroseconds: 10, listeningPorts: ["8081"])
+        precondition(Attribution.grouped([replacement, matched[1]]).map(\.id) == [parent.pid, child.pid])
+        print("PASS: equal generations preserve lsof ports and parent links across clock rollback, while reused generations are rejected")
     }
 
     static func checkStopOrder() {

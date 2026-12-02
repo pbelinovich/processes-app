@@ -3,7 +3,7 @@ import AppKit
 /// Table rows preserve process identity across refreshes; actions capture the represented item.
 @MainActor
 enum ProcessRow {
-    case leftovers(Int)
+    case leftovers(Int, canStop: Bool)
     case session(AgentSession, Bool, Bool, age: String)
     case process(AttributedProcess, leftover: Bool, stopping: Bool)
     case details(AttributedProcess, Bool)
@@ -39,7 +39,9 @@ enum ProcessRow {
     /// Identities have already been matched. Preserve rows whose presentation and actions are unchanged.
     func hasSameContent(as other: Self) -> Bool {
         switch (self, other) {
-        case (.leftovers(let lhs), .leftovers(let rhs)), (.taskSection(let lhs), .taskSection(let rhs)):
+        case (.leftovers(let lhs, let lhsCanStop), .leftovers(let rhs, let rhsCanStop)):
+            lhs == rhs && lhsCanStop == rhsCanStop
+        case (.taskSection(let lhs), .taskSection(let rhs)):
             lhs == rhs
         case (.message(let lhs), .message(let rhs)):
             lhs == rhs
@@ -663,7 +665,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             let leftovers = snapshot.leftoverSessions.map { ($0, matchingProcesses($0, query: query)) }
             let count = leftovers.reduce(0) { $0 + $1.1.count }
             if count > 0 {
-                nextRows.append(.leftovers(count))
+                let canStop = snapshot.bulkStopSessions.contains { $0.processes.contains { $0.depth == 0 } }
+                nextRows.append(.leftovers(count, canStop: canStop))
                 for (session, items) in leftovers where !items.isEmpty { appendSession(session, items: items, leftover: true) }
             } else if query.isEmpty && snapshot.leftoverCount == 0 {
                 nextRows.append(.message("No processes left behind by agents ✓"))
@@ -805,8 +808,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             cell.onStop = { [weak self] in self?.stopItems([item]) }
             cell.onShowAll = { [weak self] in self?.fullCommand.toggle(); self?.rebuildRows() }
             return cell
-        case .leftovers(let count):
-            return UISectionCell(title: "⚠ Left behind by agents (\(count))", buttonTitle: "Stop all") { [weak self] in self?.confirmStopAll() }
+        case .leftovers(let count, let canStop):
+            return UISectionCell(title: "⚠ Left behind by agents (\(count))", buttonTitle: canStop ? "Stop all" : nil) { [weak self] in self?.confirmStopAll() }
         case .session(let session, let expanded, let leftover, let age):
             return SessionHeaderCell(session: session, expanded: expanded, leftover: leftover, age: age)
         case .message(let text):
@@ -863,12 +866,13 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     private func confirmStopAll() {
         guard hasCurrentFullSnapshot, stopTask == nil, bulkStopCheck == nil else { return }
-        let items = snapshot.leftoverSessions.flatMap { $0.processes.filter { $0.depth == 0 } }
+        let sessions = snapshot.bulkStopSessions
+        let items = sessions.flatMap { $0.processes.filter { $0.depth == 0 } }
         guard !items.isEmpty else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Stop all processes left behind by agents?"
-        alert.informativeText = "The following processes and their children will be stopped:\n\n" + snapshot.leftoverSessions.flatMap { session in
+        alert.messageText = "Stop the listed processes left behind by agents?"
+        alert.informativeText = "The following processes and their children will be stopped:\n\n" + sessions.flatMap { session in
             session.processes.filter { $0.depth == 0 }.map { "• \($0.entry.displayName)\($0.entry.listeningPorts.map { " :" + $0 }.joined()) · \(session.kind.displayName) · \(session.uiProjectName) · PID \($0.id)" }
         }.joined(separator: "\n") + "\n\nUnresponsive processes will be force quit."
         alert.addButton(withTitle: "Cancel")
@@ -888,7 +892,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             guard let self else { return }
             receive(fresh)
             bulkStopCheck = nil
-            let eligible = fresh.leftoverSessions.flatMap(\.processes).compactMap { item -> AttributedProcess? in
+            let eligible = fresh.bulkStopSessions.flatMap(\.processes).compactMap { item -> AttributedProcess? in
                 guard item.depth == 0 else { return nil }
                 let tree = item.tree.filter { confirmed.contains(ProcessBirth($0)) }
                 guard let first = tree.first else { return nil }
@@ -896,7 +900,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
                 return AttributedProcess(entry: representative, role: item.role, depth: 0, tree: tree)
             }
             if eligible.isEmpty {
-                statusMessage = "No confirmed processes are still left behind"
+                statusMessage = "No confirmed processes are still eligible for Stop All"
                 stopErrors = nil
                 rebuildRows()
             } else {
@@ -946,6 +950,7 @@ extension SessionState {
         switch self {
         case .active: ""
         case .ended: " · session ended"
+        case .unverified: " · activity unverified"
         case .host: ""
         case .idle(let seconds): " · idle for \(ProcessEntry.durationLabel(seconds: seconds))"
         }

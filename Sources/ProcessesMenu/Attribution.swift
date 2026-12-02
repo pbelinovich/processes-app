@@ -21,37 +21,43 @@ enum Attribution {
         var projectPath: String = ""
     }
 
+    struct SessionFileEvidence: Sendable {
+        var files: [AgentMarker: SessionFile] = [:]
+        var verifiedMissingCodexIDs: Set<String> = []
+    }
+
     static func snapshot() -> AttributedSnapshot {
         let processes = ProcessService.snapshot()
         let now = Date()
-        return build(from: processes, now: now, sessionFiles: sessionFiles(for: processes, wallTime: now))
+        let evidence = sessionFileCache.evidence(for: processes, wallTime: now)
+        return build(from: processes, now: now, evidence: evidence)
     }
 
     static func badgeSnapshot() -> AttributedSnapshot {
         let processes = ProcessService.attributionEntries()
         let now = Date()
-        let files = sessionFileCache.files(for: processes, wallTime: now, includeProjects: false)
-        return badgeSnapshot(from: processes, now: now, sessionFiles: files)
+        let evidence = sessionFileCache.evidence(for: processes, wallTime: now, includeProjects: false)
+        return build(from: processes, now: now, evidence: evidence, badgeOnly: true)
     }
 
     static func badgeSnapshot(from processes: [ProcessEntry], now: Date,
                               sessionFiles: [AgentMarker: SessionFile]) -> AttributedSnapshot {
-        build(from: processes, now: now, sessionFiles: sessionFiles, badgeOnly: true)
+        build(from: processes, now: now, evidence: .init(files: sessionFiles), badgeOnly: true)
     }
 
     /// The two-argument contract stays pure; disk metadata is injected only by snapshot().
     static func build(from processes: [ProcessEntry], now: Date) -> AttributedSnapshot {
-        build(from: processes, now: now, sessionFiles: [:])
+        build(from: processes, now: now, evidence: .init())
     }
 
     static func build(from processes: [ProcessEntry], now: Date,
                       sessionFiles: [AgentMarker: SessionFile]) -> AttributedSnapshot {
-        build(from: processes, now: now, sessionFiles: sessionFiles, badgeOnly: false)
+        build(from: processes, now: now, evidence: .init(files: sessionFiles))
     }
 
-    private static func build(from processes: [ProcessEntry], now: Date,
-                              sessionFiles: [AgentMarker: SessionFile], badgeOnly: Bool) -> AttributedSnapshot {
-        let filesBySession = Dictionary(sessionFiles.map { (sessionIdentity($0.key), $0.value) }, uniquingKeysWith: { first, second in
+    static func build(from processes: [ProcessEntry], now: Date,
+                      evidence: SessionFileEvidence, badgeOnly: Bool = false) -> AttributedSnapshot {
+        let filesBySession = Dictionary(evidence.files.map { (sessionIdentity($0.key), $0.value) }, uniquingKeysWith: { first, second in
             if first.modifiedAt != second.modifiedAt { return first.modifiedAt > second.modifiedAt ? first : second }
             return first.projectPath < second.projectPath ? second : first
         })
@@ -162,10 +168,10 @@ enum Attribution {
                     // Exclude a live thread from bulk stopping until we have evidence it is idle.
                     state = age.map { $0 <= codexIdleAge ? .active : .idle(seconds: Int($0)) } ?? .active
                 } else { state = .active }
-            } else if identity.kind == .codex, !daemonPIDs.isEmpty, let file,
-                      now.timeIntervalSince(file.modifiedAt) <= codexIdleAge {
-                // A detached worker can belong to a live thread even after its parent exits.
-                state = .active
+            } else if let marker = identity.marker, marker.kind == .codex, !daemonPIDs.isEmpty {
+                let mayBeActive = file.map { now.timeIntervalSince($0.modifiedAt) <= codexIdleAge } ??
+                    !evidence.verifiedMissingCodexIDs.contains(marker.sessionID)
+                state = mayBeActive ? .unverified : .ended
             } else { state = .ended }
             if badgeOnly {
                 if state != .active && state != .host {
@@ -423,10 +429,6 @@ enum Attribution {
 
     private static let sessionFileCache = SessionFileCache(home: FileManager.default.homeDirectoryForCurrentUser)
 
-    static func sessionFiles(for processes: [ProcessEntry], wallTime: Date = Date()) -> [AgentMarker: SessionFile] {
-        sessionFileCache.files(for: processes, wallTime: wallTime)
-    }
-
     /// Cache paths for requested markers and recheck the Codex directory index before rediscovering.
     /// Directory changes invalidate older timestamps as evidence for stopping a daemon thread.
     final class SessionFileCache: @unchecked Sendable {
@@ -466,8 +468,8 @@ enum Attribution {
 
         init(home: URL) { self.home = home }
 
-        func files(for processes: [ProcessEntry], now: ContinuousClock.Instant = .now,
-                   wallTime: Date = Date(), includeProjects: Bool = true) -> [AgentMarker: SessionFile] {
+        func evidence(for processes: [ProcessEntry], now: ContinuousClock.Instant = .now,
+                      wallTime: Date = Date(), includeProjects: Bool = true) -> SessionFileEvidence {
             let owned = processes.filter { $0.uid == getuid() }
             let wanted = Set(owned.compactMap { process -> AgentMarker? in
                 guard let marker = process.agentMarker, includeProjects || marker.kind == .codex,
@@ -486,7 +488,7 @@ enum Attribution {
             paths = paths.filter { marker, _ in
                 marker.kind == .codex ? hasCodexInterest : wanted.contains(marker) || !includeProjects
             }
-            guard !wanted.isEmpty else { return [:] }
+            guard !wanted.isEmpty else { return SessionFileEvidence() }
 
             var codexDirectoriesUnchanged: Bool?
             func codexIndexIsCurrent() -> Bool {
@@ -579,7 +581,11 @@ enum Attribution {
                 }
                 result[marker] = SessionFile(modifiedAt: match.modifiedAt, projectPath: project)
             }
-            return result
+            let covered = schedules[.codex]?.ids ?? []
+            let missing = wanted.filter { $0.kind == .codex && covered.contains($0.sessionID) && paths[$0] == nil }
+            // A missing hit in a partial, stale or still-cooling index is indeterminate.
+            let verifiedMissing = !missing.isEmpty && codexIndexIsCurrent() ? Set(missing.map(\.sessionID)) : []
+            return SessionFileEvidence(files: result, verifiedMissingCodexIDs: verifiedMissing)
         }
 
         private func discover(_ wanted: Set<String>, kind: AgentKind, directory: String)
@@ -624,15 +630,19 @@ enum Attribution {
     }
 }
 
-/// A parent edge requires a same-owner process born no later than its child.
+/// Captured edges require the observed parent generation to match the candidate.
 struct ProcessAncestry {
     let children: [pid_t: [pid_t]]
 
     static func parent(of entry: ProcessEntry, in entries: [pid_t: ProcessEntry],
                        includeSystemRoot: Bool = false) -> pid_t? {
         guard includeSystemRoot || entry.parentPID > 1, let parent = entries[entry.parentPID],
-              parent.uid == entry.uid, parent.wasBorn(noLaterThan: entry) else { return nil }
-        return parent.pid
+              parent.uid == entry.uid else { return nil }
+        switch entry.parentObservation {
+        case .verified(let generation): return generation == parent.generation ? parent.pid : nil
+        case .unverified: return nil
+        case .notSampled: return parent.wasBorn(noLaterThan: entry) ? parent.pid : nil
+        }
     }
 
     init(_ entries: [pid_t: ProcessEntry], includeSystemRoot: Bool = false) {

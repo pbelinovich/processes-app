@@ -22,6 +22,7 @@ enum AttributionChecks {
         checkNoiseAndApplicationExclusion()
         checkDetachedHosts()
         checkRecentDetachedCodex()
+        try checkDetachedRolloutCooldown()
         try checkSessionFileCache()
         try checkCachedRolloutReplacement()
         try checkCodexIndexLifetime()
@@ -313,20 +314,20 @@ enum AttributionChecks {
         let duplicate = try create(".codex/sessions/2025/rollout-2025-12-01-\(codex.sessionID).jsonl",
                                    modified: now.addingTimeInterval(-10))
         _ = try create(".claude/projects/-archive-with-hyphen/\(claude.sessionID).jsonl", modified: now)
-        let initial = cache.files(for: processes, now: start, wallTime: now)
+        let initial = cache.evidence(for: processes, now: start, wallTime: now).files
         precondition(initial[codex]?.modifiedAt == now && initial[second] == nil)
         precondition(initial[claude]?.projectPath == "/archive/with-hyphen")
         _ = try create(".codex/sessions/2026/rollout-2026-12-01-\(second.sessionID).jsonl", modified: now)
         let updated = now.addingTimeInterval(10)
         try manager.setAttributes([.modificationDate: updated], ofItemAtPath: duplicate.path)
-        let cached = cache.files(for: processes, now: start.advanced(by: .seconds(5)), wallTime: now)
+        let cached = cache.evidence(for: processes, now: start.advanced(by: .seconds(5)), wallTime: now).files
         precondition(cached[codex]?.modifiedAt == updated && cached[second] == nil)
         try manager.removeItem(at: duplicate)
         try manager.removeItem(at: first)
         _ = try create(".codex/sessions/2026/rollout-next-\(codex.sessionID).jsonl", modified: updated)
-        let removed = cache.files(for: processes, now: start.advanced(by: .seconds(10)), wallTime: now)
+        let removed = cache.evidence(for: processes, now: start.advanced(by: .seconds(10)), wallTime: now).files
         precondition(removed[codex] == nil && removed[second] == nil && removed[claude] != nil)
-        let rediscovered = cache.files(for: processes, now: start.advanced(by: .seconds(60)), wallTime: now)
+        let rediscovered = cache.evidence(for: processes, now: start.advanced(by: .seconds(60)), wallTime: now).files
         precondition(rediscovered[codex]?.modifiedAt == updated && rediscovered[second]?.modifiedAt == now)
         print("PASS: session archive discovery cooldown, fresh matched-file metadata, duplicate paths, deletion and rediscovery, Claude project decode")
     }
@@ -353,7 +354,7 @@ enum AttributionChecks {
         let cache = Attribution.SessionFileCache(home: home)
         let start = ContinuousClock.now
         func files(after seconds: Int) -> [AgentMarker: Attribution.SessionFile] {
-            cache.files(for: processes, now: start.advanced(by: .seconds(seconds)), wallTime: now)
+            cache.evidence(for: processes, now: start.advanced(by: .seconds(seconds)), wallTime: now).files
         }
         let initial = files(after: 0)
         precondition(initial[codex]?.modifiedAt == oldTime)
@@ -385,7 +386,7 @@ enum AttributionChecks {
         let claudeWorker = entry(152_002, "worker", marker: claude)
         let cache = Attribution.SessionFileCache(home: home)
         func files(_ offset: Int, _ processes: [ProcessEntry]) -> [AgentMarker: Attribution.SessionFile] {
-            cache.files(for: processes, now: start.advanced(by: .seconds(offset)), wallTime: now)
+            cache.evidence(for: processes, now: start.advanced(by: .seconds(offset)), wallTime: now).files
         }
         precondition(files(0, [codexWorker])[codex]?.modifiedAt == oldTime)
         precondition(files(60, [codexWorker])[codex]?.modifiedAt == oldTime)
@@ -408,7 +409,7 @@ enum AttributionChecks {
         let start = ContinuousClock.now
         let missing = entry(151_001, "worker", marker: codex)
         func files(after seconds: Int, for processes: [ProcessEntry] = [missing]) -> [AgentMarker: Attribution.SessionFile] {
-            cache.files(for: processes, now: start.advanced(by: .seconds(seconds)), wallTime: now)
+            cache.evidence(for: processes, now: start.advanced(by: .seconds(seconds)), wallTime: now).files
         }
         precondition(files(after: 0).isEmpty)
         precondition(files(after: 120).isEmpty)
@@ -421,11 +422,11 @@ enum AttributionChecks {
         let other = AgentMarker(kind: .codex, sessionID: "new-wanted-thread")
         let secondCache = Attribution.SessionFileCache(home: home)
         try manager.removeItem(at: path)
-        precondition(secondCache.files(for: [missing], now: start, wallTime: now).isEmpty)
-        precondition(secondCache.files(for: [missing], now: start.advanced(by: .seconds(120)), wallTime: now).isEmpty)
+        precondition(secondCache.evidence(for: [missing], now: start, wallTime: now).files.isEmpty)
+        precondition(secondCache.evidence(for: [missing], now: start.advanced(by: .seconds(120)), wallTime: now).files.isEmpty)
         try Data().write(to: archive.appendingPathComponent("rollout-ready-\(other.sessionID).jsonl"))
         let newlyWanted = [missing, entry(151_002, "worker", marker: other)]
-        let discovered = secondCache.files(for: newlyWanted, now: start.advanced(by: .seconds(180)), wallTime: now)
+        let discovered = secondCache.evidence(for: newlyWanted, now: start.advanced(by: .seconds(180)), wallTime: now).files
         precondition(discovered[other] != nil && discovered[codex] == nil)
         print("PASS: archive misses back off and rediscover; new markers keep the normal interval")
     }
@@ -531,16 +532,57 @@ enum AttributionChecks {
         let old = [codex: Attribution.SessionFile(modifiedAt: now.addingTimeInterval(-601))]
         let inputs = [daemon, worker]
         let snapshot = Attribution.build(from: inputs, now: now, sessionFiles: fresh)
-        precondition(snapshot.liveSessions.first?.processes.map(\.id) == [worker.pid])
-        precondition(snapshot.liveSessions.first?.agentPID == nil && snapshot.leftoverCount == 0)
-        precondition(Attribution.badgeSnapshot(from: inputs, now: now, sessionFiles: fresh).leftoverCount == 0)
-        precondition(Attribution.build(from: inputs, now: now, sessionFiles: old).leftoverCount == 1)
-        precondition(Attribution.build(from: [worker], now: now, sessionFiles: fresh).leftoverCount == 1)
+        precondition(snapshot.leftoverSessions.first?.processes.map(\.id) == [worker.pid])
+        precondition(snapshot.leftoverSessions.first?.state == .unverified && snapshot.leftoverCount == 1)
+        precondition(snapshot.liveSessions.isEmpty && snapshot.bulkStopSessions.isEmpty)
+        precondition(Attribution.badgeSnapshot(from: inputs, now: now, sessionFiles: fresh).leftoverCount == 1)
+        precondition(Attribution.build(from: inputs, now: now, sessionFiles: old).bulkStopSessions.first?.state == .ended)
+        precondition(Attribution.build(from: [worker], now: now, sessionFiles: fresh).bulkStopSessions.first?.state == .ended)
         let foreignDaemon = ProcessEntry(pid: daemon.pid, name: daemon.name, owner: "synthetic",
                                          uid: getuid() + 1, startedSeconds: daemon.startedSeconds,
                                          startedMicroseconds: 0, command: daemon.command)
-        precondition(Attribution.build(from: [foreignDaemon, worker], now: now, sessionFiles: fresh).leftoverCount == 1)
-        print("PASS: recent detached Codex workers stay outside bulk stop while a same-owner daemon is live")
+        precondition(Attribution.build(from: [foreignDaemon, worker], now: now, sessionFiles: fresh).bulkStopSessions.count == 1)
+        print("PASS: an unrelated daemon leaves detached Codex workers visible and protects recent ones from bulk stop")
+    }
+
+    static func checkDetachedRolloutCooldown() throws {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: home) }
+        let archive = home.appendingPathComponent(".codex/sessions/2026/12/02", isDirectory: true)
+        try manager.createDirectory(at: archive, withIntermediateDirectories: true)
+        let warm = AgentMarker(kind: .codex, sessionID: "warm-fixture")
+        let missing = AgentMarker(kind: .codex, sessionID: "missing-fixture")
+        func writeRollout(for marker: AgentMarker) throws {
+            let file = archive.appendingPathComponent("rollout-fixture-\(marker.sessionID).jsonl")
+            try Data().write(to: file)
+            try manager.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+        }
+        try writeRollout(for: warm)
+        let daemon = entry(2_310, "codex", command: "/home/app-server-daemon/bin/codex")
+        let attached = entry(2_311, "node", parent: daemon.pid, marker: warm)
+        let missingWorker = entry(2_312, "node", marker: missing, ports: ["8080"])
+        let detached = entry(2_313, "node", marker: codex, ports: ["8081"])
+        let before = [daemon, attached, missingWorker]
+        let after = before + [detached]
+        let cache = Attribution.SessionFileCache(home: home)
+        let start = ContinuousClock.now
+        let initial = cache.evidence(for: before, now: start, wallTime: now)
+        precondition(initial.verifiedMissingCodexIDs == [missing.sessionID])
+        precondition(Attribution.build(from: before, now: now, evidence: initial).bulkStopSessions.count == 1)
+
+        try writeRollout(for: codex)
+        for delay in [5, 10, 60] {
+            let evidence = cache.evidence(for: after, now: start.advanced(by: .seconds(delay)), wallTime: now)
+            precondition((evidence.files[codex] == nil) == (delay < 60))
+            precondition(!evidence.verifiedMissingCodexIDs.contains(codex.sessionID))
+            let full = Attribution.build(from: after, now: now, evidence: evidence)
+            precondition(full.leftoverSessions.first { $0.sessionID == codex.sessionID }?.state == .unverified)
+            precondition(full.bulkStopSessions.map(\.sessionID) == (delay < 60 ? [] : [missing.sessionID]))
+            let badge = Attribution.build(from: after, now: now, evidence: evidence, badgeOnly: true)
+            precondition(badge.leftoverCount == full.leftoverCount && badge.leftoverCount == 2)
+        }
+        print("PASS: unknown and stale directory coverage protect detached workers through cooldown and full recapture")
     }
 
     static func checkDetachedHosts() {
