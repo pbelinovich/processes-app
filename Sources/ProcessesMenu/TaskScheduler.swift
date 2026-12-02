@@ -163,7 +163,7 @@ final class TaskScheduler {
             if let pid = current.pid, let seconds = current.pidStartSeconds, let micro = current.pidStartMicroseconds {
                 let remaining = Double(task.timeoutMinutes) * 60 - now().timeIntervalSince(startedAt)
                 if let handle = launcher.adopt(pid: pid, seconds: seconds, microseconds: micro, timeout: max(0, remaining),
-                                               logURL: logURL, marker: "\(task.id)/\(current.runID)") {
+                                               logURL: logURL, marker: LaunchRequest.marker(taskID: task.id, runID: current.runID)) {
                     running[task.id] = handle
                     watch(task.id, runID: current.runID, handle: handle)
                     continue

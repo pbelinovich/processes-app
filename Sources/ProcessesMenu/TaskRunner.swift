@@ -18,7 +18,9 @@ struct LaunchRequest: Sendable {
 
     /// Environment variable that marks every process of a run (inherited by its children).
     static let markerKey = "PROCESSES_TASK_RUN"
-    var marker: String { "\(taskID)/\(runID)" }
+    var marker: String { Self.marker(taskID: taskID, runID: runID) }
+
+    static func marker(taskID: String, runID: String) -> String { "\(taskID)/\(runID)" }
 
     static func environment(for task: TaskDefinition, runID: String,
                             base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
@@ -30,7 +32,7 @@ struct LaunchRequest: Sendable {
         environment["HOME"] = environment["HOME"] ?? NSHomeDirectory()
         environment["PATH"] = task.effectivePath
         environment.merge(task.environment) { _, task in task }
-        environment[markerKey] = "\(task.id)/\(runID)"
+        environment[markerKey] = marker(taskID: task.id, runID: runID)
         return environment
     }
 }
@@ -591,7 +593,7 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         pidStartMicroseconds = microseconds
         self.grace = grace
         // ProcessService bounds decoded markers. A truncated id cannot prove which run owns a process.
-        self.marker = marker.flatMap { $0.count <= 128 ? $0 : nil }
+        self.marker = marker.flatMap { $0.count < 128 ? $0 : nil }
         log = logURL.flatMap { try? TaskLogWriter(url: $0, limit: LaunchRequest.defaultMaxLogBytes, append: true) }
         log?.note("\(TaskLogWriter.timestamp()) the app restarted; output after this point was not captured")
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
@@ -699,7 +701,10 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         // Only send group signals when a verified member still anchors the group ID.
         func verified(_ members: [pid_t: proc_bsdinfo]) -> Bool {
             if leader?.pbi_pgid == UInt32(pid) { return true }
-            if members.contains(where: { id, info in known[id].map { matching($0, info) } == true }) { return true }
+            if members.contains(where: { id, info in
+                guard let entry = known[id], matching(entry, info), let current = ProcessService.details(id) else { return false }
+                return current.pbi_pgid == UInt32(pid) && matching(entry, current)
+            }) { return true }
             guard let marker else { return false }
             var buffer = [UInt8](repeating: 0, count: ProcessService.argumentBufferCapacity())
             return members.contains { id, info in
