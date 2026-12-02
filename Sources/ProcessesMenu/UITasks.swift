@@ -85,6 +85,11 @@ final class TaskPreviewResolver {
         pool.cancel(owner: owner)
     }
 
+    func refreshLookup() {
+        cached = nil
+        cancelPendingLookup()
+    }
+
     func command(for task: TaskDefinition?, onResolved: @escaping () -> Void) -> Command? {
         guard let task else {
             cancelPendingLookup()
@@ -151,6 +156,7 @@ struct TaskRowModel: Equatable {
     let history: [RunRecord]
     var tail: [String]
     let commandText: String
+    let runPreview: TaskRunPreview?
     let canStop: Bool
     let hasLiveOutput: Bool
     /// Log for the output shown in the expanded details.
@@ -181,7 +187,9 @@ struct TaskRowModel: Equatable {
         }
         logPath = path
         logAvailable = log?.available ?? false
-        commandText = expanded ? command.map { $0.argv.map(LiveTaskProcess.quoted).joined(separator: " ") }
+        let preview = expanded ? command.map { TaskRunPreview(task: task, argv: $0.argv) } : nil
+        runPreview = preview
+        commandText = expanded ? preview.map { $0.argv.map(LiveTaskProcess.quoted).joined(separator: " ") }
             ?? "Resolving executable…" : ""
         tail = liveTail ?? log?.lines ?? []
     }
@@ -367,6 +375,7 @@ final class TaskDetailsCell: NSTableCellView {
         var values: [(String, String, Bool)] = [
             ("Command", model.commandText + (task.mode == .shell ? "   (via zsh)" : ""), true),
             ("Folder", task.workingDirectory, false),
+            ("PATH", task.executionPath, false),
             ("Schedule", task.schedule.summary + (task.needsNetwork ? " · needs network" : "") + " · timeout \(task.timeoutMinutes) min"
                 + (task.catchUpLimitHours.map { " · catch up within \($0) h" } ?? ""), false),
             ("Next run", model.nextRun.map { TaskFormat.when($0, in: model.dateContext) } ?? (task.enabled ? "—" : "Disabled"), false)
@@ -418,6 +427,7 @@ final class TaskDetailsCell: NSTableCellView {
         if model.canStop {
             primary.attributedTitle = NSAttributedString(string: "Stop", attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.systemRed])
         }
+        primary.isEnabled = model.canStop || model.runPreview != nil
         let log = PointerButton(title: "Open log", target: self, action: #selector(openLog))
         log.isEnabled = model.logAvailable
         let finder = PointerButton(title: "Show in Finder", target: self, action: #selector(revealLog))

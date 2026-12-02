@@ -20,6 +20,21 @@ enum TaskUIChecks {
         }
     }
 
+    private final class RecordingRunLauncher: TaskLauncher, @unchecked Sendable {
+        private let lock = NSLock()
+        private var recorded: [LaunchRequest] = []
+        var requests: [LaunchRequest] { lock.withLock { recorded } }
+
+        func launch(_ request: LaunchRequest) throws -> any RunningTask {
+            lock.withLock { recorded.append(request) }
+            throw LaunchFailure(message: "The UI fixture never launches a subprocess.")
+        }
+
+        func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)? {
+            nil
+        }
+    }
+
     private actor HeldPreviewLookups {
         private(set) var lookups: [TaskPreviewResolver.Lookup] = []
         private var pending: [String: CheckedContinuation<TaskPreviewResolver.Executable, Never>] = [:]
@@ -219,6 +234,68 @@ enum TaskUIChecks {
     }
 
     @MainActor
+    private static func checkRunButtonExpectation(in directory: URL) async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let store = TaskStore(directory: directory)
+        let launcher = RecordingRunLauncher()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let scheduler = TaskScheduler(store: store, launcher: launcher, network: FixtureNetwork(), now: { now })
+        await scheduler.start()
+        var task = TaskDefinition(name: "Run preview", executable: "/bin/echo", arguments: ["shown"],
+                                  workingDirectory: directory.path, schedule: .interval(minutes: 60))
+        task.id = "clicked"
+        try await scheduler.add(task)
+
+        let list = ProcessListController()
+        list.scheduler = scheduler
+        list.selectTab(ProcessListController.tasksTab)
+        list.showCachedRows()
+        defer { list.stopUpdating() }
+        list.toggleTask(task.id)
+        func runButton(in cell: TaskDetailsCell) -> NSButton {
+            cell.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Run now" }!
+        }
+        func shownCell() -> TaskDetailsCell {
+            let row = list.rows.firstIndex { if case .taskDetails = $0 { return true }; return false }!
+            return list.tableView(list.table, viewFor: nil, row: row) as! TaskDetailsCell
+        }
+        func footerShows(_ error: TaskScheduler.EditError) -> Bool {
+            list.view.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == error.localizedDescription }
+        }
+
+        let unresolved = TaskRowModel(scheduler.tasks[0], scheduler: scheduler, expanded: true, dateContext: .init())
+        precondition(!runButton(in: TaskDetailsCell(model: unresolved, fullHistory: false)).isEnabled,
+                     "Run now is unavailable until an exact command is displayed")
+        let staleCommand = shownCell()
+        let originalGeneration = scheduler.tasks[0].creationID
+        precondition(staleCommand.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "/bin/echo shown" })
+        let edit = TaskCLI.run(["ProcessesMenu", "--update-task", "-"], environment: .init(
+            store: store, readInput: { _ in Data(#"{"id":"clicked","arguments":["edited"]}"#.utf8) }))
+        precondition(edit.code == 0)
+        runButton(in: staleCommand).performClick(nil)
+        try await waitUntil { footerShows(.runPreviewChanged) }
+        precondition(launcher.requests.isEmpty && scheduler.tasks[0].creationID == originalGeneration,
+                     "The actual button refuses a newer command from the same task generation")
+        let staleGeneration = shownCell()
+        precondition(staleGeneration.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "/bin/echo edited" },
+                     "The row refreshes to show the committed new argv")
+
+        _ = try store.modify(now: { now }) { $0.tasks.removeAll() }
+        task.arguments = ["edited"]
+        let replacement = try store.modify(now: { now }) { $0.tasks.append(task) }.tasks[0]
+        runButton(in: staleGeneration).performClick(nil)
+        try await waitUntil { footerShows(.staleTask) }
+        precondition(launcher.requests.isEmpty && replacement.creationID != originalGeneration,
+                     "The clicked cell cannot run a replacement with identical displayed argv")
+
+        runButton(in: shownCell()).performClick(nil)
+        try await waitUntil { launcher.requests.count == 1 && !footerShows(.staleTask) }
+        await scheduler.waitUntilIdle()
+        precondition(launcher.requests[0].argv == ["/bin/echo", "edited"], "A new click authorizes the refreshed row")
+        print("PASS: the actual Run now button rejects stale command and generation captures and accepts the refreshed row")
+    }
+
+    @MainActor
     private static func checkTaskDateRefresh(in directory: URL) async throws {
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -262,6 +339,7 @@ enum TaskUIChecks {
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-task-ui-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         try await checkLogRecovery(in: root.appendingPathComponent("log-recovery"))
+        try await checkRunButtonExpectation(in: root.appendingPathComponent("clicked-run"))
         try await checkTaskDateRefresh(in: root.appendingPathComponent("date-refresh"))
 
         func cache(_ view: NSView, name: String) throws {

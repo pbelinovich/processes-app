@@ -801,6 +801,66 @@ enum TaskSchedulerChecks {
             }
         }
 
+        // A UI click authorizes the execution settings shown even while its claim waits for preflight.
+        for input in ["argv", "PATH", "folder", "environment"] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
+            await scheduler.start()
+            var job = task("Preview awaiting network", .interval(minutes: 60))
+            job.needsNetwork = true
+            try await scheduler.add(job)
+            let original = scheduler.tasks[0]
+            try await scheduler.runNow(TaskRunPreview(task: original, argv: original.argv()))
+            try await waitFor("the authorized run waits for preflight") { await network.count == 1 }
+            _ = try store.modify(now: { clock.now }) { config in
+                switch input {
+                case "argv": config.tasks[0].arguments = ["different"]
+                case "PATH": config.tasks[0].environment["PATH"] = "/bin"
+                case "folder": config.tasks[0].workingDirectory = store.directory.path
+                default: config.tasks[0].environment["FIXTURE_MODE"] = "changed"
+                }
+            }
+            await network.allowFirst()
+            await scheduler.waitUntilIdle()
+            let result = history(scheduler, job.id).last
+            expect(launcher.requests.isEmpty && result?.status == .launchFailed &&
+                   result?.summary == TaskScheduler.EditError.runPreviewChanged.localizedDescription,
+                   "changing \(input) while the clicked run waits requires a fresh click")
+        }
+        print("PASS: queued UI runs recheck argv, effective PATH, folder and environment before staging")
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
+            let first = store.directory.appendingPathComponent("first")
+            let second = store.directory.appendingPathComponent("second")
+            for dir in [first, second] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+            let tool = "fixture-tool"
+            let shown = second.appendingPathComponent(tool)
+            let echo = URL(fileURLWithPath: "/bin/echo")
+            try FileManager.default.createSymbolicLink(at: shown, withDestinationURL: echo)
+            await scheduler.start()
+            var job = task("Pinned preview argv", .interval(minutes: 60))
+            job.executable = tool
+            job.path = first.path + ":" + second.path
+            job.needsNetwork = true
+            try await scheduler.add(job)
+            let original = scheduler.tasks[0]
+            let preview = TaskRunPreview(task: original, argv: original.argv())
+            expect(preview.argv.first == shown.path, "the preview shows the available candidate")
+            try await scheduler.runNow(preview)
+            try await waitFor("wait before launcher resolves argv") { await network.count == 1 }
+            let newlyAvailable = first.appendingPathComponent(tool)
+            try FileManager.default.createSymbolicLink(at: newlyAvailable, withDestinationURL: echo)
+            expect(original.argv().first == newlyAvailable.path, "PATH would now pick the new earlier candidate")
+            _ = try store.modify(now: { clock.now }) { $0.tasks[0].name = "Updated label only" }
+            await network.allowFirst()
+            await scheduler.waitUntilIdle()
+            expect(launcher.requests.count == 1 && launcher.requests[0].argv == preview.argv &&
+                   launcher.requests[0].name == "Updated label only" && launcher.runs[0].resumed,
+                   "the displayed argv survives the wait and unrelated edits")
+        }
+
         for manual in [false, true] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
             let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
@@ -1212,6 +1272,29 @@ enum TaskSchedulerChecks {
             }
         }
         print("TASK-R4-2 config gate: disable, replacement and command edit committed after the PID write")
+
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Clicked run changed before release", .interval(minutes: 60))
+            let edited = OnceFlag()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, now: { clock.now }, saveState: { store, state in
+                try store.save(state)
+                guard let current = state.tasks[job.id]?.current, current.pid != nil, current.startedAt == nil,
+                      edited.take() else { return }
+                _ = try store.modify(now: { clock.now }) { $0.tasks[0].arguments = ["after PID"] }
+            })
+            await scheduler.start()
+            try await scheduler.add(job)
+            let original = scheduler.tasks[0]
+            try await scheduler.runNow(TaskRunPreview(task: original, argv: original.argv()))
+            await scheduler.waitUntilIdle()
+            let result = history(scheduler, job.id).last
+            expect(launcher.runs.count == 1 && launcher.runs[0].aborted && !launcher.runs[0].resumed &&
+                   result?.status == .launchFailed && result?.summary == TaskScheduler.EditError.runPreviewChanged.localizedDescription,
+                   "the locked release gate aborts the approved child and never retries the edited command")
+            print("PASS: a CLI edit after the PID write aborts a clicked run without a replacement launch")
+        }
 
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))

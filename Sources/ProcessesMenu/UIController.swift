@@ -498,6 +498,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     @objc func refreshNow() {
         if panelIsOpenForTasks {
             retryTaskLogPreviews()
+            taskPreview.refreshLookup()
             rebuildRows()
         }
         refreshSystemInformation()
@@ -845,7 +846,14 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         case .taskDetails(let model, let full):
             let cell = TaskDetailsCell(model: model, fullHistory: full)
             let runID = scheduler?.runtime(model.task.id)?.current?.runID
-            cell.onRun = { [weak self] in self?.performTaskAction { try await $0.runNow(model.task) } }
+            if let preview = model.runPreview {
+                cell.onRun = { [weak self] in
+                    self?.performTaskAction { [weak self] scheduler in
+                        try await scheduler.runNow(preview)
+                        self?.statusMessage = nil
+                    }
+                }
+            }
             cell.onStop = { [weak self] in self?.performTaskAction { try await $0.stop(model.task, runID: runID) } }
             cell.onEdit = { [weak self] in self?.editTask(model.task) }
             cell.onDelete = { [weak self] in self?.confirmDelete(model.task) }

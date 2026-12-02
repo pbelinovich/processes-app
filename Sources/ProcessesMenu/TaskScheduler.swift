@@ -50,6 +50,16 @@ enum TaskDisplayStatus: Equatable {
     case finished(RunRecord)
 }
 
+/// The execution inputs and resolved argv from the row whose Run button was clicked.
+struct TaskRunPreview: Equatable, Sendable {
+    let task: TaskDefinition
+    let argv: [String]
+
+    func matchesExecutionInputs(of definition: TaskDefinition) -> Bool {
+        definition.hasSameExecutionInputs(as: task) && definition.environment == task.environment
+    }
+}
+
 /// AppKit only sees snapshots published by the transaction queue. Their revision keeps
 /// asynchronous watcher notifications from overwriting a later interactive result.
 private struct TaskSchedulerSnapshot: Sendable {
@@ -135,7 +145,7 @@ final class TaskScheduler {
     func delete(_ task: TaskDefinition) async throws { try await perform(.delete(task)) }
     func resetBrokenConfig(backup: String?) async throws { try await perform(.reset(backup)) }
     func runNow(_ id: String) async throws { try await perform(.run(id, .current)) }
-    func runNow(_ task: TaskDefinition) async throws { try await perform(.run(task.id, .generation(task.creationID))) }
+    func runNow(_ preview: TaskRunPreview) async throws { try await perform(.run(preview.task.id, .preview(preview))) }
 
     /// A delivered CLI request waits its turn on the transaction queue. In-flight UI
     /// actions can proceed, and the engine rechecks the generation and run state at entry.
@@ -545,6 +555,7 @@ private final class TaskEngine: @unchecked Sendable {
     }
 
     private struct PendingLaunch {
+        let runPreview: TaskRunPreview?
         let cancellation = TaskWorkCancellation()
         var networkWait: Task<Void, Never>?
         var networkWaitID: UUID?
@@ -571,13 +582,13 @@ private final class TaskEngine: @unchecked Sendable {
         let beforePID: TaskRuntimeState
     }
 
-    private func claim(_ task: TaskDefinition, slot: Date?, trigger: RunTrigger) -> ReadyLaunch? {
+    private func claim(_ task: TaskDefinition, slot: Date?, trigger: RunTrigger, runPreview: TaskRunPreview? = nil) -> ReadyLaunch? {
         guard var taskState = state.tasks[task.id], taskState.current == nil, pending[task.id] == nil else { return nil }
         let runID = shortID()
         taskState.current = CurrentRun(runID: runID, slot: slot, trigger: trigger, claimedAt: now())
         if let slot { taskState.lastDueAt = slot }
         state.tasks[task.id] = taskState
-        pending[task.id] = PendingLaunch()
+        pending[task.id] = PendingLaunch(runPreview: runPreview)
         return ReadyLaunch(id: task.id, runID: runID)
     }
 
@@ -663,8 +674,9 @@ private final class TaskEngine: @unchecked Sendable {
 
     private func startPreparation(_ launch: ReadyLaunch, task: TaskDefinition, cancellation: TaskWorkCancellation) {
         inFlightLaunches += 1
+        let approvedArgv = pending[launch.id]?.runPreview?.argv
         launchQueue.async { [weak self, store, launcher, now, networkTimeout] in
-            let item = Self.prepareLaunch(launch, task: task, cancellation: cancellation, store: store,
+            let item = Self.prepareLaunch(launch, task: task, approvedArgv: approvedArgv, cancellation: cancellation, store: store,
                                           launcher: launcher, now: now, networkTimeout: networkTimeout)
             if let self {
                 self.enqueue { $0.receivePreparation(item) }
@@ -674,13 +686,15 @@ private final class TaskEngine: @unchecked Sendable {
         }
     }
 
-    private static func prepareLaunch(_ launch: ReadyLaunch, task: TaskDefinition, cancellation: TaskWorkCancellation,
-                                      store: TaskStore, launcher: any TaskLauncher, now: @Sendable () -> Date,
+    private static func prepareLaunch(_ launch: ReadyLaunch, task: TaskDefinition, approvedArgv: [String]?,
+                                      cancellation: TaskWorkCancellation, store: TaskStore,
+                                      launcher: any TaskLauncher, now: @Sendable () -> Date,
                                       networkTimeout: TimeInterval) -> PreparedLaunch? {
         guard !cancellation.isCancelled else { return nil }
         let preparedAt = now()
         let logURL = store.runLogURL(taskID: task.id, creationID: task.creationID, runID: launch.runID, startedAt: preparedAt)
-        var request = LaunchRequest(taskID: task.id, runID: launch.runID, name: task.name, argv: task.argv(),
+        // PATH resolution may have changed on disk since the click. For that run use the argv actually shown.
+        var request = LaunchRequest(taskID: task.id, runID: launch.runID, name: task.name, argv: approvedArgv ?? task.argv(),
                                     workingDirectory: task.expandedWorkingDirectory,
                                     environment: LaunchRequest.environment(for: task, runID: launch.runID),
                                     timeout: Double(task.timeoutMinutes) * 60, logURL: logURL)
@@ -786,6 +800,7 @@ private final class TaskEngine: @unchecked Sendable {
                 for launch in staged {
                     let item = launch.item
                     let id = item.task.id
+                    // The staged definition was checked against the click on reload. It must still match under the lock.
                     guard isPending(item.ready), tasks[id] == item.task else { continue }
                     let startedAt = now()
                     // Config writers cannot invalidate this definition before the signal.
@@ -911,6 +926,7 @@ private final class TaskEngine: @unchecked Sendable {
     enum RunExpectation: Sendable {
         case current
         case generation(UUID?)
+        case preview(TaskRunPreview)
     }
 
     enum Action: Sendable {
@@ -1061,7 +1077,12 @@ private final class TaskEngine: @unchecked Sendable {
                 runtime.lastDueAt = nil
             }
             state.tasks[task.id] = runtime
-            guard pending[task.id] != nil, let current = runtime.current else { continue }
+            guard let launch = pending[task.id], let current = runtime.current else { continue }
+            if let preview = launch.runPreview, !preview.matchesExecutionInputs(of: task) {
+                clearPending(task.id)
+                recordLaunchFailure(task.id, in: runtime, at: now(), message: EditError.runPreviewChanged.localizedDescription)
+                continue
+            }
             if current.trigger != .manual {
                 if !task.enabled {
                     cancelPending(task.id, reason: "Disabled before it started.")
@@ -1096,9 +1117,18 @@ private final class TaskEngine: @unchecked Sendable {
         guard configError == nil else { throw EditError.configBroken }
         guard stateActivated, !stateReadFailed else { throw EditError.unavailable }
         guard let task = config.tasks.first(where: { $0.id == id }) else { throw EditError.unknownTask }
-        if case .generation(let creationID) = expected, task.creationID != creationID { throw EditError.staleTask }
+        var runPreview: TaskRunPreview?
+        switch expected {
+        case .current: break
+        case .generation(let creationID):
+            guard task.creationID == creationID else { throw EditError.staleTask }
+        case .preview(let preview):
+            guard task.creationID == preview.task.creationID else { throw EditError.staleTask }
+            guard preview.matchesExecutionInputs(of: task) else { throw EditError.runPreviewChanged }
+            runPreview = preview
+        }
         guard state.tasks[id]?.current == nil, pending[id] == nil, running[id] == nil else { throw EditError.runAlreadyActive }
-        guard let claim = claim(task, slot: nil, trigger: .manual) else { throw EditError.unavailable }
+        guard let claim = claim(task, slot: nil, trigger: .manual, runPreview: runPreview) else { throw EditError.unavailable }
         commitClaims([claim])
         notify()
     }
@@ -1157,7 +1187,7 @@ private final class TaskEngine: @unchecked Sendable {
 
 enum TaskEditError: LocalizedError {
     case configBroken, invalid([String]), unknownTask, staleTask, duplicateID, actionInFlight, runAlreadyActive, runChanged, unavailable
-    case commandConflict(TaskDefinition)
+    case commandConflict(TaskDefinition), runPreviewChanged
     var errorDescription: String? {
         switch self {
         case .configBroken: "tasks.json is damaged; reset it before editing."
@@ -1167,6 +1197,7 @@ enum TaskEditError: LocalizedError {
         case .actionInFlight: "Another action for this task is in progress."
         case .runAlreadyActive: "This task already has a run in progress."
         case .runChanged: "The selected run has already finished or changed."
+        case .runPreviewChanged: "The command or execution settings changed. Review the refreshed preview and click Run now again."
         case .unavailable: "The scheduler is waiting for the task state to become available."
         case .duplicateID: "A task with this id already exists."
         case .commandConflict: "The command changed while the editor was open (argv, PATH, or working folder). Review the refreshed form, reapply your edits, and save again."
