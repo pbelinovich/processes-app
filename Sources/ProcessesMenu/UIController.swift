@@ -137,7 +137,12 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var renderedTaskDates: TaskRowModel.DateContext?
     private var fullTaskHistory = false
     private var taskTicker: Timer?
-    private var completedTaskTails: [String: (runID: String, path: String, lines: [String])] = [:]
+    private struct TaskLogLookup: Equatable {
+        let taskID: String
+        let reference: TaskRowModel.LogReference
+    }
+    private var taskLogPreviews: [String: (reference: TaskRowModel.LogReference, preview: TaskStore.LogPreview)] = [:]
+    private var taskLogRead: (lookup: TaskLogLookup, work: Task<Void, Never>)?
     private let status = NSTextField(labelWithString: "Loading…")
     private let scroll = NSScrollView()
     let systemSummary = SystemSummaryView()
@@ -469,6 +474,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         taskTicker?.invalidate()
         taskTicker = nil
         taskPreview.cancelPendingLookup()
+        updateTaskLogLookup(nil)
         if backgroundUpdates { scheduleRefresh(every: 15, tolerance: 3) }
         // A pending snapshot and stop continue when the popover closes.
     }
@@ -595,7 +601,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         let leavingTasks = panelIsOpen && renderedTab == Self.tasksTab && !panelIsOpenForTasks
         updateSearchPlaceholder()
         rebuildRows()
-        if leavingTasks { requestProcessRefresh() }
+        if leavingTasks {
+            updateTaskLogLookup(nil)
+            requestProcessRefresh()
+        }
     }
 
     private func updateSearchPlaceholder() {
@@ -824,13 +833,16 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         case .task(let model, let expanded):
             let cell = TaskCell()
             cell.configure(model, expanded: expanded)
-            cell.onToggle = { [weak self] enabled in self?.setTask(model.task, enabled: enabled) }
+            cell.onToggle = { [weak self, weak cell] enabled in
+                guard let cell else { return }
+                self?.setTask(model.task, enabled: enabled, cell: cell)
+            }
             return cell
         case .taskDetails(let model, let full):
             let cell = TaskDetailsCell(model: model, fullHistory: full)
-            let id = model.task.id
-            cell.onRun = { [weak self] in self?.scheduler?.runNow(id); self?.rebuildRows() }
-            cell.onStop = { [weak self] in self?.scheduler?.stop(id); self?.rebuildRows() }
+            let runID = scheduler?.runtime(model.task.id)?.current?.runID
+            cell.onRun = { [weak self] in self?.performTaskAction { try await $0.runNow(model.task) } }
+            cell.onStop = { [weak self] in self?.performTaskAction { try await $0.stop(model.task, runID: runID) } }
             cell.onEdit = { [weak self] in self?.editTask(model.task) }
             cell.onDelete = { [weak self] in self?.confirmDelete(model.task) }
             cell.onToggleHistory = { [weak self] in self?.fullTaskHistory.toggle(); self?.rebuildRows() }
@@ -1008,6 +1020,7 @@ extension ProcessListController {
     private func appendTaskRows(query: String, dateContext: TaskRowModel.DateContext, rows: inout [ProcessRow]) {
         guard let scheduler else {
             taskPreview.cancelPendingLookup()
+            updateTaskLogLookup(nil)
             rows.append(.message("Background tasks are not available"))
             return
         }
@@ -1024,9 +1037,9 @@ extension ProcessListController {
                 self?.rebuildRows()
             })
         }
-        if !completedTaskTails.isEmpty {
+        if !taskLogPreviews.isEmpty {
             let taskIDs = Set(scheduler.tasks.map(\.id))
-            completedTaskTails = completedTaskTails.filter { taskIDs.contains($0.key) }
+            taskLogPreviews = taskLogPreviews.filter { taskIDs.contains($0.key) }
         }
         let tasks = scheduler.tasks.filter { task in
             query.isEmpty || [task.name, task.executable, task.script, task.workingDirectory, task.arguments.joined(separator: " ")]
@@ -1040,22 +1053,36 @@ extension ProcessListController {
         }
         let expandedDefinition = tasks.first { $0.id == expandedTask }
         let command = taskPreview.command(for: expandedDefinition) { [weak self] in self?.tasksDidChange() }
+        var lookup: TaskLogLookup?
         for task in tasks {
             let expanded = expandedTask == task.id
-            let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded, dateContext: dateContext, command: command) { run in
-                completedTail(for: task.id, run: run)
+            let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded, dateContext: dateContext, command: command) { reference in
+                if let cached = taskLogPreviews[task.id], cached.reference == reference { return cached.preview }
+                lookup = TaskLogLookup(taskID: task.id, reference: reference)
+                return nil
             }
             rows.append(.task(model, expanded))
             if expanded { rows.append(.taskDetails(model, fullTaskHistory)) }
         }
+        updateTaskLogLookup(lookup)
     }
 
-    private func completedTail(for taskID: String, run: RunRecord) -> [String] {
-        guard let path = run.logPath else { return [] }
-        if let cached = completedTaskTails[taskID], cached.runID == run.id, cached.path == path { return cached.lines }
-        guard let lines = TaskFormat.tail(of: path, lines: TaskDetailsCell.tailLines) else { return [] }
-        completedTaskTails[taskID] = (run.id, path, lines)
-        return lines
+    private func updateTaskLogLookup(_ lookup: TaskLogLookup?) {
+        guard lookup != taskLogRead?.lookup else { return }
+        taskLogRead?.work.cancel()
+        taskLogRead = nil
+        guard let lookup, panelIsOpenForTasks, let scheduler else { return }
+        let work = Task { [weak self] in
+            let preview = await scheduler.previewLog(at: lookup.reference.path,
+                                                     lines: lookup.reference.includeTail ? TaskDetailsCell.tailLines : nil)
+            guard let self, !Task.isCancelled, taskLogRead?.lookup == lookup else { return }
+            taskLogRead = nil
+            if let preview {
+                taskLogPreviews[lookup.taskID] = (lookup.reference, preview)
+                tasksDidChange()
+            }
+        }
+        taskLogRead = (lookup, work)
     }
 
     var panelIsOpenForTasks: Bool { panelIsOpen && tabs.selectedSegment == Self.tasksTab }
@@ -1127,19 +1154,30 @@ extension ProcessListController {
         }
     }
 
-    private func setTask(_ task: TaskDefinition, enabled: Bool) {
-        do { try scheduler?.setEnabled(task, enabled) }
-        catch {
-            statusMessage = error.localizedDescription
-            // The switch changes before its action. An unchanged row diff will leave it alone.
-            let id = task.id
-            if let current = scheduler?.tasks.first(where: { $0.id == id }),
-               let row = rows.firstIndex(where: { $0.identity == .task(id) }),
-               let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? TaskCell {
-                cell.toggle.state = current.enabled ? .on : .off
-            }
+    private func performTaskAction(_ action: @escaping @MainActor (TaskScheduler) async throws -> Void) {
+        guard let scheduler else { return }
+        Task { [weak self] in
+            do { try await action(scheduler) }
+            catch { self?.statusMessage = error.localizedDescription }
+            self?.rebuildRows()
         }
-        rebuildRows()
+    }
+
+    private func setTask(_ task: TaskDefinition, enabled: Bool, cell: TaskCell) {
+        guard let scheduler else { return }
+        // The switch flips before its action. Keep it on the committed value until the write succeeds.
+        cell.toggle.state = (scheduler.tasks.first { $0.id == task.id }?.enabled ?? task.enabled) ? .on : .off
+        guard cell.toggle.isEnabled else { return }
+        cell.toggle.isEnabled = false
+        Task { [weak self, weak cell] in
+            do { try await scheduler.setEnabled(task, enabled) }
+            catch { self?.statusMessage = error.localizedDescription }
+            if let enabled = scheduler.tasks.first(where: { $0.id == task.id })?.enabled {
+                cell?.toggle.state = enabled ? .on : .off
+            }
+            cell?.toggle.isEnabled = true
+            self?.rebuildRows()
+        }
     }
 
     func editTask(_ task: TaskDefinition?) {
@@ -1151,7 +1189,7 @@ extension ProcessListController {
         }
         let editor = TaskEditorController(task: task)
         editor.onSave = { [weak self] value, original in
-            if let original { try scheduler.update(value, original: original) } else { try scheduler.add(value) }
+            if let original { try await scheduler.update(value, original: original) } else { try await scheduler.add(value) }
             self?.statusMessage = nil
             self?.expandedTask = value.id
             self?.rebuildRows()
@@ -1169,11 +1207,10 @@ extension ProcessListController {
         alert.addButton(withTitle: "Delete")
         alert.buttons[1].hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        do {
-            try scheduler?.delete(task)
-            if expandedTask == task.id { expandedTask = nil }
-        } catch { statusMessage = error.localizedDescription }
-        rebuildRows()
+        performTaskAction { [weak self] scheduler in
+            try await scheduler.delete(task)
+            if self?.expandedTask == task.id { self?.expandedTask = nil }
+        }
     }
 
     private func confirmResetTasks(backup: String) {
@@ -1184,7 +1221,6 @@ extension ProcessListController {
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Start over")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        do { try scheduler?.resetBrokenConfig(backup: backup) } catch { statusMessage = error.localizedDescription }
-        rebuildRows()
+        performTaskAction { try await $0.resetBrokenConfig(backup: backup) }
     }
 }

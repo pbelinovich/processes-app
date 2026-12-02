@@ -93,6 +93,12 @@ struct TaskRowModel: Equatable {
         }
     }
 
+    struct LogReference: Equatable {
+        let runID: String
+        let path: String
+        let includeTail: Bool
+    }
+
     let task: TaskDefinition
     let status: TaskDisplayStatus
     let nextRun: Date?
@@ -108,7 +114,7 @@ struct TaskRowModel: Equatable {
     let dateContext: DateContext
 
     @MainActor
-    init(_ task: TaskDefinition, scheduler: TaskScheduler, expanded: Bool, dateContext: DateContext, command: TaskPreviewResolver.Command? = nil, completedTail: (RunRecord) -> [String]) {
+    init(_ task: TaskDefinition, scheduler: TaskScheduler, expanded: Bool, dateContext: DateContext, command: TaskPreviewResolver.Command? = nil, logPreview: (LogReference) -> TaskStore.LogPreview? = { _ in nil }) {
         self.task = task
         self.dateContext = dateContext
         status = scheduler.status(task.id)
@@ -121,11 +127,18 @@ struct TaskRowModel: Equatable {
         let completedRun = expanded && liveTail == nil ? history.last { $0.logPath != nil } : nil
         hasLiveOutput = liveTail != nil
         let path = hasLiveOutput ? runtime?.current?.logPath : completedRun?.logPath
+        let runID = hasLiveOutput ? runtime?.current?.runID : completedRun?.id
+        let log: TaskStore.LogPreview?
+        if let path, let runID {
+            log = logPreview(LogReference(runID: runID, path: path, includeTail: !hasLiveOutput))
+        } else {
+            log = nil
+        }
         logPath = path
-        logAvailable = path.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        logAvailable = log?.available ?? false
         commandText = expanded ? command.map { $0.argv.map(LiveTaskProcess.quoted).joined(separator: " ") }
             ?? "Resolving executable…" : ""
-        tail = liveTail ?? completedRun.map(completedTail) ?? []
+        tail = liveTail ?? log?.lines ?? []
     }
 }
 
@@ -185,23 +198,7 @@ enum TaskFormat {
         }
     }
 
-    /// Last lines of a finished run's log, without its header and footer.
-    static func tail(of path: String, lines: Int) -> [String]? {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
-        defer { try? handle.close() }
-        let size = (try? handle.seekToEnd()) ?? 0
-        try? handle.seek(toOffset: size > 8192 ? size - 8192 : 0)
-        guard let data = try? handle.readToEnd() else { return nil }
-        let text = String(decoding: data, as: UTF8.self)
-        return Array(text.split(separator: "\n", omittingEmptySubsequences: true).dropFirst(size > 8192 ? 1 : 0)
-            .filter { !$0.hasPrefix("# ") }
-            .map { line -> String in
-                // "2026-12-01 12:00:01.123 out text" → "12:00:01 text"
-                let parts = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: false)
-                guard parts.count == 4, parts[0].count == 10 else { return String(line) }
-                return String(parts[1].prefix(8)) + (parts[2] == "err" ? " ! " : "   ") + parts[3]
-            }.suffix(lines))
-    }
+
 }
 
 /// One task: disclosure, status dot, name, schedule · next run, status and an on/off switch.

@@ -32,18 +32,6 @@ enum ProcessesMenuApp {
                 exit(1)
             }
         }
-        let schedulerLock: Int32
-        do {
-            guard let fd = try store.acquireSchedulerLock() else {
-                fputs("Processes is already running for this support directory.\n", stderr)
-                return
-            }
-            schedulerLock = fd
-        } catch {
-            fputs("Could not lock the Processes support directory: \(error.localizedDescription)\n", stderr)
-            exit(1)
-        }
-        defer { close(schedulerLock) }
         let app = NSApplication.shared
         let delegate = AppDelegate(store: store)
         app.delegate = delegate
@@ -127,6 +115,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                guard let scope = try await scheduler.acquireOwnership() else {
+                    FileHandle.standardError.write(Data("Processes is already running for this support directory.\n".utf8))
+                    NSApp.terminate(nil)
+                    return
+                }
+                await finishLaunching(taskScope: scope)
+            } catch {
+                FileHandle.standardError.write(Data("Could not lock the Processes support directory: \(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+        }
+    }
+
+    private func finishLaunching(taskScope: String) async {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.imagePosition = .imageLeading
         appearanceObservation = item.button?.observe(\.effectiveAppearance) { [weak self] _, _ in
@@ -193,17 +198,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         }
         controller.startBackgroundUpdating()
-        startTasks()
+        await startTasks(scope: taskScope)
     }
 
     // MARK: Background tasks
 
-    private func startTasks() {
+    private func startTasks(scope: String) async {
         controller.scheduler = scheduler
         controller.loginItemEnabled = { SMAppService.mainApp.status == .enabled }
         controller.onSetLoginItem = { [weak self] enabled in self?.setLoginItem(enabled) }
         controller.onOpenWindow = { [weak self] in self?.popover.performClose(nil) }
-        scheduler.calendar = { Calendar.current }
         scheduler.armTimer = { [weak self] date in self?.armTaskTimer(date) }
         scheduler.onChange = { [weak self] in
             guard let self else { return }
@@ -214,31 +218,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // Wall-clock timers already fire after sleep; these cover wake, clock and time zone changes explicitly.
         let workspace = NSWorkspace.shared.notificationCenter
         systemObservers.append(workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.scheduler.evaluate(retryState: true) }
+            Task { @MainActor in await self?.scheduler.evaluate(retryState: true) }
         })
         for name in [Notification.Name.NSSystemClockDidChange, .NSSystemTimeZoneDidChange] {
             systemObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
+                Task { @MainActor in
                     NSTimeZone.resetSystemTimeZone()
-                    self?.scheduler.evaluate(retryState: true)
+                    await self?.scheduler.evaluate(retryState: true)
                 }
             })
         }
         // The command line (and agents using it) edit tasks.json under a lock, then ask the app to reload or run.
         let distributed = DistributedNotificationCenter.default()
-        let scope = scheduler.store.notificationScope
         systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.changedNotification), object: scope, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.scheduler.reloadFromDisk() }
+            Task { @MainActor in await self?.scheduler.reloadFromDisk() }
         })
         systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.runNotification), object: scope, queue: .main) { [weak self] note in
             let id = note.userInfo?[TaskCLI.notificationTaskID] as? String
-            MainActor.assumeIsolated {
-                guard let self, let id else { return }
-                self.scheduler.reloadFromDisk()
-                self.scheduler.runNow(id)
+            Task { @MainActor in
+                guard let id else { return }
+                try? await self?.scheduler.runNow(id)
             }
         })
-        scheduler.start(watchingConfig: true)
+        await scheduler.start(watchingConfig: true)
     }
 
     /// One wall-clock timer for the nearest slot; DispatchWallTime keeps counting while the Mac sleeps.
@@ -248,13 +250,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let date, date.isTaskTimestamp else { return }
         let fire = date.timeIntervalSince1970 + 0.5
         guard fire > Date().timeIntervalSince1970 else {
-            Task { @MainActor [weak self] in self?.scheduler.evaluate() }
+            Task { @MainActor [weak self] in await self?.scheduler.evaluate() }
             return
         }
         let deadline = DispatchWallTime(timespec: timespec(tv_sec: Int(fire), tv_nsec: Int((fire - floor(fire)) * 1_000_000_000)))
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(wallDeadline: deadline, leeway: .seconds(1))
-        timer.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.scheduler.evaluate() } }
+        timer.setEventHandler { [weak self] in Task { @MainActor in await self?.scheduler.evaluate() } }
         timer.resume()
         taskTimer = timer
     }

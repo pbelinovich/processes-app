@@ -59,7 +59,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     private var initialEnvironment = ""
     private let previewResolver = TaskPreviewResolver()
     private var previewContent: PreviewContent?
-    var onSave: ((TaskDefinition, TaskDefinition?) throws -> Void)?
+    var onSave: ((TaskDefinition, TaskDefinition?) async throws -> Void)?
+    private var saveInFlight = false
     var onClose: (() -> Void)?
 
     let name = NSTextField()
@@ -434,7 +435,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
                                      environmentKeys: task.environment.keys.sorted(), hasEmbeddedNUL: invalid)
         guard content != previewContent else { return }
         previewContent = content
-        saveButton.isEnabled = !content.isResolving
+        saveButton.isEnabled = !saveInFlight && !content.isResolving
         let text = content.text
         if preview.string != text { preview.string = text }
     }
@@ -476,28 +477,41 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         changed()
     }
 
-    @objc private func cancel() { onClose?() }
+    @objc private func cancel() { if !saveInFlight { onClose?() } }
 
     @objc func saveTask() {
+        guard !saveInFlight else { return }
         let value = current()
         updatePreview(value)
         guard previewContent?.isResolving != true else { return }
-        let problems = value.validationErrors
+        let problems = value.validationErrors(checkWorkingDirectory: false)
         guard problems.isEmpty else {
             let examples = Array(problems.prefix(3))
             let heading = problems.count > examples.count ? ["\(problems.count) problems. First \(examples.count) shown."] : []
             showError((heading + examples).joined(separator: "\n"))
             return
         }
-        do {
-            try onSave?(value, isNew ? nil : task)
-            onClose?()
-        } catch TaskScheduler.EditError.commandConflict(let latest) {
-            task = latest
-            loadForm()
-            showError(TaskScheduler.EditError.commandConflict(latest).localizedDescription)
-        } catch {
-            showError(error.localizedDescription)
+        let original = isNew ? nil : task
+        saveInFlight = true
+        saveButton.isEnabled = false
+        let title = saveButton.title
+        saveButton.title = "Saving…"
+        Task {
+            defer {
+                saveInFlight = false
+                saveButton.title = title
+                saveButton.isEnabled = previewContent?.isResolving != true
+            }
+            do {
+                try await onSave?(value, original)
+                onClose?()
+            } catch TaskScheduler.EditError.commandConflict(let latest) {
+                task = latest
+                loadForm()
+                showError(TaskScheduler.EditError.commandConflict(latest).localizedDescription)
+            } catch {
+                showError(error.localizedDescription)
+            }
         }
     }
 }
@@ -515,7 +529,7 @@ final class TaskEditorWindow: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.level = .floating
-        controller.onClose = { [weak self] in self?.window?.close() }
+        controller.onClose = { [weak window] in window?.close() }
         self.window = window
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         if let screen { Self.fit(window, within: screen.visibleFrame, centered: true) }

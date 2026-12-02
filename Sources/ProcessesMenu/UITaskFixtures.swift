@@ -18,7 +18,9 @@ final class FixtureRun: RunningTask, @unchecked Sendable {
     func resume() {}
     func abortBeforeResume() {}
     func stop() {}
-    func waitForExit() async -> RunOutcome { await withCheckedContinuation { waiters.append($0) } }
+    func waitForExit() async -> RunOutcome {
+        await withCheckedContinuation { continuation in tailLock.withLock { waiters.append(continuation) } }
+    }
 }
 
 struct FixtureLauncher: TaskLauncher {
@@ -35,7 +37,7 @@ enum UITaskFixtures {
     /// Writes tasks.json/state.json into `directory` and returns a started scheduler over them.
     @MainActor
     static func scheduler(in directory: URL, now: Date = Date(), run: FixtureRun = FixtureRun(),
-                          network: any NetworkWaiter = FixtureNetwork()) throws -> TaskScheduler {
+                          network: any NetworkWaiter = FixtureNetwork(), calendar: Calendar = .current) async throws -> TaskScheduler {
         let store = TaskStore(directory: directory)
         func record(_ status: RunStatus, hoursAgo: Double, duration: TimeInterval, exit: Int32? = 0, summary: String? = nil,
                     trigger: RunTrigger = .scheduled, log: String? = nil) -> RunRecord {
@@ -108,8 +110,8 @@ enum UITaskFixtures {
         for key in states.keys { states[key]?.lastDueAt = now }
         try store.save(TaskStateFile(tasks: states))
 
-        let scheduler = TaskScheduler(store: store, launcher: FixtureLauncher(run: run), network: network, now: { now })
-        scheduler.start()
+        let scheduler = TaskScheduler(store: store, launcher: FixtureLauncher(run: run), network: network, now: { now }, calendar: { calendar })
+        await scheduler.start()
         return scheduler
     }
 }
