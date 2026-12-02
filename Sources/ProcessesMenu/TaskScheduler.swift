@@ -113,6 +113,7 @@ final class TaskScheduler {
             if state.tasks[task.id] == nil || state.tasks[task.id]?.creationID != task.creationID {
                 state.tasks[task.id] = newRuntime(for: task, anchor: anchor)
             } else {
+                store.migrateGenerationLogs(for: task, state: &state)
                 state.tasks[task.id]?.applyScheduleRevision(of: task)
             }
         }
@@ -239,7 +240,7 @@ final class TaskScheduler {
         guard configError == nil, let task = config.tasks.first(where: { $0.id == id }), let taskState = state.tasks[id],
               taskState.current?.runID == runID else { return }
         let startedAt = now()
-        let logURL = store.logDirectory(id).appendingPathComponent("\(TaskStore.stampFormatter.string(from: startedAt))-\(runID).log")
+        let logURL = store.logDirectory(id, creationID: task.creationID).appendingPathComponent("\(TaskStore.stampFormatter.string(from: startedAt))-\(runID).log")
         var request = LaunchRequest(taskID: id, runID: runID, name: task.name, argv: task.argv(),
                                     workingDirectory: task.expandedWorkingDirectory,
                                     environment: LaunchRequest.environment(for: task, runID: runID),
@@ -261,13 +262,13 @@ final class TaskScheduler {
             }
             running[id] = handle
             handle.resume() // only now, with the PID saved, may the command run
-            store.pruneLogs(id, keep: [logURL.path])
+            store.pruneLogs(id, creationID: task.creationID, keep: [logURL.path])
             watch(id, runID: runID, handle: handle)
         } catch {
             let exists = FileManager.default.fileExists(atPath: logURL.path)
             recordLaunchFailure(id, in: taskState, at: startedAt, message: error.localizedDescription,
                                 logPath: exists ? logURL.path : nil)
-            store.pruneLogs(id)
+            store.pruneLogs(id, creationID: task.creationID)
         }
         notify()
     }
@@ -414,12 +415,15 @@ final class TaskScheduler {
         config = updated
         let anchor = wholeSecond(now())
         for task in updated.tasks {
+            let previous = old.tasks.first { $0.id == task.id }
             guard var runtime = state.tasks[task.id], runtime.creationID == task.creationID else {
                 detachRun(task.id)
+                if let previous, previous.creationID != task.creationID {
+                    store.removeLogs(previous.id, creationID: previous.creationID)
+                }
                 state.tasks[task.id] = newRuntime(for: task, anchor: anchor)
                 continue
             }
-            let previous = old.tasks.first { $0.id == task.id }
             // Legacy definitions edited on disk may lack a revision.
             if !runtime.applyScheduleRevision(of: task), let previous,
                previous.schedule != task.schedule || (!previous.enabled && task.enabled) {
@@ -434,10 +438,10 @@ final class TaskScheduler {
                 cancelPending(task.id, reason: "The schedule changed before the run started.")
             }
         }
-        for id in Set(old.tasks.map(\.id)).subtracting(ids) {
-            detachRun(id)
-            state.tasks[id] = nil
-            store.removeLogs(id)
+        for removed in old.tasks where !ids.contains(removed.id) {
+            detachRun(removed.id)
+            state.tasks[removed.id] = nil
+            store.removeLogs(removed.id, creationID: removed.creationID)
         }
         persist()
         evaluate()

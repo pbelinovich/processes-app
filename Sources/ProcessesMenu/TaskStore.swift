@@ -3,7 +3,7 @@ import Darwin
 import CryptoKit
 
 /// Files under ~/Library/Application Support/Processes: tasks.json (definitions), state.json (runtime)
-/// and Logs/<task id>/<start>-<run>.log. Directories are 0700, files 0600, writes are atomic.
+/// and Logs/<task generation>/<start>-<run>.log. Directories are 0700, files 0600, writes are atomic.
 struct TaskStore: Sendable {
     let directory: URL
 
@@ -48,11 +48,12 @@ struct TaskStore: Sendable {
     }
 
     var logsURL: URL { directory.appendingPathComponent("Logs", isDirectory: true) }
-    func logDirectory(_ taskID: String) -> URL {
+    func logDirectory(_ taskID: String, creationID: UUID? = nil) -> URL {
         // The full digest fits within NAME_MAX and the key is longer than any legacy key.
         // Normalize just as Swift String equality does for canonically equivalent Unicode ids.
         let key = Self.digest(Data(taskID.precomposedStringWithCanonicalMapping.utf8))
-        return logsURL.appendingPathComponent("task-\(key)", isDirectory: true)
+        let generation = creationID.map { "-\($0.uuidString)" } ?? ""
+        return logsURL.appendingPathComponent("task-\(key)\(generation)", isDirectory: true)
     }
 
     static let logsPerTask = 50
@@ -286,8 +287,8 @@ struct TaskStore: Sendable {
     }
 
     /// Keeps the newest `logsPerTask` logs, never touching `keep`.
-    func pruneLogs(_ taskID: String, keep: Set<String> = []) {
-        let directory = logDirectory(taskID)
+    func pruneLogs(_ taskID: String, creationID: UUID? = nil, keep: Set<String> = []) {
+        let directory = logDirectory(taskID, creationID: creationID)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
         // Names start with a sortable timestamp.
         let logs = names.filter { $0.hasSuffix(".log") }.sorted()
@@ -297,9 +298,19 @@ struct TaskStore: Sendable {
         }
     }
 
-    func removeLogs(_ taskID: String) {
+    func removeLogs(_ taskID: String, creationID: UUID? = nil) {
         guard !taskID.isEmpty else { return }
-        try? FileManager.default.removeItem(at: logDirectory(taskID))
+        try? FileManager.default.removeItem(at: logDirectory(taskID, creationID: creationID))
+    }
+
+    /// The former ID-only directory may contain several generations. Move only logs
+    /// whose ownership is established by a matching current claim or history entry.
+    func migrateGenerationLogs(for task: TaskDefinition, state: inout TaskStateFile) {
+        guard let generation = task.creationID, var runtime = state.tasks[task.id],
+              runtime.creationID == generation else { return }
+        updateRecordedLogPaths(in: &runtime, from: logDirectory(task.id),
+                               to: logDirectory(task.id, creationID: generation))
+        state.tasks[task.id] = runtime
     }
 
     func migrateLogs(for ids: Set<String>, otherIDs: Set<String> = [], state: inout TaskStateFile) {
@@ -337,13 +348,21 @@ struct TaskStore: Sendable {
         let canMoveFolder = !oldKey.contains("_") && oldKey.count < 64 && oldKey.utf8.count <= 64
         if oldExists && canMoveFolder { _ = renamex_np(old.path, new.path, UInt32(RENAME_EXCL)) }
 
+        if var state = runtime {
+            updateRecordedLogPaths(in: &state, from: old, to: new)
+            runtime = state
+        }
+    }
+
+    private func updateRecordedLogPaths(in runtime: inout TaskRuntimeState, from old: URL, to new: URL) {
+        let files = FileManager.default
+        let root = logsURL.resolvingSymlinksInPath().standardizedFileURL.path
         func moveLog(_ path: String?) -> String? {
             guard let path else { return nil }
             let source = URL(fileURLWithPath: path)
             let parent = source.deletingLastPathComponent()
-            guard parent.lastPathComponent == oldKey,
-                  parent.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path ==
-                      logsURL.resolvingSymlinksInPath().standardizedFileURL.path else { return path }
+            guard parent.lastPathComponent == old.lastPathComponent,
+                  parent.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path == root else { return path }
             let target = new.appendingPathComponent(source.lastPathComponent)
             if files.fileExists(atPath: source.path) {
                 guard (try? prepareDirectory(new)) != nil else { return path }
@@ -351,11 +370,9 @@ struct TaskStore: Sendable {
             }
             return files.fileExists(atPath: target.path) && !files.fileExists(atPath: source.path) ? target.path : path
         }
-        if var state = runtime {
-            if let current = state.current { state.current?.logPath = moveLog(current.logPath) }
-            for index in state.history.indices { state.history[index].logPath = moveLog(state.history[index].logPath) }
-            runtime = state
-        }
+
+        if let current = runtime.current { runtime.current?.logPath = moveLog(current.logPath) }
+        for index in runtime.history.indices { runtime.history[index].logPath = moveLog(runtime.history[index].logPath) }
     }
 
     private func backupURL(for data: Data, of url: URL) -> URL {

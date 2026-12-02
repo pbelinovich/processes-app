@@ -64,18 +64,29 @@ enum TaskCLI {
             case "--remove-task", "--enable-task", "--disable-task":
                 guard let id = value else { throw Failure.usage("\(command) needs a task id.") }
                 let removeOffline = command == "--remove-task" && !environment.isAppRunning()
+                var removed: TaskDefinition?
+                var otherIDs: Set<String> = []
                 _ = try store.modify(now: environment.now) { config in
                     guard let index = config.tasks.firstIndex(where: { $0.id == id }) else { throw Failure.usage("No task with id \(id).") }
-                    if removeOffline, config.tasks[index].creationID == nil {
-                        if let (snapshot, warning) = try? store.loadState(), warning == nil {
-                            var runtime = snapshot
-                            store.migrateLogs(for: [id], otherIDs: Set(config.tasks.map(\.id)), state: &runtime)
+                    if command == "--remove-task" {
+                        if removeOffline { otherIDs = Set(config.tasks.map(\.id)) }
+                        removed = config.tasks.remove(at: index)
+                    } else {
+                        config.tasks[index].enabled = command == "--enable-task"
+                    }
+                }
+                // Cleanup uses the generation removed under the lock, even after an immediate re-add.
+                if removeOffline, let removed {
+                    if let (snapshot, warning) = try? store.loadState(), warning == nil {
+                        var runtime = snapshot
+                        if removed.creationID == nil {
+                            store.migrateLogs(for: [id], otherIDs: otherIDs, state: &runtime)
+                        } else {
+                            store.migrateGenerationLogs(for: removed, state: &runtime)
                         }
                     }
-                    if command == "--remove-task" { config.tasks.remove(at: index) } else { config.tasks[index].enabled = command == "--enable-task" }
+                    store.removeLogs(removed.id, creationID: removed.creationID)
                 }
-                // The app removes logs itself when it reloads; without the app, do it here.
-                if removeOffline { store.removeLogs(id) }
                 environment.notify(changedNotification)
                 return Result(output: "OK" + appliesNote(environment), code: 0)
             case "--run-task":

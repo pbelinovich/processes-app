@@ -195,12 +195,46 @@ enum TaskCLIChecks {
                && posted.items.last?.scope == store.notificationScope && posted.items.last?.id == "hello", "scoped run request posted")
         running = false
         expect(cli("--run-task", "hello").code == 1, "run needs the app")
-        try store.prepareDirectory(store.logDirectory("cli"))
-        expect(cli("--remove-task", "cli").code == 0 && !FileManager.default.fileExists(atPath: store.logDirectory("cli").path),
+        let disabledTask = scheduler.tasks.first { $0.id == "cli" }!
+        let disabledLogs = store.logDirectory(disabledTask.id, creationID: disabledTask.creationID)
+        try store.prepareDirectory(disabledLogs)
+        expect(cli("--remove-task", "cli").code == 0 && !FileManager.default.fileExists(atPath: disabledLogs.path),
                "remove without the app deletes logs too")
         running = true
         scheduler.reloadFromDisk()
         expect(Set(scheduler.tasks.map(\.id)) == ["hello", "app"] && scheduler.runtime("cli") == nil, "removal applied")
+
+        let old = scheduler.tasks.first { $0.id == "hello" }!
+        let oldLogs = store.logDirectory(old.id, creationID: old.creationID)
+        try store.write(Data("old".utf8), to: oldLogs.appendingPathComponent("run.log"))
+        let priorPath = store.logDirectory(old.id).appendingPathComponent("unowned.log")
+        try store.write(Data("unowned".utf8), to: priorPath)
+        expect(cli("--remove-task", old.id).code == 0, "remove while the scheduler is listening")
+        expect(cli("--add-task", "-", stdin: #"{"id":"hello","name":"Recreated","executable":"/bin/echo","workingDirectory":"\#(work.path)","schedule":{"interval":{"minutes":5}}}"#).code == 0,
+               "recreate the same ID before the app processes either notification")
+        guard case .loaded(let recreatedConfig) = store.loadConfig(),
+              let recreated = recreatedConfig.tasks.first(where: { $0.id == old.id }) else { fatalError() }
+        let newLogs = store.logDirectory(recreated.id, creationID: recreated.creationID)
+        let newLog = newLogs.appendingPathComponent("run.log")
+        try store.write(Data("new".utf8), to: newLog)
+        scheduler.reloadFromDisk()
+        let newFiles = try FileManager.default.contentsOfDirectory(atPath: newLogs.path)
+        expect(oldLogs != newLogs && !FileManager.default.fileExists(atPath: oldLogs.path) && newFiles == ["run.log"]
+               && FileManager.default.fileExists(atPath: priorPath.path), "cleanup touches only the old generation and unowned logs are not inherited")
+
+        let olderLog = store.logDirectory(recreated.id).appendingPathComponent("recorded.log")
+        try store.write(Data("recorded".utf8), to: olderLog)
+        var matching = TaskRuntimeState(anchor: Date(), creationID: recreated.creationID)
+        matching.append(RunRecord(id: "recorded", trigger: .manual, startedAt: Date(), duration: 0,
+                                  status: .succeeded, logPath: olderLog.path))
+        var migrationSnapshot = TaskStateFile(tasks: [recreated.id: matching])
+        store.migrateGenerationLogs(for: old, state: &migrationSnapshot)
+        expect(FileManager.default.fileExists(atPath: olderLog.path), "a mismatched generation cannot claim an ID-only log")
+        store.migrateGenerationLogs(for: recreated, state: &migrationSnapshot)
+        let moved = newLogs.appendingPathComponent("recorded.log")
+        expect(migrationSnapshot.tasks[recreated.id]?.history.last?.logPath == moved.path
+               && FileManager.default.fileExists(atPath: moved.path) && !FileManager.default.fileExists(atPath: olderLog.path),
+               "a matching generation retains its recorded legacy log")
 
         var legacy = saved
         legacy.creationID = nil
