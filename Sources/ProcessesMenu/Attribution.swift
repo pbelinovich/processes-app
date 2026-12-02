@@ -147,6 +147,10 @@ enum Attribution {
                     // Exclude a live thread from bulk stopping until we have evidence it is idle.
                     state = age.map { $0 <= codexIdleAge ? .active : .idle(seconds: Int($0)) } ?? .active
                 } else { state = .active }
+            } else if identity.kind == .codex, !daemonPIDs.isEmpty, let file,
+                      now.timeIntervalSince(file.modifiedAt) <= codexIdleAge {
+                // A detached worker can belong to a live thread even after its parent exits.
+                state = .active
             } else { state = .ended }
             if badgeOnly {
                 if state != .active && state != .host {

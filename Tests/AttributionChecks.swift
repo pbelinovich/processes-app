@@ -21,6 +21,7 @@ enum AttributionChecks {
         checkDisplayNames()
         checkNoiseAndApplicationExclusion()
         checkDetachedHosts()
+        checkRecentDetachedCodex()
         try checkSessionFileCache()
         try checkCachedRolloutReplacement()
         try checkArchiveMissBackoff()
@@ -459,6 +460,25 @@ enum AttributionChecks {
         let root = Attribution.build(from: [entry(1_200, "server", marker: claude, cwd: "/")], now: now)
         precondition(root.leftoverSessions[0].projectPath.isEmpty && root.leftoverSessions[0].projectName == "—")
         print("PASS: 20-second active noise boundary, server/browser/MCP exemptions, wrapper stop tree, ended/idle preservation, own/app-copy exclusion, root project normalization")
+    }
+
+    static func checkRecentDetachedCodex() {
+        let daemon = entry(2_300, "codex", command: "/home/app-server-daemon/bin/codex")
+        let worker = entry(2_301, "node", marker: codex, ports: ["8080"])
+        let fresh = [codex: Attribution.SessionFile(modifiedAt: now.addingTimeInterval(-30))]
+        let old = [codex: Attribution.SessionFile(modifiedAt: now.addingTimeInterval(-601))]
+        let inputs = [daemon, worker]
+        let snapshot = Attribution.build(from: inputs, now: now, sessionFiles: fresh)
+        precondition(snapshot.liveSessions.first?.processes.map(\.id) == [worker.pid])
+        precondition(snapshot.liveSessions.first?.agentPID == nil && snapshot.leftoverCount == 0)
+        precondition(Attribution.badgeSnapshot(from: inputs, now: now, sessionFiles: fresh).leftoverCount == 0)
+        precondition(Attribution.build(from: inputs, now: now, sessionFiles: old).leftoverCount == 1)
+        precondition(Attribution.build(from: [worker], now: now, sessionFiles: fresh).leftoverCount == 1)
+        let foreignDaemon = ProcessEntry(pid: daemon.pid, name: daemon.name, owner: "synthetic",
+                                         uid: getuid() + 1, startedSeconds: daemon.startedSeconds,
+                                         startedMicroseconds: 0, command: daemon.command)
+        precondition(Attribution.build(from: [foreignDaemon, worker], now: now, sessionFiles: fresh).leftoverCount == 1)
+        print("PASS: recent detached Codex workers stay outside bulk stop while a same-owner daemon is live")
     }
 
     static func checkDetachedHosts() {
