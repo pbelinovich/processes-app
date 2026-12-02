@@ -244,6 +244,7 @@ enum TaskUIChecks {
         var task = TaskDefinition(name: "Run preview", executable: "/bin/echo", arguments: ["shown"],
                                   workingDirectory: directory.path, schedule: .interval(minutes: 60))
         task.id = "clicked"
+        task.environment["FIXTURE_MODE"] = "\u{00E9}"
         try await scheduler.add(task)
 
         let list = ProcessListController()
@@ -276,12 +277,23 @@ enum TaskUIChecks {
         try await waitUntil { footerShows(.runPreviewChanged) }
         precondition(launcher.requests.isEmpty && scheduler.tasks[0].creationID == originalGeneration,
                      "The actual button refuses a newer command from the same task generation")
-        let staleGeneration = shownCell()
-        precondition(staleGeneration.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "/bin/echo edited" },
+        let staleEncoding = shownCell()
+        precondition(staleEncoding.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "/bin/echo edited" },
                      "The row refreshes to show the committed new argv")
+
+        let encoded = TaskCLI.run(["ProcessesMenu", "--update-task", "-"], environment: .init(
+            store: store, readInput: { _ in Data(#"{"id":"clicked","environment":{"FIXTURE_MODE":"e\u0301"}}"#.utf8) }))
+        precondition(encoded.code == 0)
+        runButton(in: staleEncoding).performClick(nil)
+        try await waitUntil {
+            footerShows(.runPreviewChanged) && scheduler.tasks[0].environment["FIXTURE_MODE"]?.hasSameUTF8(as: "e\u{0301}") == true
+        }
+        precondition(launcher.requests.isEmpty, "The actual button rejects an encoding-only CLI edit without an unrelated name edit")
+        let staleGeneration = shownCell()
 
         _ = try store.modify(now: { now }) { $0.tasks.removeAll() }
         task.arguments = ["edited"]
+        task.environment["FIXTURE_MODE"] = "e\u{0301}"
         let replacement = try store.modify(now: { now }) { $0.tasks.append(task) }.tasks[0]
         runButton(in: staleGeneration).performClick(nil)
         try await waitUntil { footerShows(.staleTask) }
@@ -291,8 +303,10 @@ enum TaskUIChecks {
         runButton(in: shownCell()).performClick(nil)
         try await waitUntil { launcher.requests.count == 1 && !footerShows(.staleTask) }
         await scheduler.waitUntilIdle()
-        precondition(launcher.requests[0].argv == ["/bin/echo", "edited"], "A new click authorizes the refreshed row")
-        print("PASS: the actual Run now button rejects stale command and generation captures and accepts the refreshed row")
+        precondition(launcher.requests[0].argv == ["/bin/echo", "edited"] &&
+                     launcher.requests[0].environment["FIXTURE_MODE"]?.hasSameUTF8(as: "e\u{0301}") == true,
+                     "A new click authorizes the refreshed command and environment bytes")
+        print("PASS: the Run now button rejects stale command, environment bytes and generation, then accepts the refreshed row")
     }
 
     @MainActor

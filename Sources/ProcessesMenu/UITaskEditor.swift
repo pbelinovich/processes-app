@@ -368,7 +368,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         result.name = name.stringValue.trimmingCharacters(in: .whitespaces)
         result.mode = mode.selectedSegment == 1 ? .shell : .direct
         result.executable = executable.stringValue.trimmingCharacters(in: .whitespaces)
-        if arguments.string != initialArguments {
+        if !arguments.string.hasSameUTF8(as: initialArguments) {
             var lines = TaskEditorText.normalizedLines(arguments.string).split(separator: "\n", omittingEmptySubsequences: false)
             while lines.last?.isEmpty == true { lines.removeLast() }
             result.arguments = lines.map { $0 == #"\e"# ? "" : TaskEditorText.unescape($0) }
@@ -391,7 +391,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         result.catchUpLimitHours = limitEnabled.state == .on ? (Int(limit.stringValue) ?? 0) : nil
         let pathValue = path.stringValue.trimmingCharacters(in: .whitespaces)
         result.path = pathValue.isEmpty ? nil : pathValue
-        if environment.string != initialEnvironment {
+        if !environment.string.hasSameUTF8(as: initialEnvironment) {
             var variables: [String: String] = [:]
             for line in TaskEditorText.normalizedLines(environment.string).split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
                 let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
@@ -409,6 +409,12 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         let path: String
         let environmentKeys: [String]
         let hasEmbeddedNUL: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.hasEmbeddedNUL == rhs.hasEmbeddedNUL && lhs.command == rhs.command &&
+                lhs.executable.hasSameUTF8(as: rhs.executable) && lhs.folder.hasSameUTF8(as: rhs.folder) &&
+                lhs.path.hasSameUTF8(as: rhs.path) && lhs.environmentKeys.hasSameUTF8(as: rhs.environmentKeys)
+        }
 
         var isResolving: Bool { !hasEmbeddedNUL && command == nil }
 
@@ -443,7 +449,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         previewContent = content
         saveButton.isEnabled = !saveInFlight && !content.isResolving
         let text = content.text
-        if preview.string != text { preview.string = text }
+        if !preview.string.hasSameUTF8(as: text) { preview.string = text }
     }
 
     @objc func changed() {

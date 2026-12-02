@@ -55,8 +55,13 @@ struct TaskRunPreview: Equatable, Sendable {
     let task: TaskDefinition
     let argv: [String]
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.task == rhs.task && lhs.argv.hasSameUTF8(as: rhs.argv)
+    }
+
     func matchesExecutionInputs(of definition: TaskDefinition) -> Bool {
-        definition.hasSameExecutionInputs(as: task) && definition.environment == task.environment
+        definition.id.hasSameUTF8(as: task.id) && definition.hasSameExecutionInputs(as: task) &&
+            definition.environment.hasSameUTF8(as: task.environment)
     }
 }
 

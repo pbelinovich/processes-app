@@ -205,36 +205,59 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         return errors
     }
 
+    private func hasSameCommandBytes(as other: Self) -> Bool {
+        mode == other.mode && executable.hasSameUTF8(as: other.executable) &&
+            arguments.hasSameUTF8(as: other.arguments) && script.hasSameUTF8(as: other.script)
+    }
+
+    private static func samePath(_ lhs: String?, _ rhs: String?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): true
+        case (let lhs?, let rhs?): lhs.hasSameUTF8(as: rhs)
+        default: false
+        }
+    }
+
+    // Config reload, edit conflict detection and locked release all compare definitions.
+    // Swift's String equality alone can hide changes in the bytes sent to posix_spawn.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id.hasSameUTF8(as: rhs.id) && lhs.name.hasSameUTF8(as: rhs.name) && lhs.hasSameCommandBytes(as: rhs) &&
+            lhs.workingDirectory.hasSameUTF8(as: rhs.workingDirectory) && samePath(lhs.path, rhs.path) &&
+            lhs.environment.hasSameUTF8(as: rhs.environment) && lhs.schedule == rhs.schedule && lhs.enabled == rhs.enabled &&
+            lhs.needsNetwork == rhs.needsNetwork && lhs.timeoutMinutes == rhs.timeoutMinutes &&
+            lhs.catchUpLimitHours == rhs.catchUpLimitHours && lhs.scheduleRevision == rhs.scheduleRevision && lhs.creationID == rhs.creationID
+    }
+
     func hasSameExecutionContext(as other: Self) -> Bool {
-        expandedWorkingDirectory == other.expandedWorkingDirectory &&
-            executionPath == other.executionPath
+        expandedWorkingDirectory.hasSameUTF8(as: other.expandedWorkingDirectory) &&
+            executionPath.hasSameUTF8(as: other.executionPath)
     }
 
     func hasSameExecutionInputs(as other: Self) -> Bool {
-        mode == other.mode && executable == other.executable && arguments == other.arguments && script == other.script &&
-            hasSameExecutionContext(as: other)
+        hasSameCommandBytes(as: other) && hasSameExecutionContext(as: other)
     }
 
     /// Applies just the editable fields that differ from the editor's original snapshot.
     func applyingEditorChanges(since original: Self, to latest: Self) -> Self {
         var result = latest
-        func copy<T: Equatable>(_ field: WritableKeyPath<Self, T>) {
-            if self[keyPath: field] != original[keyPath: field] {
+        func copy<T>(_ field: WritableKeyPath<TaskDefinition, T>, equal: (T, T) -> Bool) {
+            if !equal(self[keyPath: field], original[keyPath: field]) {
                 result[keyPath: field] = self[keyPath: field]
             }
         }
-        copy(\.name)
-        copy(\.mode)
-        copy(\.executable)
-        copy(\.arguments)
-        copy(\.script)
-        copy(\.workingDirectory)
-        copy(\.schedule)
-        copy(\.needsNetwork)
-        copy(\.timeoutMinutes)
-        copy(\.catchUpLimitHours)
-        copy(\.path)
-        copy(\.environment)
+        let sameText: (String, String) -> Bool = { $0.hasSameUTF8(as: $1) }
+        copy(\.name, equal: sameText)
+        copy(\.mode, equal: ==)
+        copy(\.executable, equal: sameText)
+        copy(\.arguments) { $0.hasSameUTF8(as: $1) }
+        copy(\.script, equal: sameText)
+        copy(\.workingDirectory, equal: sameText)
+        copy(\.schedule, equal: ==)
+        copy(\.needsNetwork, equal: ==)
+        copy(\.timeoutMinutes, equal: ==)
+        copy(\.catchUpLimitHours, equal: ==)
+        copy(\.path, equal: Self.samePath)
+        copy(\.environment) { $0.hasSameUTF8(as: $1) }
         return result
     }
 
@@ -244,7 +267,25 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+extension Array where Element == String {
+    func hasSameUTF8(as other: Self) -> Bool {
+        count == other.count && zip(self, other).allSatisfy { $0.hasSameUTF8(as: $1) }
+    }
+}
+
+extension Dictionary where Key == String, Value == String {
+    func hasSameUTF8(as other: Self) -> Bool {
+        count == other.count && allSatisfy { key, value in
+            guard let index = other.index(forKey: key) else { return false }
+            let entry = other[index]
+            return key.hasSameUTF8(as: entry.key) && value.hasSameUTF8(as: entry.value)
+        }
+    }
+}
+
 extension String {
+    func hasSameUTF8(as other: String) -> Bool { utf8.elementsEqual(other.utf8) }
+
     var containsNUL: Bool { utf8.contains(0) }
 }
 

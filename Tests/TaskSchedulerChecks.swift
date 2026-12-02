@@ -801,6 +801,37 @@ enum TaskSchedulerChecks {
             }
         }
 
+        do {
+            let composed = "\u{00E9}", decomposed = "e\u{0301}"
+            expect(composed == decomposed && !composed.hasSameUTF8(as: decomposed), "fixture strings differ only in encoding")
+            var shown = task("Exact execution bytes", .interval(minutes: 60))
+            shown.executable = "/tool-" + composed
+            shown.arguments = [composed]
+            shown.script = "echo " + composed
+            shown.workingDirectory = "/tmp/folder-" + composed
+            shown.path = "/path-" + composed
+            shown.environment = ["NAME_" + composed: composed]
+            let preview = TaskRunPreview(task: shown, argv: [shown.executable] + shown.arguments)
+            let changes: [(String, (inout TaskDefinition) -> Void)] = [
+                ("executable", { $0.executable = "/tool-" + decomposed }),
+                ("argv", { $0.arguments = [decomposed] }),
+                ("shell text", { $0.script = "echo " + decomposed }),
+                ("folder", { $0.workingDirectory = "/tmp/folder-" + decomposed }),
+                ("PATH", { $0.path = "/path-" + decomposed }),
+                ("environment name", { $0.environment = ["NAME_" + decomposed: composed] }),
+                ("environment value", { $0.environment = ["NAME_" + composed: decomposed] })
+            ]
+            for (label, edit) in changes {
+                var changed = shown
+                edit(&changed)
+                expect(TaskConfig(tasks: [changed]) != TaskConfig(tasks: [shown]) &&
+                       !preview.matchesExecutionInputs(of: changed) &&
+                       changed.applyingEditorChanges(since: shown, to: shown) == changed,
+                       "definition snapshot, editor merge, and Run approval compare \(label) by bytes")
+            }
+            print("PASS: task config, editor merge, and Run compare OS inputs by UTF-8 bytes")
+        }
+
         // A UI click authorizes the execution settings shown even while its claim waits for preflight.
         for input in ["argv", "PATH", "folder", "environment"] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
@@ -1274,15 +1305,20 @@ enum TaskSchedulerChecks {
         print("TASK-R4-2 config gate: disable, replacement and command edit committed after the PID write")
 
 
-        do {
+        for byteOnlyEdit in [false, true] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
-            let job = task("Clicked run changed before release", .interval(minutes: 60))
+            var definition = task("Clicked run changed before release", .interval(minutes: 60))
+            definition.environment["FIXTURE_MODE"] = "\u{00E9}"
+            let job = definition
             let edited = OnceFlag()
             let scheduler = TaskScheduler(store: store, launcher: launcher, now: { clock.now }, saveState: { store, state in
                 try store.save(state)
                 guard let current = state.tasks[job.id]?.current, current.pid != nil, current.startedAt == nil,
                       edited.take() else { return }
-                _ = try store.modify(now: { clock.now }) { $0.tasks[0].arguments = ["after PID"] }
+                _ = try store.modify(now: { clock.now }) {
+                    if byteOnlyEdit { $0.tasks[0].environment["FIXTURE_MODE"] = "e\u{0301}" }
+                    else { $0.tasks[0].arguments = ["after PID"] }
+                }
             })
             await scheduler.start()
             try await scheduler.add(job)
@@ -1293,8 +1329,8 @@ enum TaskSchedulerChecks {
             expect(launcher.runs.count == 1 && launcher.runs[0].aborted && !launcher.runs[0].resumed &&
                    result?.status == .launchFailed && result?.summary == TaskScheduler.EditError.runPreviewChanged.localizedDescription,
                    "the locked release gate aborts the approved child and never retries the edited command")
-            print("PASS: a CLI edit after the PID write aborts a clicked run without a replacement launch")
         }
+        print("PASS: a CLI edit after the PID write, including a byte-only environment edit, aborts a clicked run")
 
         do {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
