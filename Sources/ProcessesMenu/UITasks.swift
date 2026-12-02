@@ -1,6 +1,54 @@
 import AppKit
 
-/// At most one executable lookup runs per preview. Source changes replace the queued lookup.
+/// Editor and row previews share a bounded pool. Each preview keeps only its latest queued lookup.
+@MainActor
+final class TaskPreviewLookupPool {
+    private nonisolated static let queue = DispatchQueue(label: "local.processes.executable-preview", qos: .utility, attributes: .concurrent)
+    static let shared = TaskPreviewLookupPool { lookup in
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: lookup.resolve()) }
+        }
+    }
+
+    private struct Work {
+        let owner: UUID
+        let lookup: TaskPreviewResolver.Lookup
+        let isCurrent: () -> Bool
+        let complete: (TaskPreviewResolver.Executable) -> Void
+    }
+
+    private let resolve: @Sendable (TaskPreviewResolver.Lookup) async -> TaskPreviewResolver.Executable
+    private var active = 0
+    private var waiting: [Work] = []
+
+    init(resolve: @escaping @Sendable (TaskPreviewResolver.Lookup) async -> TaskPreviewResolver.Executable) {
+        self.resolve = resolve
+    }
+
+    func enqueue(owner: UUID, lookup: TaskPreviewResolver.Lookup, isCurrent: @escaping () -> Bool,
+                 complete: @escaping (TaskPreviewResolver.Executable) -> Void) {
+        waiting.removeAll { $0.owner == owner || !$0.isCurrent() }
+        waiting.append(Work(owner: owner, lookup: lookup, isCurrent: isCurrent, complete: complete))
+        pump()
+    }
+
+    func cancel(owner: UUID) { waiting.removeAll { $0.owner == owner } }
+
+    private func pump() {
+        while active < 2, !waiting.isEmpty {
+            let work = waiting.removeFirst()
+            guard work.isCurrent() else { continue }
+            active += 1
+            Task { [self] in
+                let result = await resolve(work.lookup)
+                active -= 1
+                if work.isCurrent() { work.complete(result) }
+                pump()
+            }
+        }
+    }
+}
+
 @MainActor
 final class TaskPreviewResolver {
     struct Lookup: Equatable, Sendable {
@@ -24,18 +72,23 @@ final class TaskPreviewResolver {
         let executableMissing: Bool
     }
 
-    private let resolve: @Sendable (Lookup) async -> Executable
-    private var requested: (lookup: Lookup, onResolved: () -> Void)?
-    private var lookupInFlight = false
+    private let pool: TaskPreviewLookupPool
+    private let owner = UUID()
+    private var requested: (lookup: Lookup, ticket: UUID, onResolved: () -> Void)?
     private var cached: (lookup: Lookup, executable: Executable)?
 
-    init(resolve: @escaping @Sendable (Lookup) async -> Executable = { lookup in
-        await Task.detached(priority: .utility) { lookup.resolve() }.value
-    }) {
-        self.resolve = resolve
+    init(pool: TaskPreviewLookupPool? = nil) { self.pool = pool ?? .shared }
+
+    func cancelPendingLookup() {
+        guard requested != nil else { return }
+        requested = nil
+        pool.cancel(owner: owner)
     }
 
-    func cancelPendingLookup() { requested = nil }
+    func refreshLookup() {
+        cached = nil
+        cancelPendingLookup()
+    }
 
     func command(for task: TaskDefinition?, onResolved: @escaping () -> Void) -> Command? {
         guard let task else {
@@ -43,38 +96,35 @@ final class TaskPreviewResolver {
             return nil
         }
         if task.mode == .shell {
-            requested = nil
+            cancelPendingLookup()
             return Command(argv: task.argv(), executableMissing: false)
         }
         if task.executable.isEmpty {
-            requested = nil
+            cancelPendingLookup()
             return Command(argv: [""] + task.arguments, executableMissing: true)
         }
 
-        let lookup = Lookup(executable: task.executable, path: task.environment["PATH"] ?? task.effectivePath)
+        let absolute = task.executable.hasPrefix("/")
+        let lookup = Lookup(executable: task.executable, path: absolute ? "" : task.executionPath)
         if let cached, cached.lookup == lookup {
-            requested = nil
-            return Command(argv: [cached.executable.path] + task.arguments, executableMissing: !cached.executable.isExecutable)
+            cancelPendingLookup()
+            return Command(argv: [absolute ? task.executable : cached.executable.path] + task.arguments,
+                           executableMissing: !cached.executable.isExecutable)
         }
-        requested = (lookup, onResolved)
-        startLookup()
-        return nil
-    }
-
-    private func startLookup() {
-        guard !lookupInFlight, let lookup = requested?.lookup else { return }
-        lookupInFlight = true
-        Task { [weak self, resolve] in
-            let executable = await resolve(lookup)
-            guard let self else { return }
-            lookupInFlight = false
-            if let requested, requested.lookup == lookup {
-                self.requested = nil
-                cached = (lookup, executable)
-                requested.onResolved()
+        if requested?.lookup == lookup {
+            requested?.onResolved = onResolved
+        } else {
+            let ticket = UUID()
+            requested = (lookup, ticket, onResolved)
+            pool.enqueue(owner: owner, lookup: lookup, isCurrent: { [weak self] in self?.requested?.ticket == ticket }) { [weak self] result in
+                guard let self, let request = requested else { return }
+                requested = nil
+                cached = (lookup, result)
+                request.onResolved()
             }
-            startLookup()
         }
+        // A probe can only change the availability warning for an absolute path, never its argv.
+        return absolute ? Command(argv: [task.executable] + task.arguments, executableMissing: false) : nil
     }
 }
 
@@ -106,6 +156,7 @@ struct TaskRowModel: Equatable {
     let history: [RunRecord]
     var tail: [String]
     let commandText: String
+    let runPreview: TaskRunPreview?
     let canStop: Bool
     let hasLiveOutput: Bool
     /// Log for the output shown in the expanded details.
@@ -136,7 +187,9 @@ struct TaskRowModel: Equatable {
         }
         logPath = path
         logAvailable = log?.available ?? false
-        commandText = expanded ? command.map { $0.argv.map(LiveTaskProcess.quoted).joined(separator: " ") }
+        let preview = expanded ? command.map { TaskRunPreview(task: task, argv: $0.argv) } : nil
+        runPreview = preview
+        commandText = expanded ? preview.map { $0.argv.map(LiveTaskProcess.quoted).joined(separator: " ") }
             ?? "Resolving executable…" : ""
         tail = liveTail ?? log?.lines ?? []
     }
@@ -322,6 +375,7 @@ final class TaskDetailsCell: NSTableCellView {
         var values: [(String, String, Bool)] = [
             ("Command", model.commandText + (task.mode == .shell ? "   (via zsh)" : ""), true),
             ("Folder", task.workingDirectory, false),
+            ("PATH", task.executionPath, false),
             ("Schedule", task.schedule.summary + (task.needsNetwork ? " · needs network" : "") + " · timeout \(task.timeoutMinutes) min"
                 + (task.catchUpLimitHours.map { " · catch up within \($0) h" } ?? ""), false),
             ("Next run", model.nextRun.map { TaskFormat.when($0, in: model.dateContext) } ?? (task.enabled ? "—" : "Disabled"), false)
@@ -373,6 +427,7 @@ final class TaskDetailsCell: NSTableCellView {
         if model.canStop {
             primary.attributedTitle = NSAttributedString(string: "Stop", attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.systemRed])
         }
+        primary.isEnabled = model.canStop || model.runPreview != nil
         let log = PointerButton(title: "Open log", target: self, action: #selector(openLog))
         log.isEnabled = model.logAvailable
         let finder = PointerButton(title: "Show in Finder", target: self, action: #selector(revealLog))

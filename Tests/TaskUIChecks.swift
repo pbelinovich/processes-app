@@ -20,19 +20,32 @@ enum TaskUIChecks {
         }
     }
 
+    private final class RecordingRunLauncher: TaskLauncher, @unchecked Sendable {
+        private let lock = NSLock()
+        private var recorded: [LaunchRequest] = []
+        var requests: [LaunchRequest] { lock.withLock { recorded } }
+
+        func launch(_ request: LaunchRequest) throws -> any RunningTask {
+            lock.withLock { recorded.append(request) }
+            throw LaunchFailure(message: "The UI fixture never launches a subprocess.")
+        }
+
+        func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)? {
+            nil
+        }
+    }
+
     private actor HeldPreviewLookups {
         private(set) var lookups: [TaskPreviewResolver.Lookup] = []
-        private var pending: CheckedContinuation<TaskPreviewResolver.Executable, Never>?
+        private var pending: [String: CheckedContinuation<TaskPreviewResolver.Executable, Never>] = [:]
 
         func resolve(_ lookup: TaskPreviewResolver.Lookup) async -> TaskPreviewResolver.Executable {
             lookups.append(lookup)
-            return await withCheckedContinuation { pending = $0 }
+            return await withCheckedContinuation { pending[lookup.executable] = $0 }
         }
 
-        func complete(_ path: String) {
-            let continuation = pending
-            pending = nil
-            continuation?.resume(returning: .init(path: path, isExecutable: true))
+        func complete(_ executable: String, at path: String) {
+            pending.removeValue(forKey: executable)!.resume(returning: .init(path: path, isExecutable: true))
         }
     }
 
@@ -48,26 +61,64 @@ enum TaskUIChecks {
     @MainActor
     private static func checkPreviewResolution() async throws {
         let lookups = HeldPreviewLookups()
-        let resolver = TaskPreviewResolver(resolve: { await lookups.resolve($0) })
-        var first = TaskDefinition(name: "Preview", executable: "fixture", workingDirectory: "/tmp", schedule: .daily(hour: 12, minute: 0))
+        let pool = TaskPreviewLookupPool { await lookups.resolve($0) }
+        let resolver = TaskPreviewResolver(pool: pool)
+        var first = TaskDefinition(name: "Preview", executable: "obsolete", workingDirectory: "/tmp", schedule: .daily(hour: 12, minute: 0))
         first.path = "/old"
         var second = first
+        second.executable = "current"
         second.environment["PATH"] = "/updated"
         var updates = 0
-        precondition(resolver.command(for: first) { updates += 1 } == nil)
+        precondition(resolver.command(for: first) { preconditionFailure("An obsolete lookup published") } == nil)
         try await waitUntil { await lookups.lookups.count == 1 }
         precondition(resolver.command(for: second) { updates += 1 } == nil)
-        await lookups.complete("/old/fixture")
         try await waitUntil { await lookups.lookups.count == 2 }
-        precondition(updates == 0, "Completing an obsolete PATH lookup must not publish a preview")
-        await lookups.complete("/updated/fixture")
+        await lookups.complete("current", at: "/updated/current")
         try await waitUntil { updates == 1 }
+        await lookups.complete("obsolete", at: "/old/obsolete")
         second.arguments = ["new argument"]
         second.timeoutMinutes = 90
         let cached = resolver.command(for: second) { preconditionFailure("Reused lookup must not publish again") }
-        precondition(cached?.argv == ["/updated/fixture", "new argument"], "Arguments and unrelated edits reuse the executable lookup")
+        precondition(cached?.argv == ["/updated/current", "new argument"], "Arguments and unrelated edits reuse the executable lookup")
         let paths = await lookups.lookups.map(\.path)
-        precondition(paths == ["/old", "/updated"], "Only changes to effective lookup inputs probe again")
+        precondition(paths == ["/old", "/updated"], "A current lookup can finish while the obsolete lookup is still blocked")
+    }
+
+    @MainActor
+    private static func checkLocalPreviewWithBlockedLookups() async throws {
+        let lookups = HeldPreviewLookups()
+        let pool = TaskPreviewLookupPool { await lookups.resolve($0) }
+        let rowResolver = TaskPreviewResolver(pool: pool)
+        let task = TaskDefinition(name: "Network preview", executable: "blocked-row", workingDirectory: "/tmp", schedule: .daily(hour: 12, minute: 0))
+        precondition(rowResolver.command(for: task) {} == nil)
+        try await waitUntil { await lookups.lookups.count == 1 }
+
+        var draft = task
+        draft.executable = "blocked-editor"
+        let editor = TaskEditorController(task: draft, previewResolver: TaskPreviewResolver(pool: pool))
+        _ = editor.view
+        try await waitUntil { await lookups.lookups.count == 2 }
+        editor.executable.stringValue = "never-probed"
+        editor.changed()
+        editor.executable.stringValue = "/usr/bin/true"
+        editor.changed()
+        var saved: TaskDefinition?
+        editor.onSave = { value, _ in saved = value }
+        precondition(editor.preview.string.contains("[0] /usr/bin/true"),
+                     "An absolute path can be previewed with both shared workers blocked")
+        editor.saveTask()
+        try await waitUntil { saved?.executable == "/usr/bin/true" && editor.canDismiss }
+        let held = await lookups.lookups.map(\.executable)
+        precondition(held == ["blocked-row", "blocked-editor"], "Only two executable probes are active across the row and editor")
+
+        await lookups.complete("blocked-editor", at: "/obsolete/blocked-editor")
+        try await waitUntil { await lookups.lookups.count == 3 }
+        let completed = await lookups.lookups.map(\.executable)
+        precondition(completed.last == "/usr/bin/true" && editor.preview.string.contains("[0] /usr/bin/true"),
+                     "Only the newest queued lookup starts, and an obsolete result cannot replace the saved preview")
+        await lookups.complete("/usr/bin/true", at: "/usr/bin/true")
+        await lookups.complete("blocked-row", at: "/obsolete/blocked-row")
+        print("PASS: a local absolute command previews and saves with both probe slots blocked")
     }
 
     @MainActor
@@ -183,6 +234,68 @@ enum TaskUIChecks {
     }
 
     @MainActor
+    private static func checkRunButtonExpectation(in directory: URL) async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let store = TaskStore(directory: directory)
+        let launcher = RecordingRunLauncher()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let scheduler = TaskScheduler(store: store, launcher: launcher, network: FixtureNetwork(), now: { now })
+        await scheduler.start()
+        var task = TaskDefinition(name: "Run preview", executable: "/bin/echo", arguments: ["shown"],
+                                  workingDirectory: directory.path, schedule: .interval(minutes: 60))
+        task.id = "clicked"
+        try await scheduler.add(task)
+
+        let list = ProcessListController()
+        list.scheduler = scheduler
+        list.selectTab(ProcessListController.tasksTab)
+        list.showCachedRows()
+        defer { list.stopUpdating() }
+        list.toggleTask(task.id)
+        func runButton(in cell: TaskDetailsCell) -> NSButton {
+            cell.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Run now" }!
+        }
+        func shownCell() -> TaskDetailsCell {
+            let row = list.rows.firstIndex { if case .taskDetails = $0 { return true }; return false }!
+            return list.tableView(list.table, viewFor: nil, row: row) as! TaskDetailsCell
+        }
+        func footerShows(_ error: TaskScheduler.EditError) -> Bool {
+            list.view.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == error.localizedDescription }
+        }
+
+        let unresolved = TaskRowModel(scheduler.tasks[0], scheduler: scheduler, expanded: true, dateContext: .init())
+        precondition(!runButton(in: TaskDetailsCell(model: unresolved, fullHistory: false)).isEnabled,
+                     "Run now is unavailable until an exact command is displayed")
+        let staleCommand = shownCell()
+        let originalGeneration = scheduler.tasks[0].creationID
+        precondition(staleCommand.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "/bin/echo shown" })
+        let edit = TaskCLI.run(["ProcessesMenu", "--update-task", "-"], environment: .init(
+            store: store, readInput: { _ in Data(#"{"id":"clicked","arguments":["edited"]}"#.utf8) }))
+        precondition(edit.code == 0)
+        runButton(in: staleCommand).performClick(nil)
+        try await waitUntil { footerShows(.runPreviewChanged) }
+        precondition(launcher.requests.isEmpty && scheduler.tasks[0].creationID == originalGeneration,
+                     "The actual button refuses a newer command from the same task generation")
+        let staleGeneration = shownCell()
+        precondition(staleGeneration.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "/bin/echo edited" },
+                     "The row refreshes to show the committed new argv")
+
+        _ = try store.modify(now: { now }) { $0.tasks.removeAll() }
+        task.arguments = ["edited"]
+        let replacement = try store.modify(now: { now }) { $0.tasks.append(task) }.tasks[0]
+        runButton(in: staleGeneration).performClick(nil)
+        try await waitUntil { footerShows(.staleTask) }
+        precondition(launcher.requests.isEmpty && replacement.creationID != originalGeneration,
+                     "The clicked cell cannot run a replacement with identical displayed argv")
+
+        runButton(in: shownCell()).performClick(nil)
+        try await waitUntil { launcher.requests.count == 1 && !footerShows(.staleTask) }
+        await scheduler.waitUntilIdle()
+        precondition(launcher.requests[0].argv == ["/bin/echo", "edited"], "A new click authorizes the refreshed row")
+        print("PASS: the actual Run now button rejects stale command and generation captures and accepts the refreshed row")
+    }
+
+    @MainActor
     private static func checkTaskDateRefresh(in directory: URL) async throws {
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -219,12 +332,14 @@ enum TaskUIChecks {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         try await checkPreviewResolution()
+        try await checkLocalPreviewWithBlockedLookups()
         try await checkPendingSave()
         let output = ProcessInfo.processInfo.environment["PROCESSES_SCREENSHOT_DIR"] ?? "/tmp/processes-ui-04"
         try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-task-ui-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         try await checkLogRecovery(in: root.appendingPathComponent("log-recovery"))
+        try await checkRunButtonExpectation(in: root.appendingPathComponent("clicked-run"))
         try await checkTaskDateRefresh(in: root.appendingPathComponent("date-refresh"))
 
         func cache(_ view: NSView, name: String) throws {

@@ -133,6 +133,7 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
 
     static let defaultPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     var effectivePath: String { (path?.isEmpty == false ? path : nil) ?? Self.defaultPath }
+    var executionPath: String { environment["PATH"] ?? effectivePath }
     var hasEmbeddedNUL: Bool {
         [id, name, executable, script, workingDirectory, path ?? ""].contains(where: \.containsNUL) ||
             arguments.contains(where: \.containsNUL) ||
@@ -145,7 +146,7 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         case .shell: return ["/bin/zsh", "-c", script]
         case .direct:
             let expanded = (executable as NSString).expandingTildeInPath
-            return [resolve(expanded, environment["PATH"] ?? effectivePath) ?? expanded] + arguments
+            return [resolve(expanded, executionPath) ?? expanded] + arguments
         }
     }
 
@@ -206,7 +207,7 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
 
     func hasSameExecutionContext(as other: Self) -> Bool {
         expandedWorkingDirectory == other.expandedWorkingDirectory &&
-            (environment["PATH"] ?? effectivePath) == (other.environment["PATH"] ?? other.effectivePath)
+            executionPath == other.executionPath
     }
 
     func hasSameExecutionInputs(as other: Self) -> Bool {
