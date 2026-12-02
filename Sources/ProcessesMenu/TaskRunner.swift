@@ -588,14 +588,15 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         log?.note("\(TaskLogWriter.timestamp()) the app restarted; output after this point was not captured")
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
         source.setEventHandler { [weak self] in self?.check() }
-        source.resume()
         self.source = source
         // kqueue misses an exit that happened before registration; a slow poll covers it.
         let timer = DispatchSource.makeTimerSource(queue: .global())
         timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .seconds(1))
         timer.setEventHandler { [weak self] in self?.check() }
-        timer.resume()
         poll = timer
+        // Either handler may complete the run, so both sources must already be published.
+        timer.resume()
+        source.resume()
         DispatchQueue.global().asyncAfter(deadline: .now() + max(0, timeout)) { [weak self] in self?.terminate(.timedOut) }
     }
 
