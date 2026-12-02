@@ -339,6 +339,29 @@ enum TaskUIChecks {
             try cache(editor.view, name: dark ? "task-editor-dark" : "task-editor-light")
             withExtendedLifetime(editorWindow) {}
         }
+        let compactEditor = TaskEditorController(task: scheduler.tasks.first { $0.id == "backup" })
+        let compactWindow = NSWindow(contentViewController: compactEditor)
+        compactWindow.styleMask = [.titled, .closable]
+        let visibleFrame = NSRect(x: 100, y: 45, width: 850, height: 570)
+        TaskEditorWindow.fit(compactWindow, within: visibleFrame, centered: true)
+        compactEditor.view.layoutSubtreeIfNeeded()
+        let formScroll = compactEditor.view.subviews.compactMap { $0 as? NSScrollView }.first!
+        let actions = compactEditor.view.subviews.compactMap { $0 as? NSStackView }.first!
+        let actionsFrame = actions.frame
+        precondition(visibleFrame.contains(compactWindow.frame) && formScroll.documentView!.frame.height > formScroll.contentSize.height,
+                     "A weekly direct form fits a short screen by scrolling its contents")
+        precondition(compactEditor.view.bounds.contains(actionsFrame) && !actionsFrame.intersects(formScroll.frame)
+                     && actions.arrangedSubviews.compactMap { $0 as? NSButton }.map(\.title) == ["Cancel", "Save"],
+                     "Cancel and Save stay within the window outside the scroll view")
+        try await waitUntil { compactEditor.preview.string.contains("[0] /usr/bin/rsync") }
+        compactEditor.environment.string = (1...12).map { "export FIELD\($0)=example" }.joined(separator: "\n")
+        compactEditor.saveTask()
+        let errorsRect = compactEditor.errors.convert(compactEditor.errors.bounds, to: formScroll.documentView)
+        precondition(formScroll.documentVisibleRect.intersects(errorsRect) && actions.frame == actionsFrame
+                     && visibleFrame.contains(compactWindow.frame),
+                     "Validation scrolls the error into view and keeps the action buttons visible")
+        withExtendedLifetime(compactWindow) {}
+
         let editor = TaskEditorController(task: nil, defaultFolder: NSTemporaryDirectory())
         _ = editor.view
         editor.name.stringValue = "Check"
@@ -399,6 +422,36 @@ enum TaskUIChecks {
         conflictingEditor.saveTask()
         precondition(closed && scheduler.tasks.first { $0.id == original.id }?.script == "echo reapplied",
                      "reapplying the command uses the refreshed baseline")
+        let oldBin = root.appendingPathComponent("old-bin", isDirectory: true)
+        let newBin = root.appendingPathComponent("new-bin", isDirectory: true)
+        for bin in [oldBin, newBin] {
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: false)
+            try FileManager.default.createSymbolicLink(at: bin.appendingPathComponent("fixture-command"),
+                                                      withDestinationURL: URL(fileURLWithPath: "/usr/bin/true"))
+        }
+        var executionOriginal = original
+        executionOriginal.executable = "fixture-command"
+        executionOriginal.path = oldBin.path
+        executionOriginal.workingDirectory = oldBin.path
+        var executionLatest = executionOriginal
+        executionLatest.environment["PATH"] = newBin.path
+        executionLatest.workingDirectory = newBin.path
+        let executionEditor = TaskEditorController(task: executionOriginal)
+        var executionEditorClosed = false
+        executionEditor.onClose = { executionEditorClosed = true }
+        executionEditor.onSave = { _, _ in throw TaskScheduler.EditError.commandConflict(executionLatest) }
+        _ = executionEditor.view
+        try await waitUntil { executionEditor.preview.string.contains("[0] \(oldBin.path)/fixture-command") }
+        executionEditor.arguments.string = "edited"
+        executionEditor.changed()
+        executionEditor.saveTask()
+        try await waitUntil { executionEditor.preview.string.contains("[0] \(newBin.path)/fixture-command") }
+        precondition(!executionEditorClosed && executionEditor.current() == executionLatest
+                     && executionEditor.preview.string.contains("in   \(newBin.path)")
+                     && executionEditor.errors.stringValue == TaskScheduler.EditError.commandConflict(executionLatest).localizedDescription,
+                     "An execution-input conflict keeps the editor open and shows the refreshed PATH and folder")
+        print("PASS: the editor reloads an execution-input conflict and retains its error after preview resolution")
+
         var unusual = scheduler.tasks.first { $0.id == "backup" }!
         unusual.arguments = ["one\nargument", "ends", #"\e"#, ""]
         unusual.environment = ["MULTILINE": "one\r\ntwo=three\\", "MODE": "original"]

@@ -45,6 +45,10 @@ private enum TaskEditorText {
     }
 }
 
+private final class TaskEditorFormView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 /// Add / edit form. Shows exactly what will run, as whom, where, with which PATH, before saving.
 @MainActor
 final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextViewDelegate {
@@ -78,6 +82,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     let preview = TaskEditorController.textView()
     let errors = NSTextField(wrappingLabelWithString: "")
     private let saveButton = PointerButton(title: "", target: nil, action: nil)
+    private var contentHeightLimit: NSLayoutConstraint!
     private var executableRow: NSGridRow!
     private var argumentsRow: NSGridRow!
     private var scriptRow: NSGridRow!
@@ -254,21 +259,52 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         saveButton.keyEquivalent = "\r"
         let buttons = NSStackView(views: [cancel, saveButton])
         let root = UIBackgroundView()
-        for child in [grid, buttons] as [NSView] {
-            child.translatesAutoresizingMaskIntoConstraints = false
-            root.addSubview(child)
-        }
+        let form = TaskEditorFormView()
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.documentView = form
+        let clip = scroll.contentView
+        form.addSubview(grid)
+        root.addSubview(scroll)
+        root.addSubview(buttons)
+        for child in [grid, form, scroll, buttons] as [NSView] { child.translatesAutoresizingMaskIntoConstraints = false }
+
+        let naturalHeight = scroll.heightAnchor.constraint(equalTo: form.heightAnchor)
+        naturalHeight.priority = .defaultLow
+        contentHeightLimit = root.heightAnchor.constraint(lessThanOrEqualToConstant: 0)
         NSLayoutConstraint.activate([
-            grid.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
-            grid.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            grid.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -16),
-            buttons.topAnchor.constraint(equalTo: grid.bottomAnchor, constant: 12),
+            grid.topAnchor.constraint(equalTo: form.topAnchor, constant: 16),
+            grid.leadingAnchor.constraint(equalTo: form.leadingAnchor, constant: 16),
+            grid.trailingAnchor.constraint(lessThanOrEqualTo: form.trailingAnchor, constant: -16),
+            grid.bottomAnchor.constraint(equalTo: form.bottomAnchor),
+            form.topAnchor.constraint(equalTo: clip.topAnchor),
+            form.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            form.widthAnchor.constraint(equalTo: clip.widthAnchor),
+            scroll.topAnchor.constraint(equalTo: root.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            naturalHeight,
+            buttons.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 12),
             buttons.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
             buttons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
             root.widthAnchor.constraint(equalToConstant: 540)
         ])
         view = root
         loadForm()
+    }
+
+    func constrainHeight(to height: CGFloat) {
+        _ = view
+        contentHeightLimit.constant = height
+        contentHeightLimit.isActive = true
+    }
+
+    private func showError(_ message: String) {
+        errors.stringValue = message
+        view.layoutSubtreeIfNeeded()
+        errors.scrollToVisible(errors.bounds)
     }
 
     private func loadForm() {
@@ -450,7 +486,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         guard problems.isEmpty else {
             let examples = Array(problems.prefix(3))
             let heading = problems.count > examples.count ? ["\(problems.count) problems. First \(examples.count) shown."] : []
-            errors.stringValue = (heading + examples).joined(separator: "\n")
+            showError((heading + examples).joined(separator: "\n"))
             return
         }
         do {
@@ -459,9 +495,9 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         } catch TaskScheduler.EditError.commandConflict(let latest) {
             task = latest
             loadForm()
-            errors.stringValue = TaskScheduler.EditError.commandConflict(latest).localizedDescription
+            showError(TaskScheduler.EditError.commandConflict(latest).localizedDescription)
         } catch {
-            errors.stringValue = error.localizedDescription
+            showError(error.localizedDescription)
         }
     }
 }
@@ -481,9 +517,30 @@ final class TaskEditorWindow: NSObject, NSWindowDelegate {
         window.level = .floating
         controller.onClose = { [weak self] in self?.window?.close() }
         self.window = window
-        window.center()
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        if let screen { Self.fit(window, within: screen.visibleFrame, centered: true) }
+        else { window.center() }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+    }
+
+    static func fit(_ window: NSWindow, within visibleFrame: NSRect, centered: Bool) {
+        guard let controller = window.contentViewController as? TaskEditorController else { return }
+        let maximum = window.contentRect(forFrameRect: visibleFrame).height
+        controller.constrainHeight(to: maximum)
+        let content = controller.view.fittingSize
+        let oldFrame = window.frame
+        let size = window.frameRect(forContentRect: NSRect(origin: .zero, size: content)).size
+        let x = centered ? visibleFrame.midX - size.width / 2 : oldFrame.minX
+        let y = centered ? visibleFrame.midY - size.height / 2 : oldFrame.maxY - size.height
+        let origin = NSPoint(x: max(visibleFrame.minX, min(x, visibleFrame.maxX - size.width)),
+                             y: max(visibleFrame.minY, min(y, visibleFrame.maxY - size.height)))
+        window.setFrame(NSRect(origin: origin, size: size), display: false)
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard let window, let screen = window.screen else { return }
+        Self.fit(window, within: screen.visibleFrame, centered: false)
     }
 
     func windowWillClose(_ notification: Notification) { window = nil }
