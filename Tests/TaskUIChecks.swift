@@ -37,12 +37,12 @@ enum TaskUIChecks {
     }
 
     @MainActor
-    private static func waitUntil(_ condition: () async -> Bool) async throws {
-        for _ in 0..<200 {
+    private static func waitUntil(attempts: Int = 200, _ condition: () async -> Bool) async throws {
+        for _ in 0..<attempts {
             if await condition() { return }
             try await Task.sleep(for: .milliseconds(10))
         }
-        preconditionFailure("Timed out waiting for the task preview")
+        preconditionFailure("Timed out waiting for the task UI")
     }
 
     @MainActor
@@ -71,6 +71,39 @@ enum TaskUIChecks {
     }
 
     @MainActor
+    private static func checkTaskDateRefresh(in directory: URL) async throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let fixtureNow = utc.date(from: DateComponents(year: 2027, month: 1, day: 6, hour: 13))!
+        var displayNow = fixtureNow
+        let sleep = SleepControl(run: { _, _ in .init(status: 0, output: "") })
+        let list = ProcessListController(captureSnapshot: { _ in .empty }, sleepControl: sleep,
+            sampleSystem: { .init(cpuPercent: nil, memoryBytes: nil, freeDiskBytes: nil, uptime: 0) },
+            taskDateContext: { .init(now: displayNow, calendar: utc) })
+        list.scheduler = try UITaskFixtures.scheduler(in: directory, now: fixtureNow)
+        list.scheduler?.calendar = { utc }
+        list.selectTab(ProcessListController.tasksTab)
+        list.startUpdating()
+        defer { list.stopUpdating() }
+
+        func reportTitle() -> String {
+            let index = list.rows.firstIndex {
+                if case .task(let model, _) = $0 { return model.task.id == "report" }
+                return false
+            }!
+            return (list.tableView(list.table, viewFor: nil, row: index) as! TaskCell).titleLabel.stringValue
+        }
+
+        precondition(reportTitle().contains("next tomorrow "), "The next run begins on the following calendar day")
+        displayNow = utc.startOfDay(for: utc.date(byAdding: .day, value: 1, to: fixtureNow)!)
+        try await waitUntil(attempts: 500) { !reportTitle().contains("next tomorrow ") }
+        displayNow = fixtureNow
+        list.refreshNow()
+        precondition(reportTitle().contains("next tomorrow "), "Explicit Refresh updates Tasks date labels synchronously")
+        print("PASS: a visible Tasks tab refreshes relative dates at rollover and on Refresh")
+    }
+
+    @MainActor
     static func main() async throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
@@ -79,6 +112,7 @@ enum TaskUIChecks {
         try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-task-ui-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
+        try await checkTaskDateRefresh(in: root.appendingPathComponent("date-refresh"))
 
         func cache(_ view: NSView, name: String) throws {
             guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { fatalError("No bitmap") }

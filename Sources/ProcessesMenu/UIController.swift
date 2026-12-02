@@ -131,6 +131,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private let editorWindow = TaskEditorWindow()
     private var expandedTask: String?
     private let taskPreview = TaskPreviewResolver()
+    private let taskDateContext: () -> TaskRowModel.DateContext
+    private var renderedTaskDates: TaskRowModel.DateContext?
     private var fullTaskHistory = false
     private var taskTicker: Timer?
     private var completedTaskTails: [String: (runID: String, path: String, lines: [String])] = [:]
@@ -190,13 +192,15 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         }, sleepControl: SleepControl = SleepControl(), setIdleSleepAssertion: ((Bool) throws -> Void)? = nil,
         sleepVerificationInterval: TimeInterval = 60,
         stopProcessTree: @escaping @Sendable ([ProcessEntry]) async -> StopResult = { await ProcessService.stop($0) },
-        sampleSystem: @escaping @Sendable () async -> SystemInformation = { await SystemInformation.read() }) {
+        sampleSystem: @escaping @Sendable () async -> SystemInformation = { await SystemInformation.read() },
+        taskDateContext: @escaping () -> TaskRowModel.DateContext = { .init() }) {
         self.captureSnapshot = captureSnapshot
         self.sleepControl = sleepControl
         self.setIdleSleepAssertion = setIdleSleepAssertion ?? IdleSleepAssertion().setEnabled
         self.sleepVerificationInterval = sleepVerificationInterval
         self.stopProcessTree = stopProcessTree
         self.sampleSystem = sampleSystem
+        self.taskDateContext = taskDateContext
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -439,7 +443,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         showCachedRows()
         refreshSleepState()
         scheduleRefresh(every: 3, tolerance: 0.3)
-        refreshNow()
+        refreshSystemInformation()
+        requestProcessRefresh()
         view.window?.makeFirstResponder(search)
     }
 
@@ -471,6 +476,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         let refreshTimer = Timer(timeInterval: seconds, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.refreshTaskDatesIfNeeded()
                 self.refreshSystemInformation()
                 self.refreshIfNeeded()
             }
@@ -481,6 +487,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     @objc func refreshNow() {
+        if panelIsOpenForTasks { rebuildRows() }
         refreshSystemInformation()
         requestProcessRefresh()
     }
@@ -603,7 +610,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         session.processes.filter { $0.depth == 0 && matches($0.entry, query: query, project: session.projectPath + " " + session.kind.displayName) }
     }
 
-    private func rebuildRows() {
+    private func rebuildRows(taskDates: TaskRowModel.DateContext? = nil) {
         guard panelIsOpen else { return }
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let showsProcesses = !panelIsOpenForTasks
@@ -638,7 +645,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             }
         }
         if panelIsOpenForTasks {
-            appendTaskRows(query: query, rows: &nextRows)
+            let dates = taskDates ?? taskDateContext()
+            renderedTaskDates = dates
+            appendTaskRows(query: query, dateContext: dates, rows: &nextRows)
         } else if loadingProcesses {
             nextRows.append(.message("Loading processes…"))
         } else if tabs.selectedSegment == 1 {
@@ -983,7 +992,13 @@ func uiProcessCount(_ count: Int) -> String {
 // MARK: Background tasks tab
 
 extension ProcessListController {
-    private func appendTaskRows(query: String, rows: inout [ProcessRow]) {
+    private func refreshTaskDatesIfNeeded() {
+        guard panelIsOpenForTasks else { return }
+        let dates = taskDateContext()
+        if dates != renderedTaskDates { rebuildRows(taskDates: dates) }
+    }
+
+    private func appendTaskRows(query: String, dateContext: TaskRowModel.DateContext, rows: inout [ProcessRow]) {
         guard let scheduler else {
             taskPreview.cancelPendingLookup()
             rows.append(.message("Background tasks are not available"))
@@ -1016,7 +1031,6 @@ extension ProcessListController {
         } else if tasks.isEmpty && !query.isEmpty {
             rows.append(.message("No results found"))
         }
-        let dateContext = TaskRowModel.DateContext()
         let expandedDefinition = tasks.first { $0.id == expandedTask }
         let command = taskPreview.command(for: expandedDefinition) { [weak self] in self?.tasksDidChange() }
         for task in tasks {

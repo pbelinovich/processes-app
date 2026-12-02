@@ -130,16 +130,24 @@ struct TaskRowModel: Equatable {
 }
 
 enum TaskFormat {
-    static func when(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
-        let time = DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .short)
-        if calendar.isDate(date, inSameDayAs: now) { return time }
-        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: tomorrow) { return "tomorrow " + time }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) { return "yesterday " + time }
+    static func when(_ date: Date, in context: TaskRowModel.DateContext) -> String {
+        let calendar = context.calendar
+        let day = calendar.startOfDay(for: date)
+        let days = calendar.dateComponents([.day], from: context.day, to: day).day
         let formatter = DateFormatter()
-        formatter.locale = .current
-        let distance = abs(date.timeIntervalSince(now))
-        formatter.setLocalizedDateFormatFromTemplate(distance < 6 * 86_400 ? "EEE" : "MMMd")
-        return formatter.string(from: date) + " " + time
+        formatter.locale = context.locale
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.timeStyle = .short
+        let time = formatter.string(from: date)
+        switch days {
+        case 0: return time
+        case 1: return "tomorrow " + time
+        case -1: return "yesterday " + time
+        default:
+            formatter.setLocalizedDateFormatFromTemplate(abs(days ?? 6) < 6 ? "EEE" : "MMMd")
+            return formatter.string(from: date) + " " + time
+        }
     }
 
     static func duration(_ seconds: TimeInterval) -> String {
@@ -167,13 +175,13 @@ enum TaskFormat {
         }
     }
 
-    static func label(_ status: TaskDisplayStatus, now: Date = Date()) -> String {
+    static func label(_ status: TaskDisplayStatus, now: Date, dates: TaskRowModel.DateContext) -> String {
         switch status {
         case .disabled: "Disabled"
         case .waiting: "Waiting"
         case .waitingForNetwork: "Waiting for network"
         case .running(let since): "Running · " + duration(now.timeIntervalSince(since))
-        case .finished(let record): record.resultLabel + " · " + when(record.startedAt, now: now)
+        case .finished(let record): record.resultLabel + " · " + when(record.startedAt, in: dates)
         }
     }
 
@@ -235,10 +243,10 @@ final class TaskCell: HoverCell {
             .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
             .foregroundColor: task.enabled ? NSColor.labelColor : NSColor.secondaryLabelColor])
         var detail = " · " + task.schedule.summary
-        if let next = model.nextRun { detail += " · next " + TaskFormat.when(next, now: now) }
+        if let next = model.nextRun { detail += " · next " + TaskFormat.when(next, in: model.dateContext) }
         text.append(NSAttributedString(string: detail, attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
         titleLabel.attributedStringValue = text
-        setStatusText(TaskFormat.label(model.status, now: now), for: model)
+        setStatusText(TaskFormat.label(model.status, now: now, dates: model.dateContext), for: model)
         statusLabel.textColor = {
             if case .finished(let record) = model.status, record.status.isFailure { return .systemRed }
             if case .running = model.status { return .systemBlue }
@@ -253,7 +261,7 @@ final class TaskCell: HoverCell {
 
     func updateElapsedTime(_ model: TaskRowModel, now: Date) {
         guard case .running = model.status else { return }
-        let text = TaskFormat.label(model.status, now: now)
+        let text = TaskFormat.label(model.status, now: now, dates: model.dateContext)
         guard statusLabel.stringValue != text else { return }
         let previousWidth = statusLabel.intrinsicContentSize.width
         setStatusText(text, for: model)
@@ -312,17 +320,17 @@ final class TaskDetailsCell: NSTableCellView {
 
     static let mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
 
-    static func fieldValues(_ model: TaskRowModel, now: Date = Date()) -> [(String, String, Bool)] {
+    static func fieldValues(_ model: TaskRowModel) -> [(String, String, Bool)] {
         let task = model.task
         var values: [(String, String, Bool)] = [
             ("Command", model.commandText + (task.mode == .shell ? "   (via zsh)" : ""), true),
             ("Folder", task.workingDirectory, false),
             ("Schedule", task.schedule.summary + (task.needsNetwork ? " · needs network" : "") + " · timeout \(task.timeoutMinutes) min"
                 + (task.catchUpLimitHours.map { " · catch up within \($0) h" } ?? ""), false),
-            ("Next run", model.nextRun.map { TaskFormat.when($0, now: now) } ?? (task.enabled ? "—" : "Disabled"), false)
+            ("Next run", model.nextRun.map { TaskFormat.when($0, in: model.dateContext) } ?? (task.enabled ? "—" : "Disabled"), false)
         ]
         if let last = model.lastAttempt {
-            values.append(("Last run", "\(TaskFormat.when(last.startedAt, now: now)) · \(TaskFormat.duration(last.duration)) · \(last.resultLabel)"
+            values.append(("Last run", "\(TaskFormat.when(last.startedAt, in: model.dateContext)) · \(TaskFormat.duration(last.duration)) · \(last.resultLabel)"
                 + (last.summary.map { " · " + $0 } ?? ""), false))
         }
         return values
@@ -406,7 +414,7 @@ final class TaskDetailsCell: NSTableCellView {
             for record in visible {
                 let row = NSTextField(labelWithString: "")
                 let text = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: TaskFormat.color(record.status), .font: NSFont.systemFont(ofSize: 9)])
-                let started = TaskFormat.when(record.startedAt)
+                let started = TaskFormat.when(record.startedAt, in: model.dateContext)
                 let code = record.exitCode.map { "exit \($0)" } ?? record.signal.map { "signal \($0)" } ?? "—"
                 let line = "\(record.resultLabel)  ·  \(started)  ·  \(record.status == .skipped ? "—" : TaskFormat.duration(record.duration))  ·  \(code)"
                     + (record.trigger == .catchUp ? "  ·  catch-up" : record.trigger == .manual ? "  ·  manual" : "")
