@@ -25,12 +25,13 @@ enum ProcessServiceChecks {
         precondition(own.parentPID == getppid())
         precondition(own.processGroup == getpgrp())
         precondition(!own.command.isEmpty)
+        precondition(own.argv == CommandLine.arguments)
         precondition(own.workingDirectory == FileManager.default.currentDirectoryPath)
         expectFailure { try ProcessService.terminate(own) }
 
         let attributionEntries = ProcessService.attributionEntries()
         let compactOwn = attributionEntries.first { $0.pid == own.pid }
-        precondition(compactOwn?.command == own.command && compactOwn?.parentPID == own.parentPID)
+        precondition(compactOwn?.command == own.command && compactOwn?.argv == own.argv && compactOwn?.parentPID == own.parentPID)
         precondition(attributionEntries.allSatisfy {
             $0.uid == getuid() && $0.residentBytes == nil && $0.workingDirectory.isEmpty && $0.owner.isEmpty
         })
@@ -78,8 +79,56 @@ enum ProcessServiceChecks {
         checkMessagingSocketParser()
         checkIncompleteArguments()
         checkEmptyArgvZero()
+        checkStructuredArgv()
+        checkStopOrder()
+        try checkExitedIdentity()
         try await checkMarkersAndStopping()
         print("PASS: RSS, parent PID, PGID, command, cwd, TCP listener, whitelist parser, self/stale identity protection, inherited marker, child-first tree stop, TERM-to-KILL escalation")
+    }
+
+    static func checkStopOrder() {
+        let root: pid_t = 160_000
+        func node(_ pid: pid_t, parent: pid_t, microseconds: UInt64 = 1) -> ProcessEntry {
+            ProcessEntry(pid: pid, name: "fixture", owner: "synthetic", uid: getuid(), startedSeconds: 1,
+                         startedMicroseconds: microseconds, parentPID: parent)
+        }
+        let chain = (root..<(root + 6_000)).map { node($0, parent: $0 - 1) }
+        precondition(ProcessService.stopOrder(chain).map(\.pid) == Array(chain.reversed().map(\.pid)))
+        let cycle = [node(10, parent: 11), node(11, parent: 12), node(12, parent: 10),
+                     node(13, parent: 10), node(14, parent: 0), node(9, parent: 13)]
+        precondition(ProcessService.stopOrder(cycle + [cycle[0]]).map(\.pid) == [9, 13, 12, 11, 10, 14])
+        let invalidEdge = [node(14, parent: 0, microseconds: 2), node(13, parent: 14)]
+        precondition(ProcessService.stopOrder(invalidEdge).map(\.pid) == [14, 13])
+        print("PASS: child-first stop order for a 6,000-process chain, PID ties, cycles and invalid birth edges")
+    }
+
+    static func checkExitedIdentity() throws {
+        let executable = "/bin/sh"
+        let argv = ([executable, "-c", "kill -STOP $$"] as [String]).map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+        var child: pid_t = 0
+        precondition(posix_spawn(&child, executable, nil, nil, argv, [nil]) == 0)
+        var status: Int32 = 0
+        var waited: pid_t
+        repeat { waited = waitpid(child, &status, WUNTRACED) } while waited < 0 && errno == EINTR
+        precondition(waited == child)
+        let info = ProcessService.details(child)!
+        let entry = ProcessEntry(pid: child, name: "sh", owner: "synthetic", uid: info.pbi_uid,
+                                 startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec)
+        defer {
+            kill(child, SIGKILL)
+            while waitpid(child, nil, 0) < 0 && errno == EINTR {}
+        }
+        try ProcessService.terminate(entry, force: true)
+        var exited = siginfo_t()
+        var result: Int32
+        repeat { result = waitid(P_PID, id_t(child), &exited, WEXITED | WNOWAIT) } while result != 0 && errno == EINTR
+        precondition(result == 0 && exited.si_status == SIGKILL)
+        do {
+            try ProcessService.terminate(entry)
+            fatalError("An exited birth cannot be signaled")
+        } catch ProcessService.Failure.gone {}
+        print("PASS: an exited, unreaped child is rejected by the signal API")
     }
 
     static func checkPortProbeDeadline() async throws {
@@ -259,6 +308,22 @@ enum ProcessServiceChecks {
         precondition((Attribution.executable(parsed.command) as NSString).lastPathComponent == (executable as NSString).lastPathComponent)
         precondition(!parsed.command.contains("UNRELATED") && parsed.marker?.sessionID == "empty-argv-fixture")
         print("PASS: empty argv[0] uses the saved executable path and keeps environment entries out of the command")
+    }
+
+    static func checkStructuredArgv() {
+        let paths = ["/fixture/name\"quoted", "/fixture/space and 'quote", "/fixture/back\\slash",
+                     "/fixture/with \"quote\" and \\slash/codex"]
+        for path in paths {
+            let args = [path, "synthetic-position", "", "another argument"]
+            let parsed = parseFixture(Int32(args.count), path: path, contents: args.joined(separator: "\0") + "\0\0")
+            let process = ProcessEntry(pid: 155_000, name: "fixture", owner: "synthetic", uid: getuid(),
+                                       startedSeconds: 1, startedMicroseconds: 0, command: parsed.command, argv: parsed.argv)
+            precondition(parsed.argv == args && Attribution.executable(process) == path)
+            precondition(process.displayName == (path as NSString).lastPathComponent)
+            precondition(parsed.command.contains("synthetic-position \"\" \"another argument\""))
+            precondition(Attribution.agentKind(process) == (path.hasSuffix("/codex") ? .codex : nil))
+        }
+        print("PASS: argv preserves literal executable punctuation and token boundaries for labels and recognition")
     }
 
     static func checkMessagingSocketParser() {

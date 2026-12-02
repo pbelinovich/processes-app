@@ -21,10 +21,13 @@ enum AttributionChecks {
         checkDisplayNames()
         checkNoiseAndApplicationExclusion()
         checkDetachedHosts()
+        checkRecentDetachedCodex()
         try checkSessionFileCache()
         try checkCachedRolloutReplacement()
+        try checkCodexIndexLifetime()
         try checkArchiveMissBackoff()
         checkDeepAttributionAndGroupOrder()
+        checkParentBirths()
         checkBadgeCaptureParity()
         let liveClaude = Attribution.build(from: [
             entry(100, "claude"),
@@ -88,10 +91,27 @@ enum AttributionChecks {
         let shared = ambientPool.liveSessions.first { $0.state == .host }
         precondition(shared?.agentPID == ambientDaemon.pid && shared?.sessionID == nil)
         precondition(Set(shared?.processes.flatMap(\.tree).map(\.pid) ?? []) == [302, 303])
-        let ambientWithThread = Attribution.build(from: [ambientDaemon, daemonTree[1], pool],
-            now: now, sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))])
-        precondition(ambientWithThread.leftoverSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid) == [301])
-        precondition(ambientWithThread.liveSessions.first?.processes.map(\.id) == [302])
+        let separateThread = AgentMarker(kind: .codex, sessionID: "separate-thread")
+        var inheritedPool = pool
+        inheritedPool.agentMarker = codex
+        var ownedServer = daemonTree[1]
+        ownedServer.agentMarker = separateThread
+        let ambientInputs = [ambientDaemon, daemonTree[1], inheritedPool,
+                             entry(306, "worker", parent: inheritedPool.pid)]
+        let oldFiles = [codex: Attribution.SessionFile(modifiedAt: now.addingTimeInterval(-1_200)),
+                        separateThread: Attribution.SessionFile(modifiedAt: now.addingTimeInterval(-1_200))]
+        let ambiguous = Attribution.build(from: ambientInputs, now: now, sessionFiles: oldFiles)
+        precondition(ambiguous.leftoverCount == 0 && ambiguous.liveSessions.first?.state == .host)
+        precondition(Set(ambiguous.liveSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid)) == [301, 302, 306])
+        precondition(Attribution.badgeSnapshot(from: ambientInputs, now: now, sessionFiles: oldFiles).leftoverCount == 0)
+        let distinct = Attribution.build(from: [ambientDaemon, ownedServer, inheritedPool], now: now, sessionFiles: oldFiles)
+        precondition(distinct.leftoverSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid) == [301])
+        precondition(distinct.liveSessions.first?.processes.map(\.id) == [302])
+        let nestedCLI = entry(307, "codex", parent: ambientDaemon.pid)
+        let cliWorker = entry(308, "node", parent: nestedCLI.pid, marker: codex, ports: ["8081"])
+        let ownCLI = Attribution.build(from: ambientInputs + [nestedCLI, cliWorker], now: now, sessionFiles: oldFiles)
+        precondition(ownCLI.liveSessions.first(where: { $0.agentPID == nestedCLI.pid })?.sessionID == codex.sessionID)
+        precondition(ownCLI.liveSessions.first(where: { $0.agentPID == ambientDaemon.pid })?.state == .host)
         let idleDaemon = Attribution.build(from: [daemonTree[0]], now: now)
         precondition(idleDaemon.liveSessions.isEmpty && idleDaemon.leftoverSessions.isEmpty, "A daemon without tasks is not a session row")
         let noAgent = Attribution.build(from: Array(daemonTree.dropFirst()), now: now,
@@ -113,6 +133,9 @@ enum AttributionChecks {
         precondition(Attribution.role(entry(605, "node", command: "\"npm exec @playwright/mcp --browser chrome\"")) == .mcp)
         precondition(Attribution.role(entry(606, "zsh", command: "zsh -c \"echo inspecting @playwright/mcp\"")) == .helper)
         precondition(!Attribution.isCodexDaemon(entry(604, "codex", command: "codex exec inspect /app-server-daemon/log")))
+        let inline = "zsh -c " + String(repeating: "codex /app-server-daemon/bin/codex chrome ", count: 4_096)
+        let inlineShell = entry(607, "zsh", command: inline)
+        precondition(Attribution.executable(inline) == "zsh" && Attribution.agentKind(inlineShell) == nil)
         precondition(Attribution.role(entry(601, "firefox", command: "/cache/ms-playwright/firefox/firefox")) == .browser)
         precondition(Attribution.role(entry(602, "MiniBrowser", command: "/cache/ms-playwright/webkit/pw_run.sh")) == .browser)
 
@@ -239,20 +262,32 @@ enum AttributionChecks {
         ]
         precondition(Attribution.grouped(cycle).first?.id == 130_002)
         precondition(Attribution.build(from: cycle, now: now).leftoverSessions.first?.processes.first?.id == 130_001)
-        // The original cutoff compares every ancestor's birth with the process being attributed.
-        let newerAgent = entry(140_000, "codex", started: 5)
-        let olderBridge = entry(140_001, "sh", parent: newerAgent.pid, started: 2)
-        let newerWorker = entry(140_002, "worker", parent: olderBridge.pid, marker: codex, started: 6)
-        let olderWorker = entry(140_003, "worker", parent: olderBridge.pid, marker: claude, started: 4)
-        let mixedAges = [newerAgent, olderBridge, newerWorker, olderWorker]
+        print("PASS: deep iterative ancestry and grouping, preserved subtree order and equal-rank wrapper choices")
+    }
+
+    static func checkParentBirths() {
+        // A parent PID recycled in the same second cannot own the older child or its descendants.
+        let newerAgent = entry(140_000, "codex", started: 5, microseconds: 500)
+        let olderBridge = entry(140_001, "sh", parent: newerAgent.pid, started: 5, microseconds: 200)
+        let bridged = entry(140_002, "worker", parent: olderBridge.pid, marker: codex, started: 5, microseconds: 600)
+        let direct = entry(140_003, "worker", parent: newerAgent.pid, started: 5, microseconds: 500)
+        let mixedAges = [newerAgent, olderBridge, bridged, direct]
         let ageCutoff = Attribution.build(from: mixedAges, now: now)
-        precondition(ageCutoff.liveSessions.first?.sessionID == codex.sessionID)
-        precondition(ageCutoff.leftoverSessions.first?.sessionID == claude.sessionID)
-        let resolved = ProcessService.resolvingMarkers(mixedAges, candidates: [
-            newerWorker.pid: [claude, codex], olderWorker.pid: [claude, codex]
-        ])
-        precondition(resolved[2].agentMarker == codex && resolved[3].agentMarker == claude)
-        print("PASS: deep iterative ancestry and grouping, preserved subtree order, equal-rank wrapper choices and ancestor birth cutoffs")
+        precondition(ageCutoff.liveSessions.first?.processes.map(\.id) == [direct.pid])
+        precondition(ageCutoff.leftoverSessions.first?.processes.map(\.id) == [bridged.pid])
+        let defaultClaude = entry(140_004, "worker", parent: olderBridge.pid,
+                                  marker: claude, started: 5, microseconds: 600)
+        let ambiguous = ProcessService.resolvingMarkers([newerAgent, olderBridge, defaultClaude, direct],
+            candidates: [defaultClaude.pid: [claude, codex], direct.pid: [claude, codex]])
+        precondition(ambiguous[2].agentMarker == claude && ambiguous[3].agentMarker == codex)
+
+        let replacement = entry(140_010, "node", marker: codex, ports: ["8000"], started: 5, microseconds: 500)
+        let staleChild = entry(140_011, "worker", parent: replacement.pid, marker: codex, started: 5, microseconds: 200)
+        let realChild = entry(140_012, "worker", parent: replacement.pid, marker: codex, started: 5, microseconds: 700)
+        let groups = Attribution.grouped([replacement, staleChild, realChild])
+        precondition(groups.map(\.id) == [replacement.pid, staleChild.pid])
+        precondition(groups[0].tree.map(\.pid) == [replacement.pid, realChild.pid])
+        print("PASS: both birth fields validate each parent edge, including attribution, marker resolution and stop groups")
     }
 
     static func checkSessionFileCache() throws {
@@ -333,6 +368,34 @@ enum AttributionChecks {
         precondition(files(after: 60)[codex]?.modifiedAt == now,
                      "Periodic rediscovery must include markers with an existing cached file")
         print("PASS: a warmed rollout cache excludes uncertain threads and discovers a newer file for a positive hit")
+    }
+
+    static func checkCodexIndexLifetime() throws {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: home) }
+        let archive = home.appendingPathComponent(".codex/sessions/2026/12/01", isDirectory: true)
+        try manager.createDirectory(at: archive, withIntermediateDirectories: true)
+        let old = archive.appendingPathComponent("rollout-old-\(codex.sessionID).jsonl")
+        try Data().write(to: old)
+        let oldTime = now.addingTimeInterval(-1_200)
+        try manager.setAttributes([.modificationDate: oldTime], ofItemAtPath: old.path)
+        let start = ContinuousClock.now
+        let codexWorker = entry(152_001, "worker", marker: codex)
+        let claudeWorker = entry(152_002, "worker", marker: claude)
+        let cache = Attribution.SessionFileCache(home: home)
+        func files(_ offset: Int, _ processes: [ProcessEntry]) -> [AgentMarker: Attribution.SessionFile] {
+            cache.files(for: processes, now: start.advanced(by: .seconds(offset)), wallTime: now)
+        }
+        precondition(files(0, [codexWorker])[codex]?.modifiedAt == oldTime)
+        precondition(files(60, [codexWorker])[codex]?.modifiedAt == oldTime)
+        precondition(files(61, [claudeWorker]).isEmpty)
+        let new = archive.appendingPathComponent("rollout-new-\(codex.sessionID).jsonl")
+        try manager.moveItem(at: old, to: new)
+        try manager.setAttributes([.modificationDate: now], ofItemAtPath: new.path)
+        precondition(files(62, [codexWorker])[codex]?.modifiedAt == now,
+                     "A new Codex capture must discover the current archive after all Codex interest was dropped")
+        print("PASS: unchanged Codex directory index retains its hit and is discarded when Codex interest ends")
     }
 
     static func checkArchiveMissBackoff() throws {
@@ -445,7 +508,7 @@ enum AttributionChecks {
         precondition(ended.leftoverSessions[0].processes.contains { $0.id == 1_002 })
         precondition(ended.leftoverSessions[0].processes.contains { $0.id == 1_004 })
         var idleTree = tree.map { entry -> ProcessEntry in var changed = entry; changed.agentMarker = codex; return changed }
-        idleTree[0] = entry(1_000, "codex", command: "/home/app-server-daemon/bin/codex", marker: codex)
+        idleTree[0] = entry(1_000, "codex", command: "/home/app-server-daemon/bin/codex")
         let idle = Attribution.build(from: idleTree, now: now, sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))])
         precondition(idle.leftoverSessions[0].state == .idle(seconds: 1_200))
         precondition(idle.leftoverSessions[0].processes.contains { $0.id == 1_001 })
@@ -459,6 +522,25 @@ enum AttributionChecks {
         let root = Attribution.build(from: [entry(1_200, "server", marker: claude, cwd: "/")], now: now)
         precondition(root.leftoverSessions[0].projectPath.isEmpty && root.leftoverSessions[0].projectName == "—")
         print("PASS: 20-second active noise boundary, server/browser/MCP exemptions, wrapper stop tree, ended/idle preservation, own/app-copy exclusion, root project normalization")
+    }
+
+    static func checkRecentDetachedCodex() {
+        let daemon = entry(2_300, "codex", command: "/home/app-server-daemon/bin/codex")
+        let worker = entry(2_301, "node", marker: codex, ports: ["8080"])
+        let fresh = [codex: Attribution.SessionFile(modifiedAt: now.addingTimeInterval(-30))]
+        let old = [codex: Attribution.SessionFile(modifiedAt: now.addingTimeInterval(-601))]
+        let inputs = [daemon, worker]
+        let snapshot = Attribution.build(from: inputs, now: now, sessionFiles: fresh)
+        precondition(snapshot.liveSessions.first?.processes.map(\.id) == [worker.pid])
+        precondition(snapshot.liveSessions.first?.agentPID == nil && snapshot.leftoverCount == 0)
+        precondition(Attribution.badgeSnapshot(from: inputs, now: now, sessionFiles: fresh).leftoverCount == 0)
+        precondition(Attribution.build(from: inputs, now: now, sessionFiles: old).leftoverCount == 1)
+        precondition(Attribution.build(from: [worker], now: now, sessionFiles: fresh).leftoverCount == 1)
+        let foreignDaemon = ProcessEntry(pid: daemon.pid, name: daemon.name, owner: "synthetic",
+                                         uid: getuid() + 1, startedSeconds: daemon.startedSeconds,
+                                         startedMicroseconds: 0, command: daemon.command)
+        precondition(Attribution.build(from: [foreignDaemon, worker], now: now, sessionFiles: fresh).leftoverCount == 1)
+        print("PASS: recent detached Codex workers stay outside bulk stop while a same-owner daemon is live")
     }
 
     static func checkDetachedHosts() {

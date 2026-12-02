@@ -41,14 +41,14 @@ enum ProcessService {
         }
         guard hasLeader, let after = details(leader), isLeader(after) else { return [] }
 
-        let children = Dictionary(grouping: entries.values, by: \.parentPID)
+        let children = ProcessAncestry(entries).children
         var tree = entries.values.filter { $0.processGroup == leader || $0.pid == leader }
         var seen = Set(tree.map(\.pid))
         var index = 0
         while index < tree.count {
             let parent = tree[index].pid
             index += 1
-            for child in children[parent] ?? [] where seen.insert(child.pid).inserted { tree.append(child) }
+            for child in children[parent] ?? [] where seen.insert(child).inserted { tree.append(entries[child]!) }
         }
         return tree
     }
@@ -59,6 +59,8 @@ enum ProcessService {
 
     private static func capture(includeDetails: Bool) -> [ProcessEntry] {
         let uid = getuid()
+        var beforePorts = timeval()
+        let hasPortTime = gettimeofday(&beforePorts, nil) == 0
         let ports = listeningPorts()
         let pids = processIDs()
         guard !pids.isEmpty else { return [] }
@@ -66,14 +68,35 @@ enum ProcessService {
         var argumentBuffer = [UInt8](repeating: 0, count: argumentBufferCapacity())
         var markerCandidates: [pid_t: [AgentMarker]] = [:]
         let entries = pids.compactMap { pid -> ProcessEntry? in
-            guard pid > 0, var info = details(pid), includeDetails || info.pbi_uid == uid else { return nil }
+            guard pid > 0 else { return nil }
+            var info: proc_bsdinfo
+            var residentBytes: UInt64?
+            var combined = proc_taskallinfo()
+            let combinedSize = Int32(MemoryLayout<proc_taskallinfo>.size)
+            if includeDetails, proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &combined, combinedSize) == combinedSize {
+                info = combined.pbsd
+                residentBytes = combined.ptinfo.pti_resident_size
+            } else {
+                guard let bsd = details(pid), includeDetails || bsd.pbi_uid == uid else { return nil }
+                info = bsd
+                if includeDetails {
+                    var task = proc_taskinfo()
+                    let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
+                    if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, taskSize) == taskSize {
+                        residentBytes = task.pti_resident_size
+                    }
+                }
+            }
+            let arguments = info.pbi_uid == uid ? processArguments(pid, buffer: &argumentBuffer) : .empty
+            let directory = includeDetails ? workingDirectory(pid) : ""
+            guard let current = details(pid), current.pbi_start_tvsec == info.pbi_start_tvsec,
+                  current.pbi_start_tvusec == info.pbi_start_tvusec, current.pbi_uid == info.pbi_uid else { return nil }
             let name = withUnsafePointer(to: &info.pbi_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
             }
             let fallback = withUnsafePointer(to: &info.pbi_comm) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) }
             }
-            let arguments = info.pbi_uid == uid ? processArguments(pid, buffer: &argumentBuffer) : .empty
             if !arguments.markers.isEmpty { markerCandidates[pid] = arguments.markers }
             let owner: String
             if includeDetails {
@@ -82,21 +105,16 @@ enum ProcessService {
                 }
                 owner = owners[info.pbi_uid]!
             } else { owner = "" }
-            var entry = ProcessEntry(pid: pid, name: name.isEmpty ? fallback : name,
-                                     owner: owner, uid: info.pbi_uid,
-                                     startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
-                                     parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid),
-                                     command: arguments.command, listeningPorts: ports[pid] ?? [],
-                                     agentMarker: arguments.marker, backgroundTaskRun: arguments.taskRun)
-            if includeDetails {
-                var task = proc_taskinfo()
-                let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
-                if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, taskSize) == taskSize {
-                    entry.residentBytes = task.pti_resident_size
-                }
-                entry.workingDirectory = workingDirectory(pid)
-            }
-            return entry
+            // A PID born after the listener scan began may have replaced the process lsof saw.
+            let portsMatch = hasPortTime && (info.pbi_start_tvsec, info.pbi_start_tvusec) <=
+                (UInt64(clamping: beforePorts.tv_sec), UInt64(clamping: beforePorts.tv_usec))
+            return ProcessEntry(pid: pid, name: name.isEmpty ? fallback : name, owner: owner, uid: info.pbi_uid,
+                                startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
+                                parentPID: pid_t(current.pbi_ppid), processGroup: pid_t(current.pbi_pgid),
+                                residentBytes: residentBytes, command: arguments.command,
+                                listeningPorts: portsMatch ? ports[pid] ?? [] : [],
+                                workingDirectory: directory, agentMarker: arguments.marker,
+                                backgroundTaskRun: arguments.taskRun, argv: arguments.argv)
         }
         let resolved = resolvingMarkers(entries, candidates: markerCandidates)
         guard includeDetails else { return resolved }
@@ -158,12 +176,21 @@ enum ProcessService {
     }
 
     struct Arguments {
-        let command: String
+        let argv: [String]
         let markers: [AgentMarker]
         /// PROCESSES_TASK_RUN: set on processes started by a background task of this app.
         var taskRun: String? = nil
         var marker: AgentMarker? { markers.first }
-        static let empty = Arguments(command: "", markers: [])
+        static let empty = Arguments(argv: [], markers: [])
+
+        var command: String {
+            argv.map { word in
+                guard word.isEmpty || word.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "'" || $0 == "\\" })
+                else { return word }
+                let escaped = word.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                return "\"\(escaped)\""
+            }.joined(separator: " ")
+        }
     }
 
     static func processArguments(_ pid: pid_t, capacity: Int) -> Arguments {
@@ -261,7 +288,7 @@ enum ProcessService {
                 guard end < buffer.count else { return .empty }
                 // An empty argv[0] still consumes one argument. Use the saved executable name for display.
                 let argument = index == 0 && end == offset ? decode(pathStart, pathEnd) : decode(offset, end)
-                arguments.append(argument.contains(where: { $0.isWhitespace }) ? "\"\(argument)\"" : argument)
+                arguments.append(argument)
                 offset = end + 1
             }
             var markers: [Int: AgentMarker] = [:]
@@ -301,7 +328,7 @@ enum ProcessService {
                 if marker.kind == .claude { marker.hostPID = messagingHost }
                 return marker
             }
-            return Arguments(command: arguments.joined(separator: " "), markers: ordered, taskRun: taskRun)
+            return Arguments(argv: arguments, markers: ordered, taskRun: taskRun)
         }
     }
 
@@ -400,14 +427,62 @@ enum ProcessService {
         return result.mapValues { $0.sorted { (Int($0) ?? 0) < (Int($1) ?? 0) } }
     }
 
-    static func terminate(_ process: ProcessEntry, force: Bool = false) throws {
-        guard process.canTerminate else { throw Failure.forbidden }
+    private typealias AuditSignal = @convention(c) (UnsafeMutablePointer<audit_token_t>, Int32) -> Int32
+
+    // This libproc entry point is absent on some supported macOS releases.
+    private static let signalWithAuditToken: AuditSignal? = {
+        guard let handle = dlopen(nil, RTLD_LAZY) else { return nil }
+        defer { dlclose(handle) }
+        guard let symbol = dlsym(handle, "proc_signal_with_audittoken") else { return nil }
+        return unsafeBitCast(symbol, to: AuditSignal.self)
+    }()
+
+    private static func auditToken(for pid: pid_t) -> audit_token_t? {
+        var task: mach_port_name_t = 0
+        guard task_name_for_pid(mach_task_self_, pid, &task) == KERN_SUCCESS, task != 0 else { return nil }
+        defer { mach_port_deallocate(mach_task_self_, task) }
+        var token = audit_token_t()
+        var count = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &token) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(task, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? token : nil
+    }
+
+    static func isAlive(_ process: ProcessEntry) -> Bool {
         guard let current = details(process.pid),
               current.pbi_start_tvsec == process.startedSeconds,
               current.pbi_start_tvusec == process.startedMicroseconds,
-              current.pbi_uid == process.uid else { throw Failure.gone }
-        guard kill(process.pid, force ? SIGKILL : SIGTERM) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+              current.pbi_uid == process.uid else { return false }
+        return current.pbi_status != UInt32(SZOMB)
+    }
+
+    static func terminate(_ process: ProcessEntry, force: Bool = false) throws {
+        guard process.canTerminate else { throw Failure.forbidden }
+        let signal = force ? SIGKILL : SIGTERM
+        if let signalWithAuditToken, var token = auditToken(for: process.pid) {
+            // Acquire the token first, then confirm it still names the birth the caller selected.
+            guard isAlive(process) else { throw Failure.gone }
+            var error = signalWithAuditToken(&token, signal)
+            // An exec can change the kernel token without changing the process birth.
+            if error == ESRCH, var refreshed = auditToken(for: process.pid) {
+                guard isAlive(process) else { throw Failure.gone }
+                error = signalWithAuditToken(&refreshed, signal)
+            }
+            if error == 0 { return }
+            if error != ENOSYS && error != ENOTSUP {
+                if error == ESRCH && !isAlive(process) { throw Failure.gone }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
+            }
+        }
+        // Restricted targets and older systems may offer only a numeric PID. Check it immediately before kill.
+        guard isAlive(process) else { throw Failure.gone }
+        guard Darwin.kill(process.pid, signal) == 0 else {
+            let error = errno
+            if error == ESRCH { throw Failure.gone }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
         }
     }
 

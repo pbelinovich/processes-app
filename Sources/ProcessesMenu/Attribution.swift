@@ -7,7 +7,7 @@ enum Attribution {
     private static let codexIdleAge: TimeInterval = 600
 
     static func isApplicationProcess(_ entry: ProcessEntry) -> Bool {
-        entry.pid == getpid() || (executable(entry.command) as NSString).lastPathComponent == "ProcessesMenu" ||
+        entry.pid == getpid() || (executable(entry) as NSString).lastPathComponent == "ProcessesMenu" ||
             (entry.command.isEmpty && entry.name == "ProcessesMenu")
     }
 
@@ -67,10 +67,8 @@ enum Attribution {
         let daemonPIDs = Set(liveAgents.keys.filter { isCodexDaemon(byPID[$0]!) })
         let liveAgentPIDs = Dictionary(uniqueKeysWithValues: liveAgents.keys.map { ($0, $0) })
         let nearestAgent = ancestry.nearest(liveAgentPIDs)
-        // A daemon is shared infrastructure. Only markers below it can name its threads.
-        let explicitMarkers = byPID.compactMapValues(\.agentMarker).filter { !daemonPIDs.contains($0.key) }
-        let nearestMarker = ancestry.nearest(explicitMarkers, stoppingAt: daemonPIDs)
-        let markerKinds = Set(explicitMarkers.values.map(\.kind))
+        let rawMarkers = byPID.compactMapValues(\.agentMarker).filter { !daemonPIDs.contains($0.key) }
+        let markerKinds = Set(rawMarkers.values.map(\.kind))
         var nearestAgentOfKind: [AgentKind: [pid_t: pid_t]] = [:]
         for kind in markerKinds {
             let matching = Dictionary(uniqueKeysWithValues: liveAgents.compactMap { pid, value in
@@ -78,6 +76,25 @@ enum Attribution {
             })
             nearestAgentOfKind[kind] = ancestry.nearest(matching)
         }
+        func validatedHost(_ marker: AgentMarker, for entry: ProcessEntry) -> ProcessEntry? {
+            guard let pid = marker.hostPID, pid > 1, let host = byPID[pid],
+                  liveAgents[pid] == marker.kind, host.wasBorn(noLaterThan: entry)
+            else { return nil }
+            return host
+        }
+        let ambientMarkers = daemonPIDs.reduce(into: [pid_t: AgentMarker]()) { $0[$1] = byPID[$1]?.agentMarker }
+        let nearestDaemon = ambientMarkers.isEmpty ? [:] :
+            ancestry.nearest(Dictionary(uniqueKeysWithValues: daemonPIDs.map { ($0, $0) }))
+        // An inherited ambient marker alone is not evidence that a shared daemon child belongs to a thread.
+        let explicitMarkers = rawMarkers.filter { pid, marker in
+            guard let daemon = nearestDaemon[pid], let ambient = ambientMarkers[daemon],
+                  sessionIdentity(marker) == sessionIdentity(ambient) else { return true }
+            if let host = validatedHost(marker, for: byPID[pid]!), !daemonPIDs.contains(host.pid) { return true }
+            return nearestAgentOfKind[marker.kind]?[pid].map { agent in
+                !daemonPIDs.contains(agent) && nearestDaemon[agent] == daemon
+            } ?? false
+        }
+        let nearestMarker = ancestry.nearest(explicitMarkers, stoppingAt: daemonPIDs)
         // An agent often sets its session marker only in its children's environment.
         var agentMarkers: [pid_t: Set<AgentMarker>] = [:]
         var markerAgents: [AgentMarker: ProcessEntry] = [:]
@@ -91,10 +108,8 @@ enum Attribution {
                     markerAgents[marker] = agent
                 }
             }
-            if let pid = rawMarker.hostPID, pid > 1, let host = byPID[pid],
-               agents[pid] == marker.kind, !isAgentHelper(host),
-               host.startedSeconds < entry.startedSeconds ||
-                (host.startedSeconds == entry.startedSeconds && host.startedMicroseconds <= entry.startedMicroseconds) {
+            if let host = validatedHost(rawMarker, for: entry) {
+                let pid = host.pid
                 if hostAgents[marker] == nil || pid < hostAgents[marker]!.pid { hostAgents[marker] = host }
             }
         }
@@ -147,6 +162,10 @@ enum Attribution {
                     // Exclude a live thread from bulk stopping until we have evidence it is idle.
                     state = age.map { $0 <= codexIdleAge ? .active : .idle(seconds: Int($0)) } ?? .active
                 } else { state = .active }
+            } else if identity.kind == .codex, !daemonPIDs.isEmpty, let file,
+                      now.timeIntervalSince(file.modifiedAt) <= codexIdleAge {
+                // A detached worker can belong to a live thread even after its parent exits.
+                state = .active
             } else { state = .ended }
             if badgeOnly {
                 if state != .active && state != .host {
@@ -183,7 +202,16 @@ enum Attribution {
     static func executable(_ command: String) -> String {
         let first: String
         if command.first == "\"" { first = String(command.dropFirst().prefix { $0 != "\"" }) }
-        else { first = command.split(separator: " ").first.map(String.init) ?? "" }
+        else { first = String(command.drop(while: { $0 == " " }).prefix { $0 != " " }) }
+        return launcherOrExecutable(first)
+    }
+
+    static func executable(_ entry: ProcessEntry) -> String {
+        if let argv = entry.argv { return launcherOrExecutable(argv.first ?? "") }
+        return executable(entry.command)
+    }
+
+    private static func launcherOrExecutable(_ first: String) -> String {
         // setproctitle can replace argv[0] with "npm exec … --browser chrome".
         // Its arguments must not make npm itself look like a Chrome executable.
         return ProcessDisplayName.launchers.first(where: { first.hasPrefix($0 + " ") }) ?? first
@@ -191,7 +219,7 @@ enum Attribution {
 
     static func agentKind(_ entry: ProcessEntry) -> AgentKind? {
         let name = entry.name.lowercased()
-        let basename = (executable(entry.command) as NSString).lastPathComponent.lowercased()
+        let basename = (executable(entry) as NSString).lastPathComponent.lowercased()
         let names = [name, basename]
         if names.contains("claude") || names.contains("claude-code") { return .claude }
         if names.contains("codex") || names.contains("codex-code-mode-host") { return .codex }
@@ -201,23 +229,24 @@ enum Attribution {
     }
 
     static func isAgentHelper(_ entry: ProcessEntry) -> Bool {
-        entry.name.lowercased() == "codex-code-mode-host" || (executable(entry.command) as NSString).lastPathComponent == "codex-code-mode-host"
+        entry.name.lowercased() == "codex-code-mode-host" || (executable(entry) as NSString).lastPathComponent == "codex-code-mode-host"
     }
 
     static func isCodexDaemon(_ entry: ProcessEntry) -> Bool {
-        agentKind(entry) == .codex && executable(entry.command).contains("/app-server-daemon/")
+        agentKind(entry) == .codex && executable(entry).contains("/app-server-daemon/")
     }
 
     static func role(_ entry: ProcessEntry) -> ProcessRole {
         let text = (entry.name + " " + entry.command).lowercased()
         // MCP's --browser chrome argument is not a browser executable.
-        let nameAndExecutable = (entry.name + " " + executable(entry.command)).lowercased()
+        let executable = executable(entry)
+        let nameAndExecutable = (entry.name + " " + executable).lowercased()
         if nameAndExecutable.contains("chrome") || nameAndExecutable.contains("chromium") || nameAndExecutable.contains("headless_shell") ||
             ((nameAndExecutable.contains("webkit") || nameAndExecutable.contains("firefox")) &&
              (text.contains("playwright") || text.contains("ms-playwright"))) { return .browser }
         if !entry.listeningPorts.isEmpty { return .server }
         let shellNames = ["sh", "bash", "zsh", "fish"]
-        let isShell = shellNames.contains((executable(entry.command) as NSString).lastPathComponent.lowercased()) || shellNames.contains(entry.name.lowercased())
+        let isShell = shellNames.contains((executable as NSString).lastPathComponent.lowercased()) || shellNames.contains(entry.name.lowercased())
         // Shell payloads often contain inspection/test source mentioning MCP. They are wrappers,
         // not MCP servers; an actual MCP child still supplies the group's representative.
         if !isShell && (text.contains("@playwright/mcp") || text.contains("mcp-server") || text.contains("/mcp/") ||
@@ -273,8 +302,14 @@ enum Attribution {
 
     private static func assembleGroups(_ entries: [ProcessEntry], cycleOrder: [ProcessEntry]?, buildItems: Bool)
         -> (items: [AttributedProcess], count: Int) {
-        let pids = Set(entries.map(\.pid))
-        let children = Dictionary(grouping: entries.indices, by: { entries[$0].parentPID })
+        let byPID = Dictionary(entries.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        var children: [pid_t: [Int]] = [:]
+        var rootEntries: [Int] = []
+        for index in entries.indices {
+            if let parent = ProcessAncestry.parent(of: entries[index], in: byPID, includeSystemRoot: true) {
+                children[parent, default: []].append(index)
+            } else { rootEntries.append(index) }
+        }
         var visited: Set<pid_t> = []
         var preorder: [Int] = []
         var nodesByEntry = [Int](repeating: -1, count: buildItems ? entries.count : 0)
@@ -294,9 +329,9 @@ enum Attribution {
                 for child in (children[pid] ?? []).reversed() { pending.append((child, node)) }
             }
         }
-        for entry in entries.indices where !pids.contains(entries[entry].parentPID) { visit(from: entry) }
+        for entry in rootEntries { visit(from: entry) }
         // Preserve every PID in malformed or cyclic parent graphs, too.
-        if visited.count < pids.count {
+        if visited.count < byPID.count {
             let sortedIndexByPID = Dictionary(entries.indices.map { (entries[$0].pid, $0) },
                                               uniquingKeysWith: { first, _ in first })
             // The full capture begins a cycle at its lowest PID. Match that on malformed badge input.
@@ -392,7 +427,7 @@ enum Attribution {
         sessionFileCache.files(for: processes, wallTime: wallTime)
     }
 
-    /// Cache paths for requested markers and recheck discovery periodically, even for known paths.
+    /// Cache paths for requested markers and recheck the Codex directory index before rediscovering.
     /// Directory changes invalidate older timestamps as evidence for stopping a daemon thread.
     final class SessionFileCache: @unchecked Sendable {
         private let home: URL
@@ -436,15 +471,31 @@ enum Attribution {
             let owned = processes.filter { $0.uid == getuid() }
             let wanted = Set(owned.compactMap { process -> AgentMarker? in
                 guard let marker = process.agentMarker, includeProjects || marker.kind == .codex,
+                      process.backgroundTaskRun == nil, !Attribution.isApplicationProcess(process),
                       !Attribution.isCodexDaemon(process) else { return nil }
                 return Attribution.sessionIdentity(marker)
             })
             lock.lock()
             defer { lock.unlock() }
-            paths = paths.filter { wanted.contains($0.key) || (!includeProjects && $0.key.kind != .codex) }
+            let hasCodexInterest = wanted.contains { $0.kind == .codex }
+            if !hasCodexInterest {
+                codexDirectories = nil
+                schedules[.codex] = nil
+            }
+            // Retain paths for every ID in the latest Codex discovery while the index is in use.
+            paths = paths.filter { marker, _ in
+                marker.kind == .codex ? hasCodexInterest : wanted.contains(marker) || !includeProjects
+            }
             guard !wanted.isEmpty else { return [:] }
 
-            var rescanned: [AgentKind: Set<String>] = [:]
+            var codexDirectoriesUnchanged: Bool?
+            func codexIndexIsCurrent() -> Bool {
+                if let unchanged = codexDirectoriesUnchanged { return unchanged }
+                let unchanged = codexDirectories?.allSatisfy { DirectoryStamp($0.key) == $0.value } ?? false
+                codexDirectoriesUnchanged = unchanged
+                return unchanged
+            }
+            var checked: [AgentKind: Set<String>] = [:]
             for (kind, directory) in [(AgentKind.codex, ".codex/sessions"), (.claude, ".claude/projects")] {
                 let markers = wanted.filter { $0.kind == kind }
                 guard !markers.isEmpty else { continue }
@@ -456,16 +507,23 @@ enum Attribution {
                     let needsNormalInterval = (kind == .codex && !knownPaths.isEmpty) || !ids.isSubset(of: previous.ids)
                     let delay = needsNormalInterval ? Self.discoveryInterval : previous.missInterval
                     guard now >= previous.attempted.advanced(by: delay) else { continue }
+                    if kind == .codex, ids.isSubset(of: previous.ids), codexIndexIsCurrent() {
+                        checked[kind] = previous.ids
+                        continue
+                    }
                 }
                 let discovery = discover(ids, kind: kind, directory: directory)
+                if kind == .codex {
+                    paths = paths.filter { $0.key.kind != .codex }
+                    codexDirectories = discovery.directories
+                    codexDirectoriesUnchanged = nil
+                }
                 for marker in markers { paths[marker] = discovery.matches[marker.sessionID] }
-                if kind == .codex { codexDirectories = discovery.directories }
-                rescanned[kind] = ids
+                checked[kind] = ids
             }
 
             var newest: [AgentMarker: (path: String, modifiedAt: Date)] = [:]
             var readable: Set<AgentMarker> = []
-            var codexDirectoriesUnchanged: Bool?
             for marker in wanted {
                 guard let candidates = paths[marker] else { continue }
                 var latest: (path: String, modifiedAt: Date)?
@@ -481,21 +539,17 @@ enum Attribution {
                     if latest.map({ $0.modifiedAt < modified }) ?? true { latest = (path, modified) }
                 }
                 guard let latest else {
-                    paths[marker] = nil
+                    if marker.kind != .codex { paths[marker] = nil }
                     continue
                 }
                 readable.insert(marker)
                 if marker.kind == .codex, wallTime.timeIntervalSince(latest.modifiedAt) > Attribution.codexIdleAge {
-                    guard allReadable else { continue }
-                    if codexDirectoriesUnchanged == nil {
-                        codexDirectoriesUnchanged = codexDirectories?.allSatisfy { DirectoryStamp($0.key) == $0.value } ?? false
-                    }
-                    guard codexDirectoriesUnchanged == true else { continue }
+                    guard allReadable, codexIndexIsCurrent() else { continue }
                 }
                 newest[marker] = latest
             }
 
-            for (kind, ids) in rescanned {
+            for (kind, ids) in checked {
                 let previousDelay = schedules[kind].flatMap { previous in
                     ids.isSubset(of: previous.ids) ? previous.missInterval : nil
                 } ?? Self.discoveryInterval
@@ -570,33 +624,34 @@ enum Attribution {
     }
 }
 
-/// The parent graph has one same-owner edge per process. An ancestry match is usable only
-/// if every process on the path to it is no newer than the process being attributed.
+/// A parent edge requires a same-owner process born no later than its child.
 struct ProcessAncestry {
-    private let children: [pid_t: [pid_t]]
-    private let births: [pid_t: UInt64]
+    let children: [pid_t: [pid_t]]
+
+    static func parent(of entry: ProcessEntry, in entries: [pid_t: ProcessEntry],
+                       includeSystemRoot: Bool = false) -> pid_t? {
+        guard includeSystemRoot || entry.parentPID > 1, let parent = entries[entry.parentPID],
+              parent.uid == entry.uid, parent.wasBorn(noLaterThan: entry) else { return nil }
+        return parent.pid
+    }
 
     init(_ entries: [pid_t: ProcessEntry], includeSystemRoot: Bool = false) {
         var children: [pid_t: [pid_t]] = [:]
         for entry in entries.values {
-            guard includeSystemRoot || entry.parentPID > 1,
-                  let parent = entries[entry.parentPID], parent.uid == entry.uid else { continue }
-            children[parent.pid, default: []].append(entry.pid)
+            guard let parent = Self.parent(of: entry, in: entries, includeSystemRoot: includeSystemRoot) else { continue }
+            children[parent, default: []].append(entry.pid)
         }
         self.children = children
-        births = entries.mapValues(\.startedSeconds)
     }
 
     func nearest<Value>(_ anchors: [pid_t: Value], stoppingAt boundaries: Set<pid_t> = []) -> [pid_t: Value] {
         var matches = anchors
         var visited = Set(anchors.keys)
-        var pending = anchors.map { (pid: $0.key, newest: births[$0.key]!, value: $0.value) }
-        while let (parent, newest, value) = pending.popLast() {
+        var pending = anchors.map { (pid: $0.key, value: $0.value) }
+        while let (parent, value) = pending.popLast() {
             for child in children[parent] ?? [] where !boundaries.contains(child) && visited.insert(child).inserted {
-                let birth = births[child]!
-                if newest <= birth { matches[child] = value }
-                // Preserve the whole path's cutoff so a younger descendant can still match.
-                pending.append((child, max(newest, birth), value))
+                matches[child] = value
+                pending.append((child, value))
             }
         }
         return matches
@@ -604,39 +659,50 @@ struct ProcessAncestry {
 }
 
 extension ProcessService {
-    static func stop(_ tree: [ProcessEntry], grace: TimeInterval = 3) async -> StopResult {
+    static func stopOrder(_ tree: [ProcessEntry]) -> [ProcessEntry] {
         let unique = Dictionary(tree.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
-        func depth(_ entry: ProcessEntry) -> Int {
-            var seen: Set<pid_t> = [entry.pid]
-            var parent = entry.parentPID
-            var depth = 0
-            while let ancestor = unique[parent], seen.insert(parent).inserted {
-                depth += 1
-                parent = ancestor.parentPID
+        let parents = unique.compactMapValues { ProcessAncestry.parent(of: $0, in: unique, includeSystemRoot: true) }
+        var depths: [pid_t: Int] = [:]
+        for start in unique.keys where depths[start] == nil {
+            var path: [pid_t] = []
+            var indices: [pid_t: Int] = [:]
+            var next: pid_t? = start
+            while let pid = next, depths[pid] == nil, indices[pid] == nil {
+                indices[pid] = path.count
+                path.append(pid)
+                next = parents[pid]
             }
-            return depth
+            var depth = next.flatMap { depths[$0] } ?? -1
+            if let next, let cycleStart = indices[next] {
+                // Each member could reach every other member before repeating a PID.
+                let cycle = path[cycleStart...]
+                depth = cycle.count - 1
+                for pid in cycle { depths[pid] = depth }
+                path.removeSubrange(cycleStart...)
+            }
+            for pid in path.reversed() {
+                depth += 1
+                depths[pid] = depth
+            }
         }
-        let ordered = unique.values.sorted {
-            let left = depth($0), right = depth($1)
+        return unique.values.sorted {
+            let left = depths[$0.pid]!, right = depths[$1.pid]!
             return left == right ? $0.pid > $1.pid : left > right
         }
-        func alive(_ entry: ProcessEntry) -> Bool {
-            guard let info = details(entry.pid) else { return false }
-            return info.pbi_start_tvsec == entry.startedSeconds && info.pbi_start_tvusec == entry.startedMicroseconds &&
-                info.pbi_uid == entry.uid && info.pbi_status != UInt32(SZOMB)
-        }
+    }
+
+    static func stop(_ tree: [ProcessEntry], grace: TimeInterval = 3) async -> StopResult {
+        let ordered = stopOrder(tree)
         var failed: [pid_t: String] = [:]
         var pending: [ProcessEntry] = []
         var stopped: [pid_t] = []
         var killed: [pid_t] = []
         for entry in ordered {
-            guard entry.canTerminate else { failed[entry.pid] = Failure.forbidden.localizedDescription; continue }
-            guard alive(entry) else { stopped.append(entry.pid); continue }
             do { try terminate(entry); pending.append(entry) }
             catch Failure.gone { stopped.append(entry.pid) }
+            catch Failure.forbidden { failed[entry.pid] = Failure.forbidden.localizedDescription }
             catch {
-                // ESRCH can race with the identity check when a process exits on its own.
-                if !alive(entry) { stopped.append(entry.pid) }
+                if !isAlive(entry) { stopped.append(entry.pid) }
                 else { failed[entry.pid] = error.localizedDescription }
             }
         }
@@ -644,7 +710,7 @@ extension ProcessService {
         let deadline = ContinuousClock.now.advanced(by: .seconds(duration))
         while !pending.isEmpty {
             pending = pending.filter { entry in
-                if alive(entry) { return true }
+                if isAlive(entry) { return true }
                 stopped.append(entry.pid)
                 return false
             }
@@ -653,12 +719,10 @@ extension ProcessService {
             do { try await Task.sleep(for: .milliseconds(25)) } catch { break }
         }
         for entry in pending {
-            guard alive(entry) else { stopped.append(entry.pid); continue }
             do { try terminate(entry, force: true); killed.append(entry.pid) }
             catch Failure.gone { stopped.append(entry.pid) }
             catch {
-                // ESRCH can race with the identity check when a process exits on its own.
-                if !alive(entry) { stopped.append(entry.pid) }
+                if !isAlive(entry) { stopped.append(entry.pid) }
                 else { failed[entry.pid] = error.localizedDescription }
             }
         }
@@ -668,7 +732,7 @@ extension ProcessService {
 
 extension ProcessEntry {
     /// Short task/application name. Positional values and arbitrary option values are never shown.
-    var displayName: String { ProcessDisplayName.name(command: command, fallback: name) }
+    var displayName: String { ProcessDisplayName.name(argv: argv ?? ProcessDisplayName.words(command), fallback: name) }
 }
 
 private enum ProcessDisplayName {
@@ -695,8 +759,8 @@ private enum ProcessDisplayName {
         return result
     }
 
-    static func name(command: String, fallback: String) -> String {
-        var arguments = words(command)
+    static func name(argv: [String], fallback: String) -> String {
+        var arguments = Array(argv.prefix(32))
         // npm/setproctitle may flatten the whole command into argv[0]. Only unwrap known
         // launchers; a real executable path containing spaces remains one token.
         if let title = arguments.first, launchers.contains(where: { title.hasPrefix($0 + " ") }) {
