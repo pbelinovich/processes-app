@@ -35,6 +35,21 @@ enum TaskCLIChecks {
             close(otherOwner)
         }
         expect(!store.hasScheduler, "closing the lifetime lock allows another scheduler")
+        do {
+            let lockPath = store.directory.appendingPathComponent(".tasks.lock").path
+            let held = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            expect(held >= 0 && flock(held, LOCK_EX | LOCK_NB) == 0, "hold an independent config lock")
+            defer { close(held) }
+            let start = ContinuousClock.now
+            do {
+                _ = try store.modify(lockTimeout: .milliseconds(80)) { _ in
+                    fatalError("a contended edit entered the transaction")
+                }
+                fatalError("the contended edit succeeded")
+            } catch TaskStore.Failure.configLockTimedOut {}
+            let elapsed = ContinuousClock.now - start
+            expect(elapsed >= .milliseconds(70) && elapsed < .seconds(1), "the config lock has a bounded wait")
+        }
         let posted = Posted()
         var input = Data()
         var running = true

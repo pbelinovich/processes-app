@@ -1,6 +1,18 @@
 import Foundation
 import Network
 
+/// File locks and filesystem syscalls can block an OS thread. Keep that work off
+/// both AppKit and the cooperative executor on a dedicated serial dispatch queue.
+private final class TaskWorkExecutor: Sendable {
+    let queue = DispatchQueue(label: "local.processes.tasks", qos: .utility)
+
+    func run<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: work()) }
+        }
+    }
+}
+
 protocol NetworkWaiter: Sendable {
     /// true as soon as a usable network path exists, false after `timeout`.
     func waitForNetwork(timeout: TimeInterval) async -> Bool

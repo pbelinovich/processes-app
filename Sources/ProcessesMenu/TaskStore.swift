@@ -123,8 +123,8 @@ struct TaskStore: Sendable {
         return config
     }
 
-    func resetBrokenConfig(backup expectedBackup: String?) throws {
-        try withConfigLock {
+    func resetBrokenConfig(backup expectedBackup: String?, lockTimeout: Duration? = nil) throws {
+        try withConfigLock(timeout: lockTimeout) {
             guard let data = try read(configURL),
                   (try? decodeConfig(data)) == nil else { throw Failure.unsafeReset }
             let copy = backupURL(for: data, of: configURL)
@@ -270,18 +270,31 @@ struct TaskStore: Sendable {
 
     func save(_ config: TaskConfig) throws { try write(Self.encoder.encode(config), to: configURL) }
 
-    private func withConfigLock<T>(_ action: () throws -> T) throws -> T {
+    private func withConfigLock<T>(timeout: Duration?, _ action: () throws -> T) throws -> T {
         try prepareDirectory(directory)
         let fd = open(directory.appendingPathComponent(".tasks.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { flock(fd, LOCK_UN); close(fd) }
-        while flock(fd, LOCK_EX) != 0 { guard errno == EINTR else { throw POSIXError(.init(rawValue: errno) ?? .EIO) } }
+        let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
+        while flock(fd, deadline == nil ? LOCK_EX : LOCK_EX | LOCK_NB) != 0 {
+            let failure = errno
+            if let deadline, failure == EWOULDBLOCK || failure == EINTR {
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                guard remaining > .zero else { throw Failure.configLockTimedOut }
+                // flock has no timed API. Retry only on this worker during a contended edit.
+                let pause = min(remaining, .milliseconds(20)).components
+                Thread.sleep(forTimeInterval: Double(pause.seconds) + Double(pause.attoseconds) / 1e18)
+            } else if failure != EINTR {
+                throw POSIXError(.init(rawValue: failure) ?? .EIO)
+            }
+        }
         return try action()
     }
 
     /// Read-modify-write of tasks.json under the same lock used for reset.
-    func modify(now: () -> Date = Date.init, _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
-        try withConfigLock { try modifyLocked(now: now, change) }
+    func modify(now: () -> Date = Date.init, lockTimeout: Duration? = nil,
+                _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
+        try withConfigLock(timeout: lockTimeout) { try modifyLocked(now: now, change) }
     }
 
     private func modifyLocked(now: () -> Date, _ change: (inout TaskConfig) throws -> Void) throws -> TaskConfig {
@@ -500,7 +513,7 @@ struct TaskStore: Sendable {
 
     enum Failure: LocalizedError {
         case unsupportedVersion(Int), duplicateIDs, emptyID, invalidSchedule, embeddedNUL, notRegularFile, damaged(String), unreadableState(String)
-        case unsafeReset
+        case unsafeReset, configLockTimedOut
         var errorDescription: String? {
             switch self {
             case .unsupportedVersion(let version): "unsupported version \(version)"
@@ -511,6 +524,7 @@ struct TaskStore: Sendable {
             case .notRegularFile: "expected a regular file"
             case .damaged(let message): message + " Fix or reset it in the app first."
             case .unreadableState(let reason): "Could not read state.json: \(reason). The file was left in place."
+            case .configLockTimedOut: "The task list is busy in another process. Try again."
             case .unsafeReset: "Reset requires the same damaged tasks.json and a verified backup. Review the current task list and try again."
             }
         }
