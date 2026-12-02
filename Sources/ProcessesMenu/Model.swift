@@ -1,6 +1,19 @@
 import Foundation
 import Darwin
 
+struct ProcessGeneration: Equatable, Sendable {
+    let pid: pid_t
+    let uid: uid_t
+    let seconds: UInt64
+    let microseconds: UInt64
+}
+
+enum ProcessParentObservation: Sendable {
+    case notSampled
+    case unverified
+    case verified(ProcessGeneration)
+}
+
 // Shared contract between the data layer (ProcessService, Attribution) and the UI.
 // Owned by the lead: change only in coordination.
 
@@ -23,8 +36,12 @@ struct ProcessEntry: Identifiable, Sendable {
     var backgroundTaskRun: String? = nil
     /// Structured arguments from PROCARGS2, separate from the display command.
     var argv: [String]? = nil
+    var parentObservation: ProcessParentObservation = .notSampled
     var id: pid_t { pid }
     var canTerminate: Bool { pid > 1 && pid != getpid() && uid == getuid() }
+    var generation: ProcessGeneration {
+        ProcessGeneration(pid: pid, uid: uid, seconds: startedSeconds, microseconds: startedMicroseconds)
+    }
     func wasBorn(noLaterThan other: ProcessEntry) -> Bool {
         (startedSeconds, startedMicroseconds) <= (other.startedSeconds, other.startedMicroseconds)
     }

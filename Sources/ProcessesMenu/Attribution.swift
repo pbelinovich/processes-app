@@ -630,15 +630,19 @@ enum Attribution {
     }
 }
 
-/// A parent edge requires a same-owner process born no later than its child.
+/// Captured edges require the observed parent generation to match the candidate.
 struct ProcessAncestry {
     let children: [pid_t: [pid_t]]
 
     static func parent(of entry: ProcessEntry, in entries: [pid_t: ProcessEntry],
                        includeSystemRoot: Bool = false) -> pid_t? {
         guard includeSystemRoot || entry.parentPID > 1, let parent = entries[entry.parentPID],
-              parent.uid == entry.uid, parent.wasBorn(noLaterThan: entry) else { return nil }
-        return parent.pid
+              parent.uid == entry.uid else { return nil }
+        switch entry.parentObservation {
+        case .verified(let generation): return generation == parent.generation ? parent.pid : nil
+        case .unverified: return nil
+        case .notSampled: return parent.wasBorn(noLaterThan: entry) ? parent.pid : nil
+        }
     }
 
     init(_ entries: [pid_t: ProcessEntry], includeSystemRoot: Bool = false) {

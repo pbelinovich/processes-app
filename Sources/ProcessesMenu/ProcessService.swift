@@ -17,6 +17,38 @@ enum ProcessService {
         return pids.prefix(Int(max(0, count)))
     }
 
+    private static func sampleBSD(_ pids: ArraySlice<pid_t>) -> [pid_t: proc_bsdinfo] {
+        var result: [pid_t: proc_bsdinfo] = [:]
+        result.reserveCapacity(pids.count)
+        for pid in pids where pid > 0 { result[pid] = details(pid) }
+        return result
+    }
+
+    /// Each child's PPID was read after the first sample and before the final parent read.
+    /// Both samples must agree with the process generation included in the result.
+    static func verifyParentObservations(_ entries: [ProcessEntry], before: [pid_t: proc_bsdinfo],
+                                         readCurrent: (pid_t) -> proc_bsdinfo? = details) -> [ProcessEntry] {
+        let byPID = Dictionary(entries.map { ($0.pid, $0.generation) }, uniquingKeysWith: { first, _ in first })
+        let parentPIDs = Set(entries.map(\.parentPID))
+        var verified: [pid_t: ProcessGeneration] = [:]
+        for pid in parentPIDs {
+            guard let generation = byPID[pid], before[pid].map(ProcessGeneration.init) == generation,
+                  readCurrent(pid).map(ProcessGeneration.init) == generation else { continue }
+            verified[pid] = generation
+        }
+        return entries.map { entry in
+            var observed = entry
+            observed.parentObservation = verified[entry.parentPID].map(ProcessParentObservation.verified) ?? .unverified
+            return observed
+        }
+    }
+
+    static func observedPorts(_ ports: [pid_t: [String]], before: proc_bsdinfo?, after: proc_bsdinfo) -> [String] {
+        let generation = ProcessGeneration(after)
+        guard let values = ports[generation.pid], before.map(ProcessGeneration.init) == generation else { return [] }
+        return values
+    }
+
     /// Captures group members and descendants only while the task leader matches its stored birth.
     /// An empty result means the leader could not be verified throughout the scan.
     static func taskTree(leader: pid_t, startedSeconds: UInt64, startedMicroseconds: UInt64) -> [ProcessEntry] {
@@ -27,20 +59,24 @@ enum ProcessService {
                 info.pbi_start_tvusec == startedMicroseconds && info.pbi_status != UInt32(SZOMB)
         }
         guard let before = details(leader), isLeader(before) else { return [] }
-        var entries: [pid_t: ProcessEntry] = [:]
+        let pids = processIDs()
+        let initial = sampleBSD(pids)
+        var captured: [ProcessEntry] = []
         var hasLeader = false
-        for pid in processIDs() where pid > 1 {
+        for pid in pids where pid > 1 {
             guard let info = details(pid) else { continue }
             if pid == leader {
                 guard isLeader(info) else { return [] }
                 hasLeader = true
             }
-            entries[pid] = ProcessEntry(pid: pid, name: "", owner: "", uid: info.pbi_uid,
-                                        startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
-                                        parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid))
+            captured.append(ProcessEntry(pid: pid, name: "", owner: "", uid: info.pbi_uid,
+                                         startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
+                                         parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid)))
         }
+        let observations = verifyParentObservations(captured, before: initial)
         guard hasLeader, let after = details(leader), isLeader(after) else { return [] }
 
+        let entries = Dictionary(observations.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         let children = ProcessAncestry(entries).children
         var tree = entries.values.filter { $0.processGroup == leader || $0.pid == leader }
         var seen = Set(tree.map(\.pid))
@@ -59,8 +95,7 @@ enum ProcessService {
 
     private static func capture(includeDetails: Bool) -> [ProcessEntry] {
         let uid = getuid()
-        var beforePorts = timeval()
-        let hasPortTime = gettimeofday(&beforePorts, nil) == 0
+        let initial = sampleBSD(processIDs())
         let ports = listeningPorts()
         let pids = processIDs()
         guard !pids.isEmpty else { return [] }
@@ -69,7 +104,7 @@ enum ProcessService {
         var markerCandidates: [pid_t: [AgentMarker]] = [:]
         let entries = pids.compactMap { pid -> ProcessEntry? in
             guard pid > 0 else { return nil }
-            var info: proc_bsdinfo
+            let info: proc_bsdinfo
             var residentBytes: UInt64?
             var combined = proc_taskallinfo()
             let combinedSize = Int32(MemoryLayout<proc_taskallinfo>.size)
@@ -77,7 +112,8 @@ enum ProcessService {
                 info = combined.pbsd
                 residentBytes = combined.ptinfo.pti_resident_size
             } else {
-                guard let bsd = details(pid), includeDetails || bsd.pbi_uid == uid else { return nil }
+                let sampled = includeDetails ? details(pid) : initial[pid] ?? details(pid)
+                guard let bsd = sampled, includeDetails || bsd.pbi_uid == uid else { return nil }
                 info = bsd
                 if includeDetails {
                     var task = proc_taskinfo()
@@ -89,12 +125,11 @@ enum ProcessService {
             }
             let arguments = info.pbi_uid == uid ? processArguments(pid, buffer: &argumentBuffer) : .empty
             let directory = includeDetails ? workingDirectory(pid) : ""
-            guard let current = details(pid), current.pbi_start_tvsec == info.pbi_start_tvsec,
-                  current.pbi_start_tvusec == info.pbi_start_tvusec, current.pbi_uid == info.pbi_uid else { return nil }
-            let name = withUnsafePointer(to: &info.pbi_name) {
+            guard var current = details(pid), ProcessGeneration(current) == ProcessGeneration(info) else { return nil }
+            let name = withUnsafePointer(to: &current.pbi_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
             }
-            let fallback = withUnsafePointer(to: &info.pbi_comm) {
+            let fallback = withUnsafePointer(to: &current.pbi_comm) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) }
             }
             if !arguments.markers.isEmpty { markerCandidates[pid] = arguments.markers }
@@ -105,18 +140,16 @@ enum ProcessService {
                 }
                 owner = owners[info.pbi_uid]!
             } else { owner = "" }
-            // A PID born after the listener scan began may have replaced the process lsof saw.
-            let portsMatch = hasPortTime && (info.pbi_start_tvsec, info.pbi_start_tvusec) <=
-                (UInt64(clamping: beforePorts.tv_sec), UInt64(clamping: beforePorts.tv_usec))
             return ProcessEntry(pid: pid, name: name.isEmpty ? fallback : name, owner: owner, uid: info.pbi_uid,
                                 startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
                                 parentPID: pid_t(current.pbi_ppid), processGroup: pid_t(current.pbi_pgid),
                                 residentBytes: residentBytes, command: arguments.command,
-                                listeningPorts: portsMatch ? ports[pid] ?? [] : [],
+                                listeningPorts: observedPorts(ports, before: initial[pid], after: current),
                                 workingDirectory: directory, agentMarker: arguments.marker,
                                 backgroundTaskRun: arguments.taskRun, argv: arguments.argv)
         }
-        let resolved = resolvingMarkers(entries, candidates: markerCandidates)
+        let observed = verifyParentObservations(entries, before: initial)
+        let resolved = resolvingMarkers(observed, candidates: markerCandidates)
         guard includeDetails else { return resolved }
         return resolved.sorted {
             let comparison = $0.name.localizedCaseInsensitiveCompare($1.name)
@@ -494,5 +527,12 @@ enum ProcessService {
             case .gone: "The process has already exited or been replaced. Refresh the list."
             }
         }
+    }
+}
+
+private extension ProcessGeneration {
+    init(_ info: proc_bsdinfo) {
+        self.init(pid: pid_t(info.pbi_pid), uid: info.pbi_uid, seconds: info.pbi_start_tvsec,
+                  microseconds: info.pbi_start_tvusec)
     }
 }
