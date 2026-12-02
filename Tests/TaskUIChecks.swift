@@ -71,6 +71,118 @@ enum TaskUIChecks {
     }
 
     @MainActor
+    private static func checkPendingSave() async throws {
+        let task = TaskDefinition(name: "Fixture", mode: .shell, script: "echo fixture",
+                                  workingDirectory: "/tmp", schedule: .daily(hour: 12, minute: 0))
+        let host = TaskEditorWindow()
+        let editor = TaskEditorController(task: task)
+        let window = host.replace(with: editor)!
+        let replacement = TaskEditorController(task: task)
+        let actions = editor.view.subviews.compactMap { $0 as? NSStackView }.first!
+        let cancel = actions.arrangedSubviews.compactMap { $0 as? NSButton }.first!
+        let save = actions.arrangedSubviews.compactMap { $0 as? NSButton }.last!
+        func pickers(in view: NSView) -> [NSButton] {
+            if let button = view as? NSButton, button.title == "Choose…" { return [button] }
+            return view.subviews.flatMap { pickers(in: $0) }
+        }
+        let chooserButtons = pickers(in: editor.view)
+
+        var submitted: [TaskDefinition] = []
+        var completion: CheckedContinuation<Void, any Error>?
+        editor.onSave = { value, _ in
+            submitted.append(value)
+            try await withCheckedThrowingContinuation { completion = $0 }
+        }
+        precondition(window.makeFirstResponder(editor.name))
+        let fieldEditor = editor.name.currentEditor() as! NSTextView
+        fieldEditor.string = "Committed field editor value"
+        editor.saveTask()
+        editor.saveTask()
+        try await waitUntil { completion != nil }
+        precondition(submitted.count == 1 && submitted[0].name == "Committed field editor value",
+                     "Save commits active field editing before capturing the form")
+        precondition(editor.name.currentEditor() == nil && !editor.name.isEnabled && !editor.timeout.isEnabled
+                     && !editor.mode.isEnabled && !editor.kind.isEnabled && !editor.network.isEnabled
+                     && editor.weekdays.allSatisfy { !$0.isEnabled } && !editor.script.isEditable
+                     && !editor.arguments.isEditable && !editor.environment.isEditable
+                     && chooserButtons.count == 2 && chooserButtons.allSatisfy { !$0.isEnabled },
+                     "The entire form and both pickers are frozen while the transaction is pending")
+        precondition(!cancel.isEnabled && !save.isEnabled && save.title == "Saving…"
+                     && !host.windowShouldClose(window) && host.replace(with: replacement) == nil,
+                     "Cancel, title-bar close and replacing the current editor are blocked while saving")
+
+        completion?.resume(throwing: TaskScheduler.EditError.unavailable)
+        completion = nil
+        try await waitUntil { editor.canDismiss }
+        precondition(host.windowShouldClose(window) && editor.name.isEnabled && editor.kind.isEnabled && editor.script.isEditable
+                     && chooserButtons.allSatisfy(\.isEnabled) && cancel.isEnabled && save.isEnabled
+                     && !editor.limit.isEnabled && editor.errors.stringValue == TaskScheduler.EditError.unavailable.localizedDescription,
+                     "A failed Save unfreezes the editor and shows its error without enabling an inactive catch-up limit")
+
+        editor.saveTask()
+        try await waitUntil { completion != nil }
+        completion?.resume()
+        completion = nil
+        try await waitUntil { editor.canDismiss }
+        precondition(submitted.count == 2 && host.replace(with: replacement) != nil,
+                     "A committed Save closes and another editor can replace it")
+        print("PASS: a pending save commits first responder input and blocks edits, dismissal and replacement")
+    }
+
+    @MainActor
+    private static func checkLogRecovery(in root: URL) async throws {
+        for reopen in [false, true] {
+            let list = ProcessListController(captureSnapshot: { _ in .empty },
+                sampleSystem: { .init(cpuPercent: nil, memoryBytes: nil, freeDiskBytes: nil, uptime: 0) })
+            let scheduler = try await UITaskFixtures.scheduler(in: root.appendingPathComponent(reopen ? "reopen" : "refresh"))
+            list.scheduler = scheduler
+            let path = scheduler.runtime("report")!.history.last!.logPath!
+            let log = URL(fileURLWithPath: path)
+            let temporarilyMoved = log.appendingPathExtension("held")
+            try FileManager.default.moveItem(at: log, to: temporarilyMoved)
+            list.selectTab(ProcessListController.tasksTab)
+            list.showCachedRows()
+            defer { list.stopUpdating() }
+            list.toggleTask("report")
+            await list.waitForTaskLogPreview()
+
+            let detailIndex = list.rows.firstIndex { if case .taskDetails = $0 { return true }; return false }!
+            func logState() -> (available: Bool, tail: [String], controlsEnabled: Bool) {
+                guard case .taskDetails(let model, _) = list.rows[detailIndex] else { fatalError() }
+                let cell = list.tableView(list.table, viewFor: nil, row: detailIndex) as! TaskDetailsCell
+                let controls = cell.subviews.compactMap { $0 as? NSButton }.filter {
+                    $0.title == "Open log" || $0.title == "Show in Finder"
+                }
+                precondition(controls.count == 2 && controls.allSatisfy { $0.isEnabled == model.logAvailable })
+                return (model.logAvailable, model.tail, controls.allSatisfy(\.isEnabled))
+            }
+            precondition(!logState().available && logState().tail.isEmpty && !logState().controlsEnabled)
+            try FileManager.default.moveItem(at: temporarilyMoved, to: log)
+            list.tasksDidChange()
+            await list.waitForTaskLogPreview()
+            precondition(!logState().available, "Ordinary row changes retain an unavailable preview")
+
+            if reopen {
+                list.stopUpdating()
+                list.showCachedRows()
+            } else {
+                list.refreshNow()
+            }
+            await list.waitForTaskLogPreview()
+            let recovered = logState()
+            precondition(recovered.available && !recovered.tail.isEmpty && recovered.controlsEnabled,
+                         "Refresh and reopening independently retry unavailable logs for the same run")
+            try Data("different fixture output\n".utf8).write(to: log)
+            list.refreshNow()
+            list.stopUpdating()
+            list.showCachedRows()
+            await list.waitForTaskLogPreview()
+            precondition(logState().tail == recovered.tail, "Refresh and reopening retain positive completed tails")
+        }
+        print("PASS: Refresh and reopening recover unavailable run logs and preserve positive cached tails")
+    }
+
+    @MainActor
     private static func checkTaskDateRefresh(in directory: URL) async throws {
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -107,10 +219,12 @@ enum TaskUIChecks {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         try await checkPreviewResolution()
+        try await checkPendingSave()
         let output = ProcessInfo.processInfo.environment["PROCESSES_SCREENSHOT_DIR"] ?? "/tmp/processes-ui-04"
         try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-task-ui-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
+        try await checkLogRecovery(in: root.appendingPathComponent("log-recovery"))
         try await checkTaskDateRefresh(in: root.appendingPathComponent("date-refresh"))
 
         func cache(_ view: NSView, name: String) throws {

@@ -137,8 +137,14 @@ final class TaskScheduler {
     func setEnabled(_ task: TaskDefinition, _ enabled: Bool) async throws { try await perform(.enable(task, enabled)) }
     func delete(_ task: TaskDefinition) async throws { try await perform(.delete(task)) }
     func resetBrokenConfig(backup: String?) async throws { try await perform(.reset(backup)) }
-    func runNow(_ id: String) async throws { try await perform(.run(id, nil)) }
-    func runNow(_ task: TaskDefinition) async throws { try await perform(.run(task.id, task)) }
+    func runNow(_ id: String) async throws { try await perform(.run(id, .current)) }
+    func runNow(_ task: TaskDefinition) async throws { try await perform(.run(task.id, .generation(task.creationID))) }
+
+    /// A delivered CLI request waits its turn on the transaction queue. In-flight UI
+    /// actions can proceed, and the engine rechecks the generation and run state at entry.
+    func runFromCLI(_ request: TaskCLI.RunRequest) async throws {
+        try await submitAction(.run(request.id, .generation(request.creationID)))
+    }
     func stop(_ task: TaskDefinition, runID: String?) async throws { try await perform(.stop(task, runID)) }
 
     func stop(_ id: String) async throws {
@@ -151,7 +157,14 @@ final class TaskScheduler {
         guard !actionsInFlight.contains(nil), (key != nil || actionsInFlight.isEmpty),
               actionsInFlight.insert(key).inserted else { throw EditError.actionInFlight }
         defer { actionsInFlight.remove(key) }
-        let (snapshot, result) = await engine.submit { $0.perform(action) }
+        try await submitAction(action)
+    }
+
+    private func submitAction(_ action: TaskEngine.Action) async throws {
+        // Enqueue before yielding the main actor so a later notification cannot overtake an edit.
+        let (snapshot, result): (TaskSchedulerSnapshot, Result<Void, any Error>) = await withCheckedContinuation { continuation in
+            engine.enqueue { worker in continuation.resume(returning: worker.perform(action)) }
+        }
         apply(snapshot)
         try result.get()
     }
@@ -667,12 +680,17 @@ private final class TaskEngine: @unchecked Sendable {
 
     private typealias EditError = TaskEditError
 
+    enum RunExpectation: Sendable {
+        case current
+        case generation(UUID?)
+    }
+
     enum Action: Sendable {
         case add(TaskDefinition)
         case update(TaskDefinition, TaskDefinition)
         case enable(TaskDefinition, Bool)
         case delete(TaskDefinition)
-        case run(String, TaskDefinition?)
+        case run(String, RunExpectation)
         case stop(TaskDefinition, String?)
         case reset(String?)
 
@@ -835,17 +853,16 @@ private final class TaskEngine: @unchecked Sendable {
         running.removeValue(forKey: id)?.stop()
     }
 
-    private func runNow(_ id: String, expected: TaskDefinition?) throws {
+    private func runNow(_ id: String, expected: RunExpectation) throws {
         reloadFromDisk()
         guard configError == nil else { throw EditError.configBroken }
         guard stateActivated, !stateReadFailed else { throw EditError.unavailable }
         guard let task = config.tasks.first(where: { $0.id == id }) else { throw EditError.unknownTask }
-        if let expected, task.creationID != expected.creationID { throw EditError.staleTask }
-        guard state.tasks[id]?.current == nil, pending[id] == nil else { throw EditError.runAlreadyActive }
-        if let claim = claim(task, slot: nil, trigger: .manual) {
-            commitClaims([claim])
-            notify()
-        }
+        if case .generation(let creationID) = expected, task.creationID != creationID { throw EditError.staleTask }
+        guard state.tasks[id]?.current == nil, pending[id] == nil, running[id] == nil else { throw EditError.runAlreadyActive }
+        guard let claim = claim(task, slot: nil, trigger: .manual) else { throw EditError.unavailable }
+        commitClaims([claim])
+        notify()
     }
 
     private func stop(_ task: TaskDefinition, runID: String?) throws {

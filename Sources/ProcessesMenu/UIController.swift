@@ -458,6 +458,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     /// Render synchronously from the latest snapshot before starting the next scan.
     func showCachedRows() {
         _ = view
+        if !panelIsOpen { retryTaskLogPreviews() }
         panelIsOpen = true
         refreshLoginItemState()
         refreshSleepCheckbox()
@@ -495,7 +496,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     @objc func refreshNow() {
-        if panelIsOpenForTasks { rebuildRows() }
+        if panelIsOpenForTasks {
+            retryTaskLogPreviews()
+            rebuildRows()
+        }
         refreshSystemInformation()
         requestProcessRefresh()
     }
@@ -1067,6 +1071,15 @@ extension ProcessListController {
         updateTaskLogLookup(lookup)
     }
 
+    private func retryTaskLogPreviews() {
+        taskLogPreviews = taskLogPreviews.filter { $0.value.preview.available }
+        updateTaskLogLookup(nil)
+    }
+
+    #if PROCESS_UI_CHECKS
+    func waitForTaskLogPreview() async { await taskLogRead?.work.value }
+    #endif
+
     private func updateTaskLogLookup(_ lookup: TaskLogLookup?) {
         guard lookup != taskLogRead?.lookup else { return }
         taskLogRead?.work.cancel()
@@ -1093,6 +1106,11 @@ extension ProcessListController {
         let failed = scheduler.failedTaskNames.count
         let enabled = scheduler.tasks.filter(\.enabled).count
         return "Tasks: \(scheduler.tasks.count) · enabled \(enabled) · running \(running)" + (failed > 0 ? " · failed \(failed)" : "")
+    }
+
+    func reportCLIRunRejection(_ reason: String) {
+        statusMessage = "CLI run rejected. " + reason
+        if panelIsOpenForTasks { rebuildRows() }
     }
 
     /// The scheduler changed (run started/finished, task edited).
@@ -1194,8 +1212,7 @@ extension ProcessListController {
             self?.expandedTask = value.id
             self?.rebuildRows()
         }
-        onOpenWindow?()
-        editorWindow.show(editor)
+        editorWindow.show(editor, beforeShowing: onOpenWindow)
     }
 
     private func confirmDelete(_ task: TaskDefinition) {

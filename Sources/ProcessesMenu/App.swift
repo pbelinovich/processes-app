@@ -1,5 +1,6 @@
 import AppKit
 import IOKit.ps
+import OSLog
 import ServiceManagement
 
 #if !PROCESS_UI_CHECKS
@@ -11,9 +12,9 @@ enum ProcessesMenuApp {
             let result = TaskCLI.run(CommandLine.arguments, environment: TaskCLI.Environment(
                 store: store,
                 isAppRunning: { store.hasScheduler },
-                post: { name, scope, id in
+                post: { name, scope, userInfo in
                     DistributedNotificationCenter.default().postNotificationName(
-                        .init(name), object: scope, userInfo: id.map { [TaskCLI.notificationTaskID: $0] }, deliverImmediately: true)
+                        .init(name), object: scope, userInfo: userInfo, deliverImmediately: true)
                 }))
             if result.code == 0 { print(result.output) } else { fputs(result.output + "\n", stderr) }
             exit(result.code)
@@ -234,13 +235,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             Task { @MainActor in await self?.scheduler.reloadFromDisk() }
         })
         systemObservers.append(distributed.addObserver(forName: .init(TaskCLI.runNotification), object: scope, queue: .main) { [weak self] note in
-            let id = note.userInfo?[TaskCLI.notificationTaskID] as? String
-            Task { @MainActor in
-                guard let id else { return }
-                try? await self?.scheduler.runNow(id)
-            }
+            let request = TaskCLI.RunRequest(userInfo: note.userInfo)
+            Task { @MainActor in await self?.receiveCLIRun(request) }
         })
         await scheduler.start(watchingConfig: true)
+    }
+
+    private func receiveCLIRun(_ request: TaskCLI.RunRequest?) async {
+        let reason: String
+        if let request {
+            do {
+                try await scheduler.runFromCLI(request)
+                return
+            } catch {
+                reason = error.localizedDescription
+            }
+        } else {
+            reason = "The request did not identify a task generation. Retry with the current Processes CLI."
+        }
+        Logger(subsystem: "local.processes.menubar", category: "TaskCLI").notice("CLI run rejected: \(reason, privacy: .private)")
+        controller.reportCLIRunRejection(reason)
     }
 
     /// One wall-clock timer for the nearest slot; DispatchWallTime keeps counting while the Mac sleeps.

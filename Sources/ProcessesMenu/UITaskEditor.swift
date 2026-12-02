@@ -61,6 +61,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     private var previewContent: PreviewContent?
     var onSave: ((TaskDefinition, TaskDefinition?) async throws -> Void)?
     private var saveInFlight = false
+    var canDismiss: Bool { !saveInFlight }
     var onClose: (() -> Void)?
 
     let name = NSTextField()
@@ -83,6 +84,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     let preview = TaskEditorController.textView()
     let errors = NSTextField(wrappingLabelWithString: "")
     private let saveButton = PointerButton(title: "", target: nil, action: nil)
+    private let cancelButton = PointerButton(title: "Cancel", target: nil, action: nil)
+    private var pickerButtons: [NSButton] = []
     private var contentHeightLimit: NSLayoutConstraint!
     private var executableRow: NSGridRow!
     private var argumentsRow: NSGridRow!
@@ -146,6 +149,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         let button = PointerButton(title: title, target: self, action: action)
         button.bezelStyle = .rounded
         button.controlSize = .small
+        pickerButtons.append(button)
         let stack = NSStackView(views: [field, button])
         stack.spacing = 8
         field.widthAnchor.constraint(equalToConstant: 300).isActive = true
@@ -252,13 +256,14 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         for index in [3, 4, 14, 16] { grid.row(at: index).yPlacement = .top }
         argumentsRow.cell(at: 0).yPlacement = .top
 
-        let cancel = PointerButton(title: "Cancel", target: self, action: #selector(cancel))
-        cancel.keyEquivalent = "\u{1b}"
+        cancelButton.target = self
+        cancelButton.action = #selector(cancel)
+        cancelButton.keyEquivalent = "\u{1b}"
         saveButton.title = isNew ? "Add Task" : "Save"
         saveButton.target = self
         saveButton.action = #selector(saveTask)
         saveButton.keyEquivalent = "\r"
-        let buttons = NSStackView(views: [cancel, saveButton])
+        let buttons = NSStackView(views: [cancelButton, saveButton])
         let root = UIBackgroundView()
         let form = TaskEditorFormView()
         let scroll = NSScrollView()
@@ -441,6 +446,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     }
 
     @objc func changed() {
+        guard !saveInFlight else { return }
         let shell = mode.selectedSegment == 1
         executableRow.isHidden = shell
         argumentsRow.isHidden = shell
@@ -458,6 +464,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     func textDidChange(_ notification: Notification) { changed() }
 
     @objc private func chooseExecutable() {
+        guard !saveInFlight else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -468,6 +475,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     }
 
     @objc private func chooseFolder() {
+        guard !saveInFlight else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -477,10 +485,25 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         changed()
     }
 
-    @objc private func cancel() { if !saveInFlight { onClose?() } }
+    @objc private func cancel() { if canDismiss { onClose?() } }
+
+    private func setSaveInFlight(_ saving: Bool) {
+        saveInFlight = saving
+        let controls: [NSControl] = [
+            name, mode, executable, folder, kind, every, unit, time, network, timeout, limitEnabled, path, cancelButton
+        ]
+        for control in controls { control.isEnabled = !saving }
+        for button in weekdays + pickerButtons { button.isEnabled = !saving }
+        for field in [arguments, script, environment] { field.isEditable = !saving }
+        limit.isEnabled = !saving && limitEnabled.state == .on
+        view.window?.standardWindowButton(.closeButton)?.isEnabled = !saving
+        saveButton.title = saving ? "Saving…" : isNew ? "Add Task" : "Save"
+        saveButton.isEnabled = !saving && previewContent?.isResolving != true
+    }
 
     @objc func saveTask() {
         guard !saveInFlight else { return }
+        if let window = view.window, !window.makeFirstResponder(nil) { return }
         let value = current()
         updatePreview(value)
         guard previewContent?.isResolving != true else { return }
@@ -492,24 +515,19 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             return
         }
         let original = isNew ? nil : task
-        saveInFlight = true
-        saveButton.isEnabled = false
-        let title = saveButton.title
-        saveButton.title = "Saving…"
+        setSaveInFlight(true)
         Task {
-            defer {
-                saveInFlight = false
-                saveButton.title = title
-                saveButton.isEnabled = previewContent?.isResolving != true
-            }
             do {
                 try await onSave?(value, original)
+                setSaveInFlight(false)
                 onClose?()
             } catch TaskScheduler.EditError.commandConflict(let latest) {
+                setSaveInFlight(false)
                 task = latest
                 loadForm()
                 showError(TaskScheduler.EditError.commandConflict(latest).localizedDescription)
             } catch {
+                setSaveInFlight(false)
                 showError(error.localizedDescription)
             }
         }
@@ -521,7 +539,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
 final class TaskEditorWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow?
 
-    func show(_ controller: TaskEditorController) {
+    func replace(with controller: TaskEditorController) -> NSWindow? {
+        if let window, !windowShouldClose(window) { return nil }
         window?.close()
         let window = NSWindow(contentViewController: controller)
         window.styleMask = [.titled, .closable]
@@ -531,6 +550,12 @@ final class TaskEditorWindow: NSObject, NSWindowDelegate {
         window.level = .floating
         controller.onClose = { [weak window] in window?.close() }
         self.window = window
+        return window
+    }
+
+    func show(_ controller: TaskEditorController, beforeShowing: (() -> Void)?) {
+        guard let window = replace(with: controller) else { return }
+        beforeShowing?()
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         if let screen { Self.fit(window, within: screen.visibleFrame, centered: true) }
         else { window.center() }
@@ -555,6 +580,10 @@ final class TaskEditorWindow: NSObject, NSWindowDelegate {
     func windowDidChangeScreen(_ notification: Notification) {
         guard let window, let screen = window.screen else { return }
         Self.fit(window, within: screen.visibleFrame, centered: false)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        (sender.contentViewController as? TaskEditorController)?.canDismiss ?? true
     }
 
     func windowWillClose(_ notification: Notification) { window = nil }
