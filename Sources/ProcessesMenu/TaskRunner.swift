@@ -110,9 +110,22 @@ final class TaskLogWriter: @unchecked Sendable {
 
     init(url: URL, limit: Int, append: Bool = false) throws {
         try TaskStore.prepareDirectory(url.deletingLastPathComponent())
-        fd = open(url.path, O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_EXCL), 0o600)
+        fd = open(url.path, O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND | O_NONBLOCK | O_NOFOLLOW : O_EXCL), 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        if append { written = max(0, Int(lseek(fd, 0, SEEK_END))) }
+        if append {
+            var info = stat()
+            var failure: Error?
+            if fstat(fd, &info) != 0 {
+                failure = POSIXError(.init(rawValue: errno) ?? .EIO)
+            } else if info.st_mode & S_IFMT != S_IFREG {
+                failure = TaskStore.Failure.notRegularFile
+            }
+            if let failure {
+                Darwin.close(fd)
+                throw failure
+            }
+            written = max(0, Int(info.st_size))
+        }
         self.limit = max(0, limit)
         footerReserve = min(512, self.limit / 4)
         noteBudget = min(16 * 1024, self.limit / 4)
@@ -556,6 +569,7 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
     private let grace: TimeInterval
     private let lock = NSLock()
     private var reason: RunStatus?
+    private var exitTime: Date?
     private var outcome: RunOutcome?
     private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
     private var source: DispatchSourceProcess?
@@ -594,19 +608,26 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
     private func check() {
         guard !alive else { return }
         lock.lock()
-        guard outcome == nil else { lock.unlock(); return }
-        var result = RunOutcome(status: reason ?? .interrupted,
-                                summary: reason == nil ? "The app restarted during this run; the exit code is unknown." : nil,
-                                endedAt: Date())
-        log?.footer("finished \(TaskLogWriter.timestamp()): \(result.status.rawValue) (exit code unknown)")
-        log?.close()
-        result.summary = log?.summary(addingFailureTo: result.summary) ?? result.summary
-        outcome = result
-        let pending = waiters
-        waiters = []
+        guard exitTime == nil else { lock.unlock(); return }
+        let endedAt = Date()
+        exitTime = endedAt
+        let reason = self.reason
         source?.cancel()
         poll?.cancel()
         lock.unlock()
+
+        var result = RunOutcome(status: reason ?? .interrupted,
+                                summary: reason == nil ? "The app restarted during this run; the exit code is unknown." : nil,
+                                endedAt: endedAt)
+        log?.footer("finished \(TaskLogWriter.timestamp()): \(result.status.rawValue) (exit code unknown)")
+        log?.close()
+        result.summary = log?.summary(addingFailureTo: result.summary) ?? result.summary
+        let pending = lock.withLock {
+            outcome = result
+            let pending = waiters
+            waiters = []
+            return pending
+        }
         pending.forEach { $0.resume(returning: result) }
     }
 
@@ -614,7 +635,7 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
 
     var endedAt: Date? {
         lock.lock(); defer { lock.unlock() }
-        return outcome?.endedAt
+        return exitTime
     }
     func resume() {}
     func abortBeforeResume() {}
@@ -622,7 +643,7 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
 
     private func terminate(_ reason: RunStatus) {
         lock.lock()
-        guard outcome == nil, self.reason == nil else { lock.unlock(); return }
+        guard exitTime == nil, self.reason == nil else { lock.unlock(); return }
         self.reason = reason
         lock.unlock()
         guard alive else { check(); return }

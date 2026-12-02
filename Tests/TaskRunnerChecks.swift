@@ -225,13 +225,23 @@ enum TaskRunnerChecks {
         // Adoption after a restart: identity checked, outcome is "interrupted" with unknown code.
         let orphan = request(["/bin/sleep", "1"])
         let orphanRun = try start(orphan)
+        let fifo = work.appendingPathComponent("not-a-run-log")
+        expect(mkfifo(fifo.path, 0o600) == 0, "prepare non-regular log fixture")
+        let fifoReader = open(fifo.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        expect(fifoReader >= 0, "open the fixture so an append would otherwise succeed")
+        defer { close(fifoReader) }
+        do {
+            _ = try TaskLogWriter(url: fifo, limit: 1024, append: true)
+            fatalError("adopted log unexpectedly opened a FIFO")
+        } catch TaskStore.Failure.notRegularFile {}
+
         let adopted = launcher.adopt(pid: orphanRun.pid, seconds: orphanRun.pidStartSeconds, microseconds: orphanRun.pidStartMicroseconds,
                                      timeout: 30, logURL: orphan.logURL)
         expect(adopted != nil, "a live run can be adopted")
         expect(launcher.adopt(pid: orphanRun.pid, seconds: orphanRun.pidStartSeconds + 1, microseconds: 0, timeout: 30, logURL: nil) == nil,
                "a different process with the same PID is not adopted")
         outcome = await adopted!.waitForExit()
-        expect(outcome.status == .interrupted, "adopted run ends as interrupted: \(outcome)")
+        expect(outcome.status == .interrupted && adopted?.endedAt == outcome.endedAt, "adopted run ends as interrupted: \(outcome)")
         _ = await orphanRun.waitForExit()
 
         // Suspended start: nothing runs before resume(), and aborting the owned child never resumes it.
