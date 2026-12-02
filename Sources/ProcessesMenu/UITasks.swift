@@ -1,5 +1,83 @@
 import AppKit
 
+/// At most one executable lookup runs per preview. Source changes replace the queued lookup.
+@MainActor
+final class TaskPreviewResolver {
+    struct Lookup: Equatable, Sendable {
+        let executable: String
+        let path: String
+
+        func resolve() -> Executable {
+            let expanded = (executable as NSString).expandingTildeInPath
+            let resolved = TaskDefinition.resolveExecutable(expanded, path: path)
+            return Executable(path: resolved ?? expanded, isExecutable: resolved?.hasPrefix("/") == true)
+        }
+    }
+
+    struct Executable: Sendable {
+        let path: String
+        let isExecutable: Bool
+    }
+
+    struct Command: Equatable {
+        let argv: [String]
+        let executableMissing: Bool
+    }
+
+    private let resolve: @Sendable (Lookup) async -> Executable
+    private var requested: (lookup: Lookup, onResolved: () -> Void)?
+    private var lookupInFlight = false
+    private var cached: (lookup: Lookup, executable: Executable)?
+
+    init(resolve: @escaping @Sendable (Lookup) async -> Executable = { lookup in
+        await Task.detached(priority: .utility) { lookup.resolve() }.value
+    }) {
+        self.resolve = resolve
+    }
+
+    func cancelPendingLookup() { requested = nil }
+
+    func command(for task: TaskDefinition?, onResolved: @escaping () -> Void) -> Command? {
+        guard let task else {
+            cancelPendingLookup()
+            return nil
+        }
+        if task.mode == .shell {
+            requested = nil
+            return Command(argv: task.argv(), executableMissing: false)
+        }
+        if task.executable.isEmpty {
+            requested = nil
+            return Command(argv: [""] + task.arguments, executableMissing: true)
+        }
+
+        let lookup = Lookup(executable: task.executable, path: task.environment["PATH"] ?? task.effectivePath)
+        if let cached, cached.lookup == lookup {
+            requested = nil
+            return Command(argv: [cached.executable.path] + task.arguments, executableMissing: !cached.executable.isExecutable)
+        }
+        requested = (lookup, onResolved)
+        startLookup()
+        return nil
+    }
+
+    private func startLookup() {
+        guard !lookupInFlight, let lookup = requested?.lookup else { return }
+        lookupInFlight = true
+        Task { [weak self, resolve] in
+            let executable = await resolve(lookup)
+            guard let self else { return }
+            lookupInFlight = false
+            if let requested, requested.lookup == lookup {
+                self.requested = nil
+                cached = (lookup, executable)
+                requested.onResolved()
+            }
+            startLookup()
+        }
+    }
+}
+
 /// What one task row shows, captured from the scheduler at rebuild time.
 struct TaskRowModel: Equatable {
     /// Relative dates and localized clock times can change while run dates stay the same.
@@ -30,7 +108,7 @@ struct TaskRowModel: Equatable {
     let dateContext: DateContext
 
     @MainActor
-    init(_ task: TaskDefinition, scheduler: TaskScheduler, expanded: Bool, dateContext: DateContext, completedTail: (RunRecord) -> [String]) {
+    init(_ task: TaskDefinition, scheduler: TaskScheduler, expanded: Bool, dateContext: DateContext, command: TaskPreviewResolver.Command? = nil, completedTail: (RunRecord) -> [String]) {
         self.task = task
         self.dateContext = dateContext
         status = scheduler.status(task.id)
@@ -45,7 +123,8 @@ struct TaskRowModel: Equatable {
         let path = hasLiveOutput ? runtime?.current?.logPath : completedRun?.logPath
         logPath = path
         logAvailable = path.map { FileManager.default.fileExists(atPath: $0) } ?? false
-        commandText = expanded ? TaskDetailsCell.commandText(task) : ""
+        commandText = expanded ? command.map { $0.argv.map(LiveTaskProcess.quoted).joined(separator: " ") }
+            ?? "Resolving executable…" : ""
         tail = liveTail ?? completedRun.map(completedTail) ?? []
     }
 }
@@ -232,10 +311,6 @@ final class TaskDetailsCell: NSTableCellView {
     override var isFlipped: Bool { true }
 
     static let mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-
-    static func commandText(_ task: TaskDefinition) -> String {
-        task.argv().map(LiveTaskProcess.quoted).joined(separator: " ")
-    }
 
     static func fieldValues(_ model: TaskRowModel, now: Date = Date()) -> [(String, String, Bool)] {
         let task = model.task

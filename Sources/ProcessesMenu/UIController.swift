@@ -130,6 +130,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     var onOpenWindow: (() -> Void)?
     private let editorWindow = TaskEditorWindow()
     private var expandedTask: String?
+    private let taskPreview = TaskPreviewResolver()
     private var fullTaskHistory = false
     private var taskTicker: Timer?
     private var completedTaskTails: [String: (runID: String, path: String, lines: [String])] = [:]
@@ -452,6 +453,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         timer = nil
         taskTicker?.invalidate()
         taskTicker = nil
+        taskPreview.cancelPendingLookup()
         if backgroundUpdates { scheduleRefresh(every: 15, tolerance: 3) }
         // A pending snapshot and stop continue when the popover closes.
     }
@@ -574,6 +576,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         guard panelIsOpen else { return }
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if !query.isEmpty, tabs.selectedSegment != Self.tasksTab, projectByPID == nil { indexProjects() }
+        if tabs.selectedSegment != Self.tasksTab { taskPreview.cancelPendingLookup() }
         var nextRows: [ProcessRow] = []
         var processCount = 0
         let now = Int(Date().timeIntervalSince1970)
@@ -944,7 +947,11 @@ func uiProcessCount(_ count: Int) -> String {
 
 extension ProcessListController {
     private func appendTaskRows(query: String, rows: inout [ProcessRow]) {
-        guard let scheduler else { rows.append(.message("Background tasks are not available")); return }
+        guard let scheduler else {
+            taskPreview.cancelPendingLookup()
+            rows.append(.message("Background tasks are not available"))
+            return
+        }
         if let error = scheduler.configError {
             let copy = error.backup.map { " A copy is at \(($0 as NSString).abbreviatingWithTildeInPath)." } ?? ""
             rows.append(.notice("⚠ \(error.message) Nothing will run.\(copy)", error.backup == nil ? nil : "Start over…") { [weak self] in
@@ -973,9 +980,11 @@ extension ProcessListController {
             rows.append(.message("No results found"))
         }
         let dateContext = TaskRowModel.DateContext()
+        let expandedDefinition = tasks.first { $0.id == expandedTask }
+        let command = taskPreview.command(for: expandedDefinition) { [weak self] in self?.tasksDidChange() }
         for task in tasks {
             let expanded = expandedTask == task.id
-            let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded, dateContext: dateContext) { run in
+            let model = TaskRowModel(task, scheduler: scheduler, expanded: expanded, dateContext: dateContext, command: command) { run in
                 completedTail(for: task.id, run: run)
             }
             rows.append(.task(model, expanded))

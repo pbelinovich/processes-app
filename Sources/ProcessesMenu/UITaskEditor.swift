@@ -49,6 +49,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     private var initialForm: TaskDefinition?
     private var initialArguments = ""
     private var initialEnvironment = ""
+    private let previewResolver = TaskPreviewResolver()
+    private var previewContent: PreviewContent?
     var onSave: ((TaskDefinition, TaskDefinition?) throws -> Void)?
     var onClose: (() -> Void)?
 
@@ -71,6 +73,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     let environment = TaskEditorController.textView()
     let preview = TaskEditorController.textView()
     let errors = NSTextField(wrappingLabelWithString: "")
+    private let saveButton = PointerButton(title: "", target: nil, action: nil)
     private var executableRow: NSGridRow!
     private var argumentsRow: NSGridRow!
     private var scriptRow: NSGridRow!
@@ -241,9 +244,11 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
 
         let cancel = PointerButton(title: "Cancel", target: self, action: #selector(cancel))
         cancel.keyEquivalent = "\u{1b}"
-        let save = PointerButton(title: isNew ? "Add Task" : "Save", target: self, action: #selector(saveTask))
-        save.keyEquivalent = "\r"
-        let buttons = NSStackView(views: [cancel, save])
+        saveButton.title = isNew ? "Add Task" : "Save"
+        saveButton.target = self
+        saveButton.action = #selector(saveTask)
+        saveButton.keyEquivalent = "\r"
+        let buttons = NSStackView(views: [cancel, saveButton])
         let root = UIBackgroundView()
         for child in [grid, buttons] as [NSView] {
             child.translatesAutoresizingMaskIntoConstraints = false
@@ -350,18 +355,48 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         return result
     }
 
-    static func previewText(_ task: TaskDefinition) -> String {
-        guard !task.hasEmbeddedNUL else { return "Task fields must not contain NUL characters." }
-        let argv = task.argv()
-        var lines = ["As \(NSUserName()), without administrator rights:"]
-        for (index, argument) in argv.enumerated() { lines.append("  [\(index)] \(argument)") }
-        if task.mode == .direct, !argv[0].hasPrefix("/") || !FileManager.default.isExecutableFile(atPath: argv[0]) {
-            lines.append("  ⚠ “\(task.executable)” is not an executable in PATH")
+    private struct PreviewContent: Equatable {
+        let command: TaskPreviewResolver.Command?
+        let executable: String
+        let folder: String
+        let path: String
+        let environmentKeys: [String]
+        let hasEmbeddedNUL: Bool
+
+        var isResolving: Bool { !hasEmbeddedNUL && command == nil }
+
+        var text: String {
+            guard !hasEmbeddedNUL else { return "Task fields must not contain NUL characters." }
+            var lines = ["As \(NSUserName()), without administrator rights:"]
+            if let command {
+                for (index, argument) in command.argv.enumerated() { lines.append("  [\(index)] \(argument)") }
+                if command.executableMissing { lines.append("  ⚠ “\(executable)” is not an executable in PATH") }
+            } else {
+                lines.append("  Resolving executable…")
+            }
+            lines.append("in   \((folder as NSString).expandingTildeInPath)")
+            lines.append("PATH \(path)")
+            if !environmentKeys.isEmpty {
+                lines.append("+ \(environmentKeys.count) variable(s): " + environmentKeys.joined(separator: ", "))
+            }
+            return lines.joined(separator: "\n")
         }
-        lines.append("in   \(task.expandedWorkingDirectory)")
-        lines.append("PATH \(task.environment["PATH"] ?? task.effectivePath)")
-        if !task.environment.isEmpty { lines.append("+ \(task.environment.count) variable(s): " + task.environment.keys.sorted().joined(separator: ", ")) }
-        return lines.joined(separator: "\n")
+    }
+
+    private func updatePreview(_ task: TaskDefinition) {
+        let invalid = task.hasEmbeddedNUL
+        let command = previewResolver.command(for: invalid ? nil : task) { [weak self] in
+            guard let self else { return }
+            updatePreview(current())
+        }
+        let content = PreviewContent(command: command, executable: task.mode == .direct ? task.executable : "",
+                                     folder: task.workingDirectory, path: task.environment["PATH"] ?? task.effectivePath,
+                                     environmentKeys: task.environment.keys.sorted(), hasEmbeddedNUL: invalid)
+        guard content != previewContent else { return }
+        previewContent = content
+        saveButton.isEnabled = !content.isResolving
+        let text = content.text
+        if preview.string != text { preview.string = text }
     }
 
     @objc func changed() {
@@ -374,8 +409,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         timeRow.isHidden = schedule == 0
         weekdayRow.isHidden = schedule != 2
         limit.isEnabled = limitEnabled.state == .on
-        let value = current()
-        preview.string = Self.previewText(value)
+        updatePreview(current())
         errors.stringValue = ""
     }
 
@@ -406,6 +440,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
 
     @objc func saveTask() {
         let value = current()
+        updatePreview(value)
+        guard previewContent?.isResolving != true else { return }
         let problems = value.validationErrors
         guard problems.isEmpty else {
             let examples = Array(problems.prefix(3))
