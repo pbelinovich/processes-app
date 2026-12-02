@@ -19,7 +19,7 @@ final class Posted: @unchecked Sendable { var items: [(name: String, scope: Stri
 @main
 enum TaskCLIChecks {
     @MainActor
-    static func main() throws {
+    static func main() async throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-cli-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let work = root.appendingPathComponent("work")
@@ -86,7 +86,7 @@ enum TaskCLIChecks {
 
         // A running app with a scheduler over the same files.
         let scheduler = TaskScheduler(store: store, launcher: NoLauncher(), network: Online())
-        scheduler.start()
+        await scheduler.start()
 
         // Minimal JSON: defaults fill the rest; argv is reported back.
         let added = cli("--add-task", "-", stdin: """
@@ -96,7 +96,7 @@ enum TaskCLIChecks {
         expect(added.code == 0 && added.output.contains("\"/bin/echo\"") && added.output.contains("\"a b\"") && added.output.contains("Saved."), "added: \(added.output)")
         expect(posted.items.last?.name == TaskCLI.changedNotification && posted.items.last?.scope == store.notificationScope
                && posted.items.last?.scope != otherStore.notificationScope, "only the matching store is told to reload")
-        scheduler.reloadFromDisk()
+        await scheduler.reloadFromDisk()
         expect(scheduler.tasks.map(\.id) == ["hello"] && scheduler.runtime("hello") != nil && scheduler.nextRun("hello") != nil,
                "the running app picks up the new task with a schedule")
         var editTime = Date(timeIntervalSince1970: 1_800_000_000)
@@ -132,7 +132,7 @@ enum TaskCLIChecks {
         // Partial update keeps other fields.
         let updated = cli("--update-task", "-", stdin: #"{"id":"hello","schedule":{"daily":{"hour":7,"minute":15}},"needsNetwork":true}"#)
         expect(updated.code == 0, "update: \(updated.output)")
-        scheduler.reloadFromDisk()
+        await scheduler.reloadFromDisk()
         expect(scheduler.tasks[0].schedule == .daily(hour: 7, minute: 15) && scheduler.tasks[0].needsNetwork
                && scheduler.tasks[0].arguments == ["a b", "c"], "only given fields change")
         var validationCount = 0
@@ -158,7 +158,7 @@ enum TaskCLIChecks {
         edited.name = "From the editor"
         let commandChange = cli("--update-task", "-", stdin: #"{"id":"hello","enabled":false,"arguments":["CLI argument"]}"#)
         expect(commandChange.code == 0, "a CLI edit lands while the editor is open")
-        try scheduler.update(edited, original: opened)
+        try await scheduler.update(edited, original: opened)
         expect(scheduler.tasks[0].name == "From the editor" && !scheduler.tasks[0].enabled
                && scheduler.tasks[0].arguments == ["CLI argument"], "saving a stale editor merges only its own changes")
         expect(cli("--enable-task", "hello").code == 0, "restore task after editor checks")
@@ -168,26 +168,26 @@ enum TaskCLIChecks {
             #"{"id":"hello","environment":{"PATH":"/bin:/usr/bin"}}"#,
             #"{"id":"hello","workingDirectory":"\#(root.path)"}"#,
         ] {
-            scheduler.reloadFromDisk()
+            await scheduler.reloadFromDisk()
             let previewed = scheduler.tasks[0]
             var proposed = previewed
             proposed.arguments = ["editor argument"]
             expect(cli("--update-task", "-", stdin: update).code == 0, "CLI updates an execution input")
             do {
-                try scheduler.update(proposed, original: previewed)
+                try await scheduler.update(proposed, original: previewed)
                 fatalError("an execution input changed after the preview")
             } catch TaskScheduler.EditError.commandConflict(let latest) {
                 expect(!latest.hasSameExecutionContext(as: previewed) && latest.arguments == previewed.arguments,
                        "the editor receives the latest task and the conflicting save is refused")
             }
         }
-        scheduler.reloadFromDisk()
+        await scheduler.reloadFromDisk()
         let overridden = scheduler.tasks[0]
         var renamed = overridden
         renamed.name = "Editor name with an unchanged effective PATH"
         expect(cli("--update-task", "-", stdin: #"{"id":"hello","path":"/usr/local/bin:/bin"}"#).code == 0,
                "the CLI changes the path shadowed by the environment override")
-        try scheduler.update(renamed, original: overridden)
+        try await scheduler.update(renamed, original: overridden)
 
         let oldTask = scheduler.tasks[0]
         validate = { candidate in
@@ -202,34 +202,35 @@ enum TaskCLIChecks {
         expect(staleUpdate.code == 1 && staleUpdate.output.contains("replaced"), "CLI update rejects a replacement during validation")
         var staleEdit = oldTask
         staleEdit.timeoutMinutes += 1
-        for action in [
-            { try scheduler.update(staleEdit, original: oldTask) },
-            { try scheduler.setEnabled(oldTask, false) },
-            { try scheduler.delete(oldTask) },
-        ] {
+        let staleActions: [() async throws -> Void] = [
+            { try await scheduler.update(staleEdit, original: oldTask) },
+            { try await scheduler.setEnabled(oldTask, false) },
+            { try await scheduler.delete(oldTask) },
+        ]
+        for action in staleActions {
             do {
-                try action()
+                try await action()
                 fatalError("a stale action modified the replacement")
             } catch TaskScheduler.EditError.staleTask {}
         }
         guard case .loaded(let replacement) = store.loadConfig() else { fatalError() }
         expect(replacement.tasks.first?.name == "Replacement" && replacement.tasks.first?.enabled == true
                && replacement.tasks.first?.timeoutMinutes == oldTask.timeoutMinutes, "replacement is unchanged")
-        scheduler.reloadFromDisk()
+        await scheduler.reloadFromDisk()
 
         // The app and the command line edit the same file without losing each other's changes.
         var second = TaskDefinition(name: "From app", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 30))
         second.id = "app"
         let third = cli("--add-task", "-", stdin: #"{"id":"cli","name":"From CLI","executable":"/bin/echo","workingDirectory":"\#(work.path)","schedule":{"interval":{"minutes":5}}}"#)
         expect(third.code == 0, "third: \(third.output)")
-        try scheduler.add(second) // app has not reloaded yet: must not drop "cli"
+        try await scheduler.add(second) // app has not reloaded yet: must not drop "cli"
         expect(Set(scheduler.tasks.map(\.id)) == ["hello", "cli", "app"], "app edit merges with the CLI edit: \(scheduler.tasks.map(\.id))")
         guard case .loaded(let disk) = store.loadConfig() else { fatalError() }
         expect(Set(disk.tasks.map(\.id)) == ["hello", "cli", "app"], "file holds all three")
 
         // Enable/disable/remove and list.
         expect(cli("--disable-task", "cli").code == 0, "disable")
-        scheduler.reloadFromDisk()
+        await scheduler.reloadFromDisk()
         expect(scheduler.status("cli") == .disabled && scheduler.nextRun("cli") == nil, "disabled via CLI")
         let listed = cli("--list-tasks")
         let array = try JSONSerialization.jsonObject(with: Data(listed.output.utf8)) as! [[String: Any]]
@@ -280,7 +281,7 @@ enum TaskCLIChecks {
         expect(cli("--remove-task", "cli").code == 0 && !FileManager.default.fileExists(atPath: disabledLogs.path),
                "remove without the app deletes logs too")
         running = true
-        scheduler.reloadFromDisk()
+        await scheduler.reloadFromDisk()
         expect(Set(scheduler.tasks.map(\.id)) == ["hello", "app"] && scheduler.runtime("cli") == nil, "removal applied")
 
         let old = scheduler.tasks.first { $0.id == "hello" }!
@@ -296,7 +297,7 @@ enum TaskCLIChecks {
         let newLogs = store.logDirectory(recreated.id, creationID: recreated.creationID)
         let newLog = newLogs.appendingPathComponent("run.log")
         try store.write(Data("new".utf8), to: newLog)
-        scheduler.reloadFromDisk()
+        await scheduler.reloadFromDisk()
         let newFiles = try FileManager.default.contentsOfDirectory(atPath: newLogs.path)
         expect(oldLogs != newLogs && !FileManager.default.fileExists(atPath: oldLogs.path) && newFiles == ["run.log"]
                && FileManager.default.fileExists(atPath: priorPath.path), "cleanup touches only the old generation and unowned logs are not inherited")
@@ -328,12 +329,12 @@ enum TaskCLIChecks {
         let sharedLog = store.logsURL.appendingPathComponent("a_b/shared.log")
         for log in [legacyLog, sharedLog] { try store.write(Data("old".utf8), to: log) }
         try store.save(TaskConfig(tasks: [migration, dot, underscore]))
-        scheduler.reloadFromDisk()
+        await scheduler.reloadFromDisk()
         let migrated = store.logDirectory(migration.id).appendingPathComponent("old.log")
         expect(FileManager.default.fileExists(atPath: migrated.path), "a unique legacy folder is migrated")
         try store.write(Data("other".utf8), to: store.logDirectory(underscore.id).appendingPathComponent("other.log"))
-        try scheduler.delete(dot)
-        try scheduler.delete(underscore)
+        try await scheduler.delete(dot)
+        try await scheduler.delete(underscore)
         store.removeLogs("")
         expect(FileManager.default.fileExists(atPath: sharedLog.path) && FileManager.default.fileExists(atPath: migrated.path),
                "removing task ids cannot delete ambiguous or unrelated logs")
@@ -345,9 +346,9 @@ enum TaskCLIChecks {
         let caseLog = store.logsURL.appendingPathComponent("LegacyCase/case.log")
         try store.write(Data("case".utf8), to: caseLog)
         try store.save(TaskConfig(tasks: [upper, lower]))
-        scheduler.reloadFromDisk()
-        try scheduler.delete(lower)
-        try scheduler.delete(upper)
+        await scheduler.reloadFromDisk()
+        try await scheduler.delete(lower)
+        try await scheduler.delete(upper)
         expect(FileManager.default.fileExists(atPath: caseLog.path), "deleting case aliases never reassigns a legacy shared folder")
 
         let mixedID = "mixed"
@@ -385,7 +386,7 @@ enum TaskCLIChecks {
         try store.write(Data("{broken".utf8), to: store.configURL)
         let refused = cli("--add-task", "-", stdin: #"{"name":"x","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#)
         expect(refused.code == 1 && (try? String(contentsOf: store.configURL, encoding: .utf8)) == "{broken", "damaged config left intact")
-        scheduler.reloadFromDisk()
+        await scheduler.reloadFromDisk()
         expect(scheduler.configError != nil && scheduler.nextWake == nil, "the app stops scheduling when the file is damaged")
         let firstBackup = scheduler.configError?.backup
         expect(firstBackup != nil, "damage has a backup")

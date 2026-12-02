@@ -80,8 +80,7 @@ enum TaskUIChecks {
         let list = ProcessListController(captureSnapshot: { _ in .empty }, sleepControl: sleep,
             sampleSystem: { .init(cpuPercent: nil, memoryBytes: nil, freeDiskBytes: nil, uptime: 0) },
             taskDateContext: { .init(now: displayNow, calendar: utc) })
-        list.scheduler = try UITaskFixtures.scheduler(in: directory, now: fixtureNow)
-        list.scheduler?.calendar = { utc }
+        list.scheduler = try await UITaskFixtures.scheduler(in: directory, now: fixtureNow, calendar: utc)
         list.selectTab(ProcessListController.tasksTab)
         list.startUpdating()
         defer { list.stopUpdating() }
@@ -122,10 +121,10 @@ enum TaskUIChecks {
         }
 
         var index = 0
-        func controller(dark: Bool, login: Bool = true, network: any NetworkWaiter = FixtureNetwork()) throws -> (ProcessListController, NSWindow) {
+        func controller(dark: Bool, login: Bool = true, network: any NetworkWaiter = FixtureNetwork()) async throws -> (ProcessListController, NSWindow) {
             index += 1
             let controller = ProcessListController()
-            controller.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("store-\(index)"), network: network)
+            controller.scheduler = try await UITaskFixtures.scheduler(in: root.appendingPathComponent("store-\(index)"), network: network)
             controller.loginItemEnabled = { login }
             let window = NSWindow(contentViewController: controller)
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -146,7 +145,7 @@ enum TaskUIChecks {
         }
 
         for dark in [true, false] {
-            let (list, window) = try controller(dark: dark)
+            let (list, window) = try await controller(dark: dark)
             await Task.yield()
             layout(list, window)
             try cache(list.view, name: dark ? "tasks-dark" : "tasks-light")
@@ -162,7 +161,7 @@ enum TaskUIChecks {
             }
             withExtendedLifetime(window) {}
             // A fresh controller: resizing an already laid-out offscreen window does not move the header.
-            let (expanded, expandedWindow) = try controller(dark: dark)
+            let (expanded, expandedWindow) = try await controller(dark: dark)
             expanded.toggleTask("report")
             try await waitUntil {
                 expanded.rows.contains { if case .taskDetails(let model, _) = $0 { return model.commandText.hasPrefix("/opt/homebrew/bin/gh") }; return false }
@@ -174,7 +173,7 @@ enum TaskUIChecks {
 
         // Interactions and states.
         let network = HeldNetwork()
-        let (list, window) = try controller(dark: true, login: false, network: network)
+        let (list, window) = try await controller(dark: true, login: false, network: network)
         let storeDirectory = root.appendingPathComponent("store-\(index)")
         layout(list, window)
         precondition(list.openAtLogin.state == .off && list.openAtLogin.title == "Open at login", "login checkbox reflects the system state")
@@ -229,7 +228,7 @@ enum TaskUIChecks {
         // Size a fresh offscreen window around the expanded row before laying it out.
         let ticking = ProcessListController()
         let run = FixtureRun()
-        ticking.scheduler = try UITaskFixtures.scheduler(in: root.appendingPathComponent("ticker"), run: run)
+        ticking.scheduler = try await UITaskFixtures.scheduler(in: root.appendingPathComponent("ticker"), run: run)
         ticking.selectTab(ProcessListController.tasksTab)
         ticking.showCachedRows()
         ticking.toggleTask("sync")
@@ -276,7 +275,7 @@ enum TaskUIChecks {
         guard case .taskDetails(let cachedReport, _) = list.rows[completedDetail] else { fatalError() }
         precondition(cachedReport.tail == originalReport.tail, "A finished run's immutable log tail is cached across redraws")
 
-        scheduler.runNow("report")
+        try await scheduler.runNow("report")
         for _ in 0..<100 {
             if await network.isWaiting { break }
             try await Task.sleep(for: .milliseconds(10))
@@ -290,7 +289,7 @@ enum TaskUIChecks {
         let pendingLabels = pendingCell.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }.map(\.stringValue)
         precondition(pendingLabels.contains("Output of the last run") && !pendingLabels.contains("Output (live)"),
                      "A pending run labels the displayed output and log as belonging to the previous run")
-        scheduler.stop("report")
+        try await scheduler.stop("report")
         await network.release()
 
         list.activateRow(taskRow(list, "backup"))
@@ -315,11 +314,13 @@ enum TaskUIChecks {
         try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
         cell.toggle.state = .off
         cell.toggle.sendAction(cell.toggle.action, to: cell.toggle.target)
+        try await waitUntil { cell.toggle.isEnabled }
         precondition(scheduler.tasks.first { $0.id == "report" }?.enabled == true && cell.toggle.state == .on,
                      "A failed config transaction restores the displayed switch from the committed task")
         try FileManager.default.removeItem(at: lock)
         cell.toggle.state = .off
         cell.toggle.sendAction(cell.toggle.action, to: cell.toggle.target)
+        try await waitUntil { cell.toggle.isEnabled && scheduler.status("report") == .disabled }
         precondition(scheduler.tasks.first { $0.id == "report" }?.enabled == false && scheduler.status("report") == .disabled, "switch disables the task")
         precondition(list.rows.contains { if case .task(let model, _) = $0 { return model.task.id == "report" && !model.task.enabled }; return false }, "row reflects it")
         withExtendedLifetime(window) {}
@@ -405,7 +406,7 @@ enum TaskUIChecks {
         _ = conflictingEditor.view
         var closed = false
         conflictingEditor.onClose = { closed = true }
-        conflictingEditor.onSave = { try scheduler.update($0, original: $1!) }
+        conflictingEditor.onSave = { try await scheduler.update($0, original: $1!) }
         conflictingEditor.executable.stringValue = "/usr/bin/false"
         conflictingEditor.changed()
         try await waitUntil { conflictingEditor.preview.string.contains("/usr/bin/false") }
@@ -415,11 +416,13 @@ enum TaskUIChecks {
             config.tasks[index].script = "echo latest"
         }
         conflictingEditor.saveTask()
+        try await waitUntil { conflictingEditor.preview.string.contains("echo latest") }
         precondition(!closed && conflictingEditor.errors.stringValue == TaskScheduler.EditError.commandConflict(conflictingEditor.current()).localizedDescription
                      && conflictingEditor.current().argv() == ["/bin/zsh", "-c", "echo latest"]
                      && conflictingEditor.preview.string.contains("echo latest"), "a command conflict refreshes the form and refuses the save")
         conflictingEditor.script.string = "echo reapplied"
         conflictingEditor.saveTask()
+        try await waitUntil { closed }
         precondition(closed && scheduler.tasks.first { $0.id == original.id }?.script == "echo reapplied",
                      "reapplying the command uses the refreshed baseline")
         let oldBin = root.appendingPathComponent("old-bin", isDirectory: true)
