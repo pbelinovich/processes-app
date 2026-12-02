@@ -344,16 +344,33 @@ struct TaskStore: Sendable {
         }
     }
 
-    /// Keeps the newest `logsPerTask` logs, never touching `keep`.
+    func runLogURL(taskID: String, creationID: UUID?, runID: String, startedAt: Date) -> URL {
+        let stamp = Self.stampFormatter.string(from: startedAt)
+        return logDirectory(taskID, creationID: creationID).appendingPathComponent("\(stamp)-\(runID).log")
+    }
+
+    /// Keeps the newest `logsPerTask` logs by absolute start time, protecting any active log.
     func pruneLogs(_ taskID: String, creationID: UUID? = nil, keep: Set<String> = []) {
         let directory = logDirectory(taskID, creationID: creationID)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
-        // Names start with a sortable timestamp.
-        let logs = names.filter { $0.hasSuffix(".log") }.sorted()
-        for name in logs.dropLast(Self.logsPerTask) {
-            let path = directory.appendingPathComponent(name).path
-            if !keep.contains(path) { unlink(path) }
+        let logs = names.filter { $0.hasSuffix(".log") }.map { directory.appendingPathComponent($0) }
+        let candidates = logs.filter { !keep.contains($0.path) }
+        let limit = max(0, Self.logsPerTask - (logs.count - candidates.count))
+        guard candidates.count > limit else { return }
+        let dated = candidates.map { (url: $0, start: Self.logStart($0)) }
+        let oldestFirst = dated.sorted { left, right in
+            left.start == right.start ? left.url.lastPathComponent < right.url.lastPathComponent : left.start < right.start
         }
+        for log in oldestFirst.dropLast(limit) { unlink(log.url.path) }
+    }
+
+    private static func logStart(_ url: URL) -> Date {
+        let name = url.lastPathComponent
+        let stamp = String(name.prefix(20))
+        if stamp.hasSuffix("Z"), name.dropFirst(20).first == Character("-"),
+           let utc = stampFormatter.date(from: stamp) { return utc }
+        // Legacy names were local wall time. The file birth survives appends and renames.
+        return (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
     }
 
     func removeLogs(_ taskID: String, creationID: UUID? = nil) {
@@ -494,10 +511,12 @@ struct TaskStore: Sendable {
         }
     }
 
-    static let stampFormatter: DateFormatter = {
+    private static let stampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd-HHmmss.SSS'Z'"
         return formatter
     }()
 

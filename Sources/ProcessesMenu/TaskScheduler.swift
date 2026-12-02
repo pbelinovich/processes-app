@@ -260,7 +260,7 @@ final class TaskScheduler {
         guard configError == nil, let task = config.tasks.first(where: { $0.id == id }), let taskState = state.tasks[id],
               taskState.current?.runID == runID else { return }
         let startedAt = now()
-        let logURL = store.logDirectory(id, creationID: task.creationID).appendingPathComponent("\(TaskStore.stampFormatter.string(from: startedAt))-\(runID).log")
+        let logURL = store.runLogURL(taskID: id, creationID: task.creationID, runID: runID, startedAt: startedAt)
         var request = LaunchRequest(taskID: id, runID: runID, name: task.name, argv: task.argv(),
                                     workingDirectory: task.expandedWorkingDirectory,
                                     environment: LaunchRequest.environment(for: task, runID: runID),

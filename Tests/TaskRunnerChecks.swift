@@ -300,15 +300,37 @@ enum TaskRunnerChecks {
         expect(kill(selfStopped.pid, SIGCONT) == 0, "the stopped process was left alone")
         _ = await selfStopped.waitForExit()
 
-        // Log retention: at most 50 per task, newest kept.
+        // The first 49 logs have newer starts. Of the two fall-back runs, keep the
+        // later absolute start even though its local timestamp sorts before the first.
         let retention = TaskDefinition(name: "r", executable: "/bin/echo", workingDirectory: work.path, schedule: .interval(minutes: 1))
-        try store.prepareDirectory(store.logDirectory(retention.id))
-        for index in 0..<57 {
-            try store.write(Data("x".utf8), to: store.logDirectory(retention.id).appendingPathComponent(String(format: "20261201-%06d-r.log", index)))
+        let retentionDir = store.logDirectory(retention.id)
+        let firstStart = ISO8601DateFormatter().date(from: "2026-10-25T00:55:00Z")!
+        let secondStart = ISO8601DateFormatter().date(from: "2026-10-25T01:05:00Z")!
+        let older = retentionDir.appendingPathComponent("20261025-025500-first.log")
+        let newer = retentionDir.appendingPathComponent("20261025-020500-second.log")
+        for (file, startedAt) in [(older, firstStart), (newer, secondStart)] {
+            try store.write(Data("x".utf8), to: file)
+            try FileManager.default.setAttributes([.creationDate: startedAt], ofItemAtPath: file.path)
         }
+        let newLog = store.runLogURL(taskID: retention.id, creationID: nil, runID: "new", startedAt: secondStart + 1)
+        for index in 0..<49 {
+            let file = store.runLogURL(taskID: retention.id, creationID: nil, runID: "n\(index)", startedAt: secondStart + Double(index + 1))
+            try store.write(Data("x".utf8), to: file)
+            // File birth and modification time disagree with the stored absolute start.
+            try FileManager.default.setAttributes([.creationDate: firstStart - 60], ofItemAtPath: file.path)
+        }
+        expect(newLog.lastPathComponent.hasPrefix("20261025-010501.000Z"), "new names encode a UTC start")
         store.pruneLogs(retention.id)
-        let kept = try FileManager.default.contentsOfDirectory(atPath: store.logDirectory(retention.id).path).sorted()
-        expect(kept.count == 50 && kept.first == "20261201-000007-r.log", "keeps the newest 50 logs")
+        let kept = try FileManager.default.contentsOfDirectory(atPath: retentionDir.path)
+        expect(kept.count == 50 && !kept.contains(older.lastPathComponent) && kept.contains(newer.lastPathComponent),
+               "keeps the newest 50 by absolute start across the repeated hour")
+
+        try store.write(Data("old active log".utf8), to: older)
+        try FileManager.default.setAttributes([.creationDate: firstStart], ofItemAtPath: older.path)
+        store.pruneLogs(retention.id, keep: [older.path])
+        let keepingActive = try FileManager.default.contentsOfDirectory(atPath: retentionDir.path)
+        expect(keepingActive.count == 50 && keepingActive.contains(older.lastPathComponent) && !keepingActive.contains(newer.lastPathComponent),
+               "the active log is protected within the retention limit")
         print("PASS: task runner (argv without shell, folder, timestamps, stderr, STATUS, env, 5 MB cap, timeout, hung group, stop, detached child, launch failure, adoption, log retention, permissions)")
     }
 }
