@@ -551,6 +551,12 @@ enum TaskSchedulerChecks {
             expect(unchanged == damaged && scheduler.warning?.contains("verified") == true
                    && scheduler.nextWake == nil && launcher.adopted.isEmpty, "an unverified backup suspends scheduling and leaves live state in place")
             try FileManager.default.removeItem(at: copy)
+            try FileManager.default.createSymbolicLink(at: copy, withDestinationURL: store.stateURL)
+            scheduler.evaluate(retryState: true)
+            let afterSymlink = try Data(contentsOf: store.stateURL)
+            expect(afterSymlink == damaged && scheduler.warning?.contains("verified") == true && launcher.adopted.isEmpty,
+                   "a symlink to the live file is not a backup of the damaged bytes")
+            try FileManager.default.removeItem(at: copy)
             scheduler.evaluate(retryState: true)
             expect(launcher.adopted == [claim.pid!] && history(scheduler, other.id) == [valid],
                    "recovery resumes only after a verified backup and uses the preserved claim")

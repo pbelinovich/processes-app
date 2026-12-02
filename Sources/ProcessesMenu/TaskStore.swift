@@ -128,7 +128,7 @@ struct TaskStore: Sendable {
             guard let data = try read(configURL),
                   (try? decodeConfig(data)) == nil else { throw Failure.unsafeReset }
             let copy = backupURL(for: data, of: configURL)
-            guard copy.path == expectedBackup, (try? read(copy)) == data else { throw Failure.unsafeReset }
+            guard copy.path == expectedBackup, verifiedBackup(copy, matches: data) else { throw Failure.unsafeReset }
             try save(TaskConfig())
         }
     }
@@ -239,7 +239,7 @@ struct TaskStore: Sendable {
                 anchor = timestamp(.anchor)
             }
             let records = try? container.decode([DecodableRecord<RunRecord>].self, forKey: .history)
-            history = Array((records ?? []).compactMap(\.value).filter(\.hasValidValues).suffix(TaskRuntimeState.historyLimit))
+            history = (records ?? []).compactMap(\.value).filter(\.hasValidValues)
             scheduleRevisionID = try? container.decode(UUID.self, forKey: .scheduleRevisionID)
             creationID = try? container.decode(UUID.self, forKey: .creationID)
             needsSafeAnchor = anchor == nil || (hasValue(.scheduleRevisionID) && scheduleRevisionID == nil) ||
@@ -252,8 +252,9 @@ struct TaskStore: Sendable {
         }
     }
 
-    private func read(_ url: URL) throws -> Data? {
-        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+    private func read(_ url: URL, followSymlinks: Bool = true) throws -> Data? {
+        let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK
+        let fd = open(url.path, followSymlinks ? flags : flags | O_NOFOLLOW)
         if fd < 0 {
             let failure = errno
             if failure == ENOENT { return nil }
@@ -454,16 +455,20 @@ struct TaskStore: Sendable {
         url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).damaged-\(Self.digest(data))")
     }
 
+    private func verifiedBackup(_ copy: URL, matches data: Data) -> Bool {
+        (try? read(copy, followSymlinks: false)) == data
+    }
+
     private func backup(_ data: Data, of url: URL) -> String? {
         let copy = backupURL(for: data, of: url)
         if FileManager.default.fileExists(atPath: copy.path) {
-            return (try? read(copy)) == data ? copy.path : nil
+            return verifiedBackup(copy, matches: data) ? copy.path : nil
         }
         do {
             try write(data, to: copy, replaceExisting: false)
-            return (try? read(copy)) == data ? copy.path : nil
+            return verifiedBackup(copy, matches: data) ? copy.path : nil
         } catch let error as POSIXError where error.code == .EEXIST {
-            return (try? read(copy)) == data ? copy.path : nil
+            return verifiedBackup(copy, matches: data) ? copy.path : nil
         } catch {
             return nil
         }
