@@ -27,6 +27,7 @@ enum AttributionChecks {
         try checkCodexIndexLifetime()
         try checkArchiveMissBackoff()
         checkDeepAttributionAndGroupOrder()
+        checkParentBirths()
         checkBadgeCaptureParity()
         let liveClaude = Attribution.build(from: [
             entry(100, "claude"),
@@ -261,20 +262,32 @@ enum AttributionChecks {
         ]
         precondition(Attribution.grouped(cycle).first?.id == 130_002)
         precondition(Attribution.build(from: cycle, now: now).leftoverSessions.first?.processes.first?.id == 130_001)
-        // The original cutoff compares every ancestor's birth with the process being attributed.
-        let newerAgent = entry(140_000, "codex", started: 5)
-        let olderBridge = entry(140_001, "sh", parent: newerAgent.pid, started: 2)
-        let newerWorker = entry(140_002, "worker", parent: olderBridge.pid, marker: codex, started: 6)
-        let olderWorker = entry(140_003, "worker", parent: olderBridge.pid, marker: claude, started: 4)
-        let mixedAges = [newerAgent, olderBridge, newerWorker, olderWorker]
+        print("PASS: deep iterative ancestry and grouping, preserved subtree order and equal-rank wrapper choices")
+    }
+
+    static func checkParentBirths() {
+        // A parent PID recycled in the same second cannot own the older child or its descendants.
+        let newerAgent = entry(140_000, "codex", started: 5, microseconds: 500)
+        let olderBridge = entry(140_001, "sh", parent: newerAgent.pid, started: 5, microseconds: 200)
+        let bridged = entry(140_002, "worker", parent: olderBridge.pid, marker: codex, started: 5, microseconds: 600)
+        let direct = entry(140_003, "worker", parent: newerAgent.pid, started: 5, microseconds: 500)
+        let mixedAges = [newerAgent, olderBridge, bridged, direct]
         let ageCutoff = Attribution.build(from: mixedAges, now: now)
-        precondition(ageCutoff.liveSessions.first?.sessionID == codex.sessionID)
-        precondition(ageCutoff.leftoverSessions.first?.sessionID == claude.sessionID)
-        let resolved = ProcessService.resolvingMarkers(mixedAges, candidates: [
-            newerWorker.pid: [claude, codex], olderWorker.pid: [claude, codex]
-        ])
-        precondition(resolved[2].agentMarker == codex && resolved[3].agentMarker == claude)
-        print("PASS: deep iterative ancestry and grouping, preserved subtree order, equal-rank wrapper choices and ancestor birth cutoffs")
+        precondition(ageCutoff.liveSessions.first?.processes.map(\.id) == [direct.pid])
+        precondition(ageCutoff.leftoverSessions.first?.processes.map(\.id) == [bridged.pid])
+        let defaultClaude = entry(140_004, "worker", parent: olderBridge.pid,
+                                  marker: claude, started: 5, microseconds: 600)
+        let ambiguous = ProcessService.resolvingMarkers([newerAgent, olderBridge, defaultClaude, direct],
+            candidates: [defaultClaude.pid: [claude, codex], direct.pid: [claude, codex]])
+        precondition(ambiguous[2].agentMarker == claude && ambiguous[3].agentMarker == codex)
+
+        let replacement = entry(140_010, "node", marker: codex, ports: ["8000"], started: 5, microseconds: 500)
+        let staleChild = entry(140_011, "worker", parent: replacement.pid, marker: codex, started: 5, microseconds: 200)
+        let realChild = entry(140_012, "worker", parent: replacement.pid, marker: codex, started: 5, microseconds: 700)
+        let groups = Attribution.grouped([replacement, staleChild, realChild])
+        precondition(groups.map(\.id) == [replacement.pid, staleChild.pid])
+        precondition(groups[0].tree.map(\.pid) == [replacement.pid, realChild.pid])
+        print("PASS: both birth fields validate each parent edge, including attribution, marker resolution and stop groups")
     }
 
     static func checkSessionFileCache() throws {

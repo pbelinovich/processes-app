@@ -78,9 +78,7 @@ enum Attribution {
         }
         func validatedHost(_ marker: AgentMarker, for entry: ProcessEntry) -> ProcessEntry? {
             guard let pid = marker.hostPID, pid > 1, let host = byPID[pid],
-                  liveAgents[pid] == marker.kind,
-                  host.startedSeconds < entry.startedSeconds ||
-                    (host.startedSeconds == entry.startedSeconds && host.startedMicroseconds <= entry.startedMicroseconds)
+                  liveAgents[pid] == marker.kind, host.wasBorn(noLaterThan: entry)
             else { return nil }
             return host
         }
@@ -294,8 +292,14 @@ enum Attribution {
 
     private static func assembleGroups(_ entries: [ProcessEntry], cycleOrder: [ProcessEntry]?, buildItems: Bool)
         -> (items: [AttributedProcess], count: Int) {
-        let pids = Set(entries.map(\.pid))
-        let children = Dictionary(grouping: entries.indices, by: { entries[$0].parentPID })
+        let byPID = Dictionary(entries.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        var children: [pid_t: [Int]] = [:]
+        var rootEntries: [Int] = []
+        for index in entries.indices {
+            if let parent = ProcessAncestry.parent(of: entries[index], in: byPID, includeSystemRoot: true) {
+                children[parent, default: []].append(index)
+            } else { rootEntries.append(index) }
+        }
         var visited: Set<pid_t> = []
         var preorder: [Int] = []
         var nodesByEntry = [Int](repeating: -1, count: buildItems ? entries.count : 0)
@@ -315,9 +319,9 @@ enum Attribution {
                 for child in (children[pid] ?? []).reversed() { pending.append((child, node)) }
             }
         }
-        for entry in entries.indices where !pids.contains(entries[entry].parentPID) { visit(from: entry) }
+        for entry in rootEntries { visit(from: entry) }
         // Preserve every PID in malformed or cyclic parent graphs, too.
-        if visited.count < pids.count {
+        if visited.count < byPID.count {
             let sortedIndexByPID = Dictionary(entries.indices.map { (entries[$0].pid, $0) },
                                               uniquingKeysWith: { first, _ in first })
             // The full capture begins a cycle at its lowest PID. Match that on malformed badge input.
@@ -610,33 +614,34 @@ enum Attribution {
     }
 }
 
-/// The parent graph has one same-owner edge per process. An ancestry match is usable only
-/// if every process on the path to it is no newer than the process being attributed.
+/// A parent edge requires a same-owner process born no later than its child.
 struct ProcessAncestry {
-    private let children: [pid_t: [pid_t]]
-    private let births: [pid_t: UInt64]
+    let children: [pid_t: [pid_t]]
+
+    static func parent(of entry: ProcessEntry, in entries: [pid_t: ProcessEntry],
+                       includeSystemRoot: Bool = false) -> pid_t? {
+        guard includeSystemRoot || entry.parentPID > 1, let parent = entries[entry.parentPID],
+              parent.uid == entry.uid, parent.wasBorn(noLaterThan: entry) else { return nil }
+        return parent.pid
+    }
 
     init(_ entries: [pid_t: ProcessEntry], includeSystemRoot: Bool = false) {
         var children: [pid_t: [pid_t]] = [:]
         for entry in entries.values {
-            guard includeSystemRoot || entry.parentPID > 1,
-                  let parent = entries[entry.parentPID], parent.uid == entry.uid else { continue }
-            children[parent.pid, default: []].append(entry.pid)
+            guard let parent = Self.parent(of: entry, in: entries, includeSystemRoot: includeSystemRoot) else { continue }
+            children[parent, default: []].append(entry.pid)
         }
         self.children = children
-        births = entries.mapValues(\.startedSeconds)
     }
 
     func nearest<Value>(_ anchors: [pid_t: Value], stoppingAt boundaries: Set<pid_t> = []) -> [pid_t: Value] {
         var matches = anchors
         var visited = Set(anchors.keys)
-        var pending = anchors.map { (pid: $0.key, newest: births[$0.key]!, value: $0.value) }
-        while let (parent, newest, value) = pending.popLast() {
+        var pending = anchors.map { (pid: $0.key, value: $0.value) }
+        while let (parent, value) = pending.popLast() {
             for child in children[parent] ?? [] where !boundaries.contains(child) && visited.insert(child).inserted {
-                let birth = births[child]!
-                if newest <= birth { matches[child] = value }
-                // Preserve the whole path's cutoff so a younger descendant can still match.
-                pending.append((child, max(newest, birth), value))
+                matches[child] = value
+                pending.append((child, value))
             }
         }
         return matches
@@ -648,11 +653,12 @@ extension ProcessService {
         let unique = Dictionary(tree.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         func depth(_ entry: ProcessEntry) -> Int {
             var seen: Set<pid_t> = [entry.pid]
-            var parent = entry.parentPID
+            var current = entry
             var depth = 0
-            while let ancestor = unique[parent], seen.insert(parent).inserted {
+            while let parent = ProcessAncestry.parent(of: current, in: unique, includeSystemRoot: true),
+                  seen.insert(parent).inserted {
                 depth += 1
-                parent = ancestor.parentPID
+                current = unique[parent]!
             }
             return depth
         }

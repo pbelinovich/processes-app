@@ -41,14 +41,14 @@ enum ProcessService {
         }
         guard hasLeader, let after = details(leader), isLeader(after) else { return [] }
 
-        let children = Dictionary(grouping: entries.values, by: \.parentPID)
+        let children = ProcessAncestry(entries).children
         var tree = entries.values.filter { $0.processGroup == leader || $0.pid == leader }
         var seen = Set(tree.map(\.pid))
         var index = 0
         while index < tree.count {
             let parent = tree[index].pid
             index += 1
-            for child in children[parent] ?? [] where seen.insert(child.pid).inserted { tree.append(child) }
+            for child in children[parent] ?? [] where seen.insert(child).inserted { tree.append(entries[child]!) }
         }
         return tree
     }
@@ -59,6 +59,8 @@ enum ProcessService {
 
     private static func capture(includeDetails: Bool) -> [ProcessEntry] {
         let uid = getuid()
+        var beforePorts = timeval()
+        let hasPortTime = gettimeofday(&beforePorts, nil) == 0
         let ports = listeningPorts()
         let pids = processIDs()
         guard !pids.isEmpty else { return [] }
@@ -66,14 +68,35 @@ enum ProcessService {
         var argumentBuffer = [UInt8](repeating: 0, count: argumentBufferCapacity())
         var markerCandidates: [pid_t: [AgentMarker]] = [:]
         let entries = pids.compactMap { pid -> ProcessEntry? in
-            guard pid > 0, var info = details(pid), includeDetails || info.pbi_uid == uid else { return nil }
+            guard pid > 0 else { return nil }
+            var info: proc_bsdinfo
+            var residentBytes: UInt64?
+            var combined = proc_taskallinfo()
+            let combinedSize = Int32(MemoryLayout<proc_taskallinfo>.size)
+            if includeDetails, proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &combined, combinedSize) == combinedSize {
+                info = combined.pbsd
+                residentBytes = combined.ptinfo.pti_resident_size
+            } else {
+                guard let bsd = details(pid), includeDetails || bsd.pbi_uid == uid else { return nil }
+                info = bsd
+                if includeDetails {
+                    var task = proc_taskinfo()
+                    let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
+                    if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, taskSize) == taskSize {
+                        residentBytes = task.pti_resident_size
+                    }
+                }
+            }
+            let arguments = info.pbi_uid == uid ? processArguments(pid, buffer: &argumentBuffer) : .empty
+            let directory = includeDetails ? workingDirectory(pid) : ""
+            guard let current = details(pid), current.pbi_start_tvsec == info.pbi_start_tvsec,
+                  current.pbi_start_tvusec == info.pbi_start_tvusec, current.pbi_uid == info.pbi_uid else { return nil }
             let name = withUnsafePointer(to: &info.pbi_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
             }
             let fallback = withUnsafePointer(to: &info.pbi_comm) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) }
             }
-            let arguments = info.pbi_uid == uid ? processArguments(pid, buffer: &argumentBuffer) : .empty
             if !arguments.markers.isEmpty { markerCandidates[pid] = arguments.markers }
             let owner: String
             if includeDetails {
@@ -82,21 +105,16 @@ enum ProcessService {
                 }
                 owner = owners[info.pbi_uid]!
             } else { owner = "" }
-            var entry = ProcessEntry(pid: pid, name: name.isEmpty ? fallback : name,
-                                     owner: owner, uid: info.pbi_uid,
-                                     startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
-                                     parentPID: pid_t(info.pbi_ppid), processGroup: pid_t(info.pbi_pgid),
-                                     command: arguments.command, listeningPorts: ports[pid] ?? [],
-                                     agentMarker: arguments.marker, backgroundTaskRun: arguments.taskRun)
-            if includeDetails {
-                var task = proc_taskinfo()
-                let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
-                if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, taskSize) == taskSize {
-                    entry.residentBytes = task.pti_resident_size
-                }
-                entry.workingDirectory = workingDirectory(pid)
-            }
-            return entry
+            // A PID born after the listener scan began may have replaced the process lsof saw.
+            let portsMatch = hasPortTime && (info.pbi_start_tvsec, info.pbi_start_tvusec) <=
+                (UInt64(clamping: beforePorts.tv_sec), UInt64(clamping: beforePorts.tv_usec))
+            return ProcessEntry(pid: pid, name: name.isEmpty ? fallback : name, owner: owner, uid: info.pbi_uid,
+                                startedSeconds: info.pbi_start_tvsec, startedMicroseconds: info.pbi_start_tvusec,
+                                parentPID: pid_t(current.pbi_ppid), processGroup: pid_t(current.pbi_pgid),
+                                residentBytes: residentBytes, command: arguments.command,
+                                listeningPorts: portsMatch ? ports[pid] ?? [] : [],
+                                workingDirectory: directory, agentMarker: arguments.marker,
+                                backgroundTaskRun: arguments.taskRun)
         }
         let resolved = resolvingMarkers(entries, candidates: markerCandidates)
         guard includeDetails else { return resolved }

@@ -23,6 +23,9 @@ struct ProcessEntry: Identifiable, Sendable {
     var backgroundTaskRun: String? = nil
     var id: pid_t { pid }
     var canTerminate: Bool { pid > 1 && pid != getpid() && uid == getuid() }
+    func wasBorn(noLaterThan other: ProcessEntry) -> Bool {
+        (startedSeconds, startedMicroseconds) <= (other.startedSeconds, other.startedMicroseconds)
+    }
     var memoryLabel: String {
         residentBytes.map { String(format: "%.0f MB", Double($0) / 1_048_576) } ?? "— MB"
     }
