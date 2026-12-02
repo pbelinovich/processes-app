@@ -1108,6 +1108,11 @@ extension ProcessListController {
         return "Tasks: \(scheduler.tasks.count) · enabled \(enabled) · running \(running)" + (failed > 0 ? " · failed \(failed)" : "")
     }
 
+    func reportCLIRunRejection(_ reason: String) {
+        statusMessage = "CLI run rejected. " + reason
+        if panelIsOpenForTasks { rebuildRows() }
+    }
+
     /// The scheduler changed (run started/finished, task edited).
     func tasksDidChange() {
         guard panelIsOpenForTasks else { return }

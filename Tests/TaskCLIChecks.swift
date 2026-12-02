@@ -14,16 +14,145 @@ struct NoLauncher: TaskLauncher {
 
 struct Online: NetworkWaiter { func waitForNetwork(timeout: TimeInterval) async -> Bool { true } }
 
-final class Posted: @unchecked Sendable { var items: [(name: String, scope: String, id: String?)] = [] }
+final class Posted: @unchecked Sendable { var items: [(name: String, scope: String, userInfo: [String: String]?)] = [] }
+
+private final class RecordingCLILauncher: TaskLauncher, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [LaunchRequest] = []
+    var requests: [LaunchRequest] { lock.withLock { recorded } }
+
+    func launch(_ request: LaunchRequest) throws -> any RunningTask {
+        lock.withLock { recorded.append(request) }
+        throw LaunchFailure(message: "The CLI fixture never launches a subprocess.")
+    }
+
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)? {
+        nil
+    }
+}
+
+private actor HeldCLINetwork: NetworkWaiter {
+    private var available = false
+    private var waiter: CheckedContinuation<Bool, Never>?
+
+    func waitForNetwork(timeout: TimeInterval) async -> Bool {
+        if available { return true }
+        return await withCheckedContinuation { waiter = $0 }
+    }
+
+    func release() {
+        available = true
+        waiter?.resume(returning: true)
+        waiter = nil
+    }
+}
 
 @main
 enum TaskCLIChecks {
+    @MainActor
+    private static func checkDeliveredRuns(in directory: URL, work: URL) async throws {
+        let store = TaskStore(directory: directory)
+        let launcher = RecordingCLILauncher()
+        let network = HeldCLINetwork()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { now })
+        var legacy = TaskDefinition(name: "Legacy run", executable: "/bin/echo", arguments: ["before edit"],
+                                    workingDirectory: work.path, schedule: .interval(minutes: 60))
+        legacy.id = "queued-run"
+        legacy.needsNetwork = true
+        try store.save(TaskConfig(tasks: [legacy]))
+        await scheduler.start()
+
+        var userInfo: [String: String]?
+        func postRun() -> TaskCLI.RunRequest {
+            userInfo = nil
+            let result = TaskCLI.run(["ProcessesMenu", "--run-task", legacy.id], environment: .init(
+                store: store, isAppRunning: { true }, post: { name, scope, received in
+                    expect(name == TaskCLI.runNotification && scope == store.notificationScope, "the run uses the store's notification scope")
+                    userInfo = received
+                }))
+            expect(result.code == 0 && result.output.hasPrefix("Requested."), "CLI confirms the request was sent")
+            return TaskCLI.RunRequest(userInfo: userInfo)!
+        }
+
+        expect(TaskCLI.RunRequest(userInfo: ["taskID": legacy.id]) == nil &&
+               TaskCLI.RunRequest(userInfo: ["taskID": legacy.id, "creationID": "invalid"]) == nil &&
+               TaskCLI.RunRequest(userInfo: ["taskID": legacy.id, "creationID": NSNull()]) == nil &&
+               TaskCLI.RunRequest(userInfo: ["creationID": "legacy"]) == nil, "ambiguous and malformed payloads cannot reach the engine")
+        let legacyRequest = postRun()
+        expect(legacyRequest.id == legacy.id && legacyRequest.creationID == nil && userInfo?["creationID"] == "legacy",
+               "the CLI explicitly identifies a legacy nil generation")
+
+        let lockPath = store.directory.appendingPathComponent(".tasks.lock").path
+        let held = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        expect(held >= 0 && flock(held, LOCK_EX | LOCK_NB) == 0, "hold the config lock for an editor update")
+        defer { close(held) }
+        var edited = legacy
+        edited.arguments = ["after edit"]
+        var editStarted = false
+        var editFinished = false
+        let edit = Task { @MainActor in
+            editStarted = true
+            defer { editFinished = true }
+            try await scheduler.update(edited, original: legacy)
+        }
+        while !editStarted { await Task.yield() }
+
+        let requestDuringEdit = postRun()
+        var deliveryFinished = false
+        let delivery = Task { @MainActor in
+            defer { deliveryFinished = true }
+            try await scheduler.runFromCLI(requestDuringEdit)
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        expect(!editFinished && !deliveryFinished && launcher.requests.isEmpty, "a delivered CLI Run waits behind the in-flight edit")
+        expect(flock(held, LOCK_UN) == 0, "release the edit lock")
+        try await edit.value
+        try await delivery.value
+        do {
+            try await scheduler.runFromCLI(legacyRequest)
+            fatalError("a second request was accepted during an active run")
+        } catch TaskScheduler.EditError.runAlreadyActive {}
+        await network.release()
+        await scheduler.waitUntilIdle()
+        expect(launcher.requests.map(\.argv) == [["/bin/echo", "after edit"]],
+               "the request runs once, using the latest command from the same generation")
+
+        func recreate() throws -> TaskDefinition {
+            _ = try store.modify(now: { now }) { $0.tasks.removeAll() }
+            return try store.modify(now: { now }) { $0.tasks.append(legacy) }.tasks.first!
+        }
+        let generated = try recreate()
+        do {
+            try await scheduler.runFromCLI(legacyRequest)
+            fatalError("a legacy request ran a newly generated task")
+        } catch TaskScheduler.EditError.staleTask {}
+        expect(scheduler.tasks.first?.creationID == generated.creationID && launcher.requests.count == 1,
+               "a legacy request is rejected against the latest on-disk generation")
+
+        let uuidRequest = postRun()
+        expect(uuidRequest.creationID == generated.creationID && uuidRequest.creationID != nil, "a UUID generation survives CLI transport")
+        try await scheduler.runFromCLI(uuidRequest)
+        await scheduler.waitUntilIdle()
+        expect(launcher.requests.count == 2, "a matching UUID request reaches launch")
+
+        let replacement = try recreate()
+        do {
+            try await scheduler.runFromCLI(uuidRequest)
+            fatalError("a request ran the replacement task")
+        } catch TaskScheduler.EditError.staleTask {}
+        expect(replacement.creationID != generated.creationID && launcher.requests.count == 2,
+               "the stale UUID request never reaches launch for a reused task ID")
+        print("PASS: delivered CLI Run waits behind an edit, uses the latest same-generation command, and rejects active, legacy-stale, UUID-stale, and ambiguous requests")
+    }
+
     @MainActor
     static func main() async throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-cli-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let work = root.appendingPathComponent("work")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        try await checkDeliveredRuns(in: root.appendingPathComponent("run-delivery"), work: work)
         let store = TaskStore(directory: root.appendingPathComponent("support"))
         let otherStore = TaskStore(directory: root.appendingPathComponent("other-support"))
         guard let owner = try store.acquireSchedulerLock() else { fatalError("initial scheduler lock refused") }
@@ -272,7 +401,9 @@ enum TaskCLIChecks {
         }
         expect(stateLoads == 1, "all list rows share one runtime snapshot")
         expect(cli("--run-task", "hello").code == 0 && posted.items.last?.name == TaskCLI.runNotification
-               && posted.items.last?.scope == store.notificationScope && posted.items.last?.id == "hello", "scoped run request posted")
+               && posted.items.last?.scope == store.notificationScope
+               && TaskCLI.RunRequest(userInfo: posted.items.last?.userInfo) == scheduler.tasks.first { $0.id == "hello" }.map(TaskCLI.RunRequest.init(task:)),
+               "scoped run request includes the observed creation identity")
         running = false
         expect(cli("--run-task", "hello").code == 1, "run needs the app")
         let disabledTask = scheduler.tasks.first { $0.id == "cli" }!

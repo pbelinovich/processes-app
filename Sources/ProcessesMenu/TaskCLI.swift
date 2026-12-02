@@ -7,7 +7,36 @@ import Darwin
 enum TaskCLI {
     static let changedNotification = "local.processes.tasks.changed"
     static let runNotification = "local.processes.tasks.run"
-    static let notificationTaskID = "taskID"
+    struct RunRequest: Equatable, Sendable {
+        private static let taskKey = "taskID"
+        private static let generationKey = "creationID"
+        private static let legacyGeneration = "legacy"
+
+        let id: String
+        let creationID: UUID?
+
+        init(task: TaskDefinition) {
+            id = task.id
+            creationID = task.creationID
+        }
+
+        /// An explicit legacy marker is distinct from a missing or malformed generation.
+        init?(userInfo: [AnyHashable: Any]?) {
+            guard let id = userInfo?[Self.taskKey] as? String, !id.isEmpty, !id.containsNUL,
+                  let generation = userInfo?[Self.generationKey] as? String else { return nil }
+            self.id = id
+            if generation == Self.legacyGeneration {
+                creationID = nil
+            } else {
+                guard let uuid = UUID(uuidString: generation) else { return nil }
+                creationID = uuid
+            }
+        }
+
+        var userInfo: [String: String] {
+            [Self.taskKey: id, Self.generationKey: creationID?.uuidString ?? Self.legacyGeneration]
+        }
+    }
 
     static let commands: Set<String> = ["--tasks-help", "--list-tasks", "--add-task", "--update-task", "--remove-task",
                                         "--enable-task", "--disable-task", "--run-task"]
@@ -22,11 +51,11 @@ enum TaskCLI {
         }
         var validate: (TaskDefinition) -> [String] = { $0.validationErrors }
         var isAppRunning: () -> Bool = { false }
-        /// Distributed notification (name, support directory, task id) to the running app.
-        var post: (String, String, String?) -> Void = { _, _, _ in }
+        /// Distributed notification (name, support directory, user info) to the running app.
+        var post: (String, String, [String: String]?) -> Void = { _, _, _ in }
 
-        func notify(_ name: String, id: String? = nil) {
-            post(name, store.notificationScope, id)
+        func notify(_ name: String, request: RunRequest? = nil) {
+            post(name, store.notificationScope, request?.userInfo)
         }
     }
 
@@ -93,11 +122,12 @@ enum TaskCLI {
                 return Result(output: "OK" + appliesNote(environment), code: 0)
             case "--run-task":
                 guard let id = value else { throw Failure.usage("--run-task needs a task id.") }
-                guard case .loaded(let config) = store.loadConfig(), config.tasks.contains(where: { $0.id == id }) else {
+                guard case .loaded(let config) = store.loadConfig(),
+                      let task = config.tasks.first(where: { $0.id == id }) else {
                     throw Failure.usage("No task with id \(id).")
                 }
                 guard environment.isAppRunning() else { throw Failure.usage("Processes is not running; open it first.") }
-                environment.notify(runNotification, id: id)
+                environment.notify(runNotification, request: RunRequest(task: task))
                 return Result(output: "Requested. Check the result with --list-tasks.", code: 0)
             default:
                 return Result(output: guide, code: 2)
