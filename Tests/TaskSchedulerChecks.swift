@@ -84,6 +84,7 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
     private var submitted: [LaunchRequest] = []
     private var handles: [FakeRun] = []
     private var recovered: [pid_t] = []
+    private var adoptionTimeouts: [TimeInterval] = []
     private var settings = Settings()
 
     private struct Settings {
@@ -98,6 +99,7 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
     var requests: [LaunchRequest] { lock.withLock { submitted } }
     var runs: [FakeRun] { lock.withLock { handles } }
     var adopted: [pid_t] { lock.withLock { recovered } }
+    var remainingTimeouts: [TimeInterval] { lock.withLock { adoptionTimeouts } }
 
     var auto: RunOutcome? {
         get { lock.withLock { settings.auto } }
@@ -139,6 +141,7 @@ final class FakeLauncher: TaskLauncher, @unchecked Sendable {
     func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)? {
         lock.withLock {
             recovered.append(pid)
+            adoptionTimeouts.append(timeout)
             return settings.suspendedPIDs.contains(pid) ? nil : settings.adoptable
         }
     }
@@ -148,6 +151,7 @@ final class StateWrites: @unchecked Sendable {
     struct Entry {
         let claims: Int
         let pids: Set<pid_t>
+        let startedPIDs: Set<pid_t>
     }
 
     private let lock = NSLock()
@@ -159,7 +163,22 @@ final class StateWrites: @unchecked Sendable {
         expect(!Thread.isMainThread, "state encoding and fsync run on the task queue")
         try store.save(file)
         let claims = file.tasks.values.compactMap(\.current)
-        lock.withLock { entries.append(Entry(claims: claims.count, pids: Set(claims.compactMap(\.pid)))) }
+        lock.withLock {
+            entries.append(Entry(claims: claims.count, pids: Set(claims.compactMap(\.pid)),
+                                 startedPIDs: Set(claims.filter { $0.startedAt != nil }.compactMap(\.pid))))
+        }
+    }
+}
+
+final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var used = false
+    func take() -> Bool {
+        lock.withLock {
+            guard !used else { return false }
+            used = true
+            return true
+        }
     }
 }
 
@@ -204,8 +223,8 @@ func settle() async {
 }
 
 @MainActor
-func waitFor(_ message: String, until condition: () -> Bool) async throws {
-    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+func waitFor(_ message: String, timeout: Duration = .seconds(5), until condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
     while !condition() && ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(5))
     }
@@ -1035,7 +1054,8 @@ enum TaskSchedulerChecks {
             }
             launcher.onResume = { pid in
                 let identityWrite = writes.writes.last
-                expect(identityWrite?.claims == 50 && identityWrite?.pids.contains(pid) == true,
+                expect(identityWrite?.claims == 50 && identityWrite?.pids.contains(pid) == true
+                       && identityWrite?.startedPIDs.contains(pid) == false,
                        "each process identity is durable when its own ready batch resumes")
             }
 
@@ -1046,24 +1066,137 @@ enum TaskSchedulerChecks {
             let wake = ContinuousClock.now - start
             expect(wake < .milliseconds(300), "50 due slots do not block a main-actor heartbeat")
             await evaluate.value
-            for _ in 0..<400 {
-                if launcher.runs.count == 50 && launcher.runs.allSatisfy(\.resumed) { break }
-                try await Task.sleep(for: .milliseconds(10))
+            try await waitFor("all release times reach the committed snapshot", timeout: .seconds(15)) {
+                launcher.runs.count == 50 && jobs.allSatisfy { scheduler.runtime($0.id)?.current?.startedAt != nil }
             }
             let disk = try store.loadState().file
             let active = disk.tasks.values.compactMap(\.current)
             expect(launcher.runs.count == 50 && launcher.runs.allSatisfy(\.resumed) && active.count == 50
                    && active.allSatisfy { $0.pid != nil && $0.pidStartSeconds == 1_000 && $0.pidStartMicroseconds == 7 },
                    "all 50 children resume with their exact process identity persisted")
+            let transitions = zip(writes.writes, writes.writes.dropFirst())
+            let pidWrites = transitions.filter { before, after in before.pids != after.pids }.count
+            let startWrites = transitions.filter { before, after in before.startedPIDs != after.startedPIDs }.count
             let launchWrites = writes.writes.count
-            expect(launchWrites >= 2 && launchWrites < 51, "50 simultaneous launches use one claim and coalesced PID writes")
+            expect(pidWrites > 0 && pidWrites < 50 && startWrites == pidWrites && launchWrites == 1 + pidWrites + startWrites,
+                   "claims, PID barriers and observed start times are coalesced")
             for run in launcher.runs { run.finish(RunOutcome(status: .succeeded, endedAt: clock.now)) }
             await scheduler.waitUntilIdle()
             let final = try store.loadState().file
             let resultWrites = writes.writes.count - launchWrites
             expect(resultWrites >= 1 && resultWrites < 50 && final.tasks.values.allSatisfy { $0.current == nil },
                    "all completions are persisted with fewer than one write per result")
-            print("TASK-BATCH 50 runs: main actor woke in \(wake); 1 claim, \(launchWrites - 1) PID, \(resultWrites) result writes")
+            print("TASK-BATCH 50 runs: main actor woke in \(wake); 1 claim, \(pidWrites) PID, \(startWrites) start, \(resultWrites) result writes")
+        }
+
+        enum LateEdit: CaseIterable {
+            case disable, replace, command
+        }
+        for edit in LateEdit.allCases {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Changed during PID write", .interval(minutes: 5))
+            let edited = OnceFlag()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, now: { clock.now }, calendar: { clock.calendar },
+                                          saveState: { store, state in
+                try store.save(state)
+                guard let current = state.tasks[job.id]?.current, current.pid != nil, current.startedAt == nil,
+                      edited.take() else { return }
+                // Independent config edits use the normal file lock. Inject after the PID has reached disk.
+                switch edit {
+                case .disable:
+                    _ = try store.modify(now: { clock.now }) { $0.tasks[0].enabled = false }
+                case .replace:
+                    _ = try store.modify(now: { clock.now }) { $0.tasks.removeAll() }
+                    var replacement = job
+                    replacement.arguments = ["replacement"]
+                    _ = try store.modify(now: { clock.now }) { $0.tasks.append(replacement) }
+                case .command:
+                    _ = try store.modify(now: { clock.now }) { $0.tasks[0].arguments = ["updated"] }
+                }
+            })
+            await scheduler.start()
+            try await scheduler.add(job)
+            let originalGeneration = scheduler.tasks[0].creationID
+            clock.now += 300
+            await scheduler.evaluate()
+            await scheduler.waitUntilIdle()
+            expect(launcher.runs.count == (edit == .command ? 2 : 1)
+                   && launcher.runs[0].aborted && !launcher.runs[0].resumed, "a stale suspended handle cannot run after a config edit")
+            switch edit {
+            case .disable:
+                expect(!scheduler.tasks[0].enabled && history(scheduler, job.id).last?.status == .stopped,
+                       "a scheduled disable cancels the same-generation claim")
+            case .replace:
+                expect(scheduler.tasks[0].creationID != originalGeneration && history(scheduler, job.id).isEmpty,
+                       "a replacement receives neither the old command nor the old run record")
+            case .command:
+                expect(launcher.requests.map(\.runID).first == launcher.requests.map(\.runID).last
+                       && launcher.requests.last?.argv == ["/bin/echo", "updated"]
+                       && launcher.runs[1].resumed && history(scheduler, job.id).last?.status == .succeeded,
+                       "a same-generation command edit reprobes and resumes the latest command for the existing claim")
+            }
+        }
+        print("TASK-R4-2 config gate: disable, replacement and command edit committed after the PID write")
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            var definition = task("Started at release", .interval(minutes: 60))
+            definition.timeoutMinutes = 1
+            let job = definition
+            let delayed = OnceFlag()
+            launcher.auto = nil
+            let scheduler = TaskScheduler(store: store, launcher: launcher, now: { clock.now }, calendar: { clock.calendar },
+                                          saveState: { store, state in
+                if let current = state.tasks[job.id]?.current, current.pid != nil, current.startedAt == nil, delayed.take() {
+                    clock.now += 600
+                }
+                try store.save(state)
+            })
+            await scheduler.start()
+            try await scheduler.add(job)
+            let claimedAt = clock.now
+            let releasedAt = claimedAt.addingTimeInterval(600)
+            launcher.onResume = { pid in
+                let state = try! store.loadState().file.tasks[job.id]!
+                expect(clock.now == releasedAt && state.current?.pid == pid && state.current?.startedAt == nil,
+                       "the PID is durable and the timestamp is sampled only after the blocked write")
+                let lockURL = store.directory.appendingPathComponent(".tasks.lock")
+                let fd = open(lockURL.path, O_RDWR | O_CLOEXEC)
+                expect(fd >= 0, "the config lock exists")
+                defer { close(fd) }
+                expect(flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK,
+                       "a different config writer cannot acquire the lock during resume")
+            }
+            try await scheduler.runNow(job.id)
+            try await waitFor("the release timestamp is published") {
+                scheduler.runtime(job.id)?.current?.startedAt == releasedAt
+            }
+            let disk = try store.loadState().file
+            expect(disk.tasks[job.id]?.lastStartedAt == releasedAt, "the actual release time is persisted")
+            clock.now += 10
+            for missingStart in [false, true] {
+                let restartStore = freshStore(), adopter = FakeLauncher()
+                try restartStore.save(scheduler.config)
+                var saved = disk
+                if missingStart {
+                    saved.tasks[job.id]?.lastStartedAt = nil
+                    saved.tasks[job.id]?.current?.startedAt = nil
+                }
+                try restartStore.save(saved)
+                let survivor = FakeRun(pid: launcher.runs[0].pid, auto: nil)
+                adopter.adoptable = survivor
+                let restarted = await makeScheduler(restartStore, adopter, clock)
+                expect(adopter.remainingTimeouts == [missingStart ? 60 : 50],
+                       "adoption deducts only elapsed execution, and a PID-only crash uses the observation time")
+                expect(restarted.runtime(job.id)?.current?.startedAt == (missingStart ? clock.now : releasedAt),
+                       "a verified survivor records the recovered start estimate durably")
+                survivor.finish(RunOutcome(status: .succeeded, endedAt: clock.now))
+                await restarted.waitUntilIdle()
+            }
+            launcher.runs[0].finish(RunOutcome(status: .succeeded, endedAt: clock.now))
+            await scheduler.waitUntilIdle()
+            expect(history(scheduler, job.id).last?.duration == 10, "elapsed result time excludes suspended preflight and PID write")
+            print("TASK-R4-5 release timestamp: 600 s before resume excluded from duration and restored timeout")
         }
 
         do {

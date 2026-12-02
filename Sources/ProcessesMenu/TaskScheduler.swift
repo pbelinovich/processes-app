@@ -439,17 +439,26 @@ private final class TaskEngine: @unchecked Sendable {
         for task in config.tasks {
             guard var taskState = state.tasks[task.id], let current = taskState.current else { continue }
             let logURL = current.logPath.map { URL(fileURLWithPath: $0) }
-            let startedAt = current.startedAt ?? current.claimedAt
             if let pid = current.pid, let seconds = current.pidStartSeconds, let micro = current.pidStartMicroseconds {
-                let remaining = Double(task.timeoutMinutes) * 60 - now().timeIntervalSince(startedAt)
+                let observedAt = now()
+                // A crash after resume but before the start write leaves a durable PID only.
+                // A verified survivor can use this observation time without charging it for suspension.
+                let startedAt = current.startedAt ?? observedAt
+                let remaining = Double(task.timeoutMinutes) * 60 - max(0, observedAt.timeIntervalSince(startedAt))
                 if let handle = launcher.adopt(pid: pid, seconds: seconds, microseconds: micro, timeout: max(0, remaining),
                                                logURL: logURL, marker: LaunchRequest.marker(taskID: task.id, runID: current.runID)) {
+                    if current.startedAt == nil {
+                        taskState.lastStartedAt = startedAt
+                        taskState.current?.startedAt = startedAt
+                        state.tasks[task.id] = taskState
+                    }
                     running[task.id] = handle
                     watch(task.id, runID: current.runID, handle: handle)
                     continue
                 }
             }
-            taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt,
+            taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger,
+                                       startedAt: current.startedAt ?? current.claimedAt,
                                        duration: 0, status: .interrupted,
                                        summary: "The app stopped during this run; its outcome is unknown.", logPath: current.logPath))
             taskState.current = nil
@@ -529,10 +538,16 @@ private final class TaskEngine: @unchecked Sendable {
     private struct PreparedLaunch: Sendable {
         let ready: ReadyLaunch
         let task: TaskDefinition
-        let startedAt: Date
+        let preparedAt: Date
         let logURL: URL
         let failureLogPath: String?
         let result: Result<any RunningTask, any Error>
+    }
+
+    private struct StagedLaunch {
+        let item: PreparedLaunch
+        let handle: any RunningTask
+        let beforePID: TaskRuntimeState
     }
 
     private func claim(_ task: TaskDefinition, slot: Date?, trigger: RunTrigger) -> ReadyLaunch? {
@@ -622,8 +637,8 @@ private final class TaskEngine: @unchecked Sendable {
                                       store: TaskStore, launcher: any TaskLauncher, now: @Sendable () -> Date,
                                       networkTimeout: TimeInterval) -> PreparedLaunch? {
         guard !cancellation.isCancelled else { return nil }
-        let startedAt = now()
-        let logURL = store.runLogURL(taskID: task.id, creationID: task.creationID, runID: launch.runID, startedAt: startedAt)
+        let preparedAt = now()
+        let logURL = store.runLogURL(taskID: task.id, creationID: task.creationID, runID: launch.runID, startedAt: preparedAt)
         var request = LaunchRequest(taskID: task.id, runID: launch.runID, name: task.name, argv: task.argv(),
                                     workingDirectory: task.expandedWorkingDirectory,
                                     environment: LaunchRequest.environment(for: task, runID: launch.runID),
@@ -636,7 +651,7 @@ private final class TaskEngine: @unchecked Sendable {
         let failureLogPath: String?
         if case .failure = result, FileManager.default.fileExists(atPath: logURL.path) { failureLogPath = logURL.path }
         else { failureLogPath = nil }
-        return PreparedLaunch(ready: launch, task: task, startedAt: startedAt, logURL: logURL,
+        return PreparedLaunch(ready: launch, task: task, preparedAt: preparedAt, logURL: logURL,
                               failureLogPath: failureLogPath, result: result)
     }
 
@@ -678,7 +693,7 @@ private final class TaskEngine: @unchecked Sendable {
         // A CLI edit or Stop can land during a stalled filesystem probe. Recheck before resuming.
         reloadFromDisk()
         let tasks = Dictionary(uniqueKeysWithValues: config.tasks.map { ($0.id, $0) })
-        var staged: [(PreparedLaunch, any RunningTask, TaskRuntimeState)] = []
+        var staged: [StagedLaunch] = []
         var failed: [TaskDefinition] = []
         for item in prepared {
             let id = item.task.id
@@ -688,20 +703,18 @@ private final class TaskEngine: @unchecked Sendable {
                 continue
             }
             guard let runtime = state.tasks[id] else { discardPreparation(item); continue }
-            clearPending(id)
             switch item.result {
             case .success(let handle):
-                staged.append((item, handle, runtime))
+                staged.append(StagedLaunch(item: item, handle: handle, beforePID: runtime))
                 var withPID = runtime
-                withPID.lastStartedAt = item.startedAt
-                withPID.current?.startedAt = item.startedAt
                 withPID.current?.pid = handle.pid
                 withPID.current?.pidStartSeconds = handle.pidStartSeconds
                 withPID.current?.pidStartMicroseconds = handle.pidStartMicroseconds
                 withPID.current?.logPath = item.logURL.path
                 state.tasks[id] = withPID
             case .failure(let error):
-                recordLaunchFailure(id, in: runtime, at: item.startedAt, message: error.localizedDescription,
+                clearPending(id)
+                recordLaunchFailure(id, in: runtime, at: item.preparedAt, message: error.localizedDescription,
                                     logPath: item.failureLogPath)
                 failed.append(item.task)
                 finishPreparation()
@@ -709,27 +722,70 @@ private final class TaskEngine: @unchecked Sendable {
         }
         guard !staged.isEmpty || !failed.isEmpty else { return }
         if persist() {
-            for (item, handle, _) in staged {
-                let id = item.task.id
-                running[id] = handle
-                handle.resume() // all staged PIDs are durable before any child can run
-                watch(id, runID: item.ready.runID, handle: handle)
-                finishPreparation()
-            }
-            for (item, _, _) in staged {
-                store.pruneLogs(item.task.id, creationID: item.task.creationID, keep: [item.logURL.path])
-            }
+            if !staged.isEmpty { release(staged) }
         } else {
             let message = warning ?? "Could not save the process identity."
-            for (item, handle, beforePID) in staged {
-                discardPreparation(item, keepLog: true)
-                recordLaunchFailure(item.task.id, in: beforePID, at: item.startedAt, message: message, logPath: item.logURL.path)
-                failed.append(item.task)
-            }
+            for launch in staged { failBeforeRelease(launch, message: message) }
             if !staged.isEmpty { persist() }
         }
         for task in failed { store.pruneLogs(task.id, creationID: task.creationID) }
         notify()
+    }
+
+    private func release(_ staged: [StagedLaunch]) {
+        let gateFailure: String?
+        do {
+            try store.withConfigForLaunch(lockTimeout: editLockTimeout) { latest in
+                let tasks = Dictionary(uniqueKeysWithValues: latest.tasks.map { ($0.id, $0) })
+                for launch in staged {
+                    let item = launch.item
+                    let id = item.task.id
+                    guard isPending(item.ready), tasks[id] == item.task else { continue }
+                    let startedAt = now()
+                    state.tasks[id]?.lastStartedAt = startedAt
+                    state.tasks[id]?.current?.startedAt = startedAt
+                    clearPending(id)
+                    running[id] = launch.handle
+                    // Config writers cannot invalidate this definition before the signal.
+                    launch.handle.resume()
+                }
+            }
+            gateFailure = nil
+        } catch {
+            gateFailure = error.localizedDescription
+        }
+        var released: [PreparedLaunch] = []
+        var needsReload = false
+        for launch in staged {
+            let item = launch.item
+            let id = item.task.id
+            if running[id] === launch.handle {
+                watch(id, runID: item.ready.runID, handle: launch.handle)
+                finishPreparation()
+                released.append(item)
+            } else if let gateFailure {
+                failBeforeRelease(launch, message: gateFailure)
+                needsReload = true
+            } else {
+                state.tasks[id] = launch.beforePID
+                discardPreparation(item, retry: true)
+                needsReload = true
+            }
+        }
+        // Persist the observed release time, not time spent waiting for the PID write or config lock.
+        persist()
+        if needsReload { reloadFromDisk() }
+        for item in released {
+            store.pruneLogs(item.task.id, creationID: item.task.creationID, keep: [item.logURL.path])
+        }
+    }
+
+    private func failBeforeRelease(_ launch: StagedLaunch, message: String) {
+        let item = launch.item
+        clearPending(item.task.id)
+        recordLaunchFailure(item.task.id, in: launch.beforePID, at: now(), message: message, logPath: item.logURL.path)
+        discardPreparation(item, keepLog: true)
+        store.pruneLogs(item.task.id, creationID: item.task.creationID, keep: [item.logURL.path])
     }
 
     private func clearPending(_ id: String) {
