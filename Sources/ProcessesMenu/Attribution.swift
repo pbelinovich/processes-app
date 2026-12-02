@@ -67,10 +67,8 @@ enum Attribution {
         let daemonPIDs = Set(liveAgents.keys.filter { isCodexDaemon(byPID[$0]!) })
         let liveAgentPIDs = Dictionary(uniqueKeysWithValues: liveAgents.keys.map { ($0, $0) })
         let nearestAgent = ancestry.nearest(liveAgentPIDs)
-        // A daemon is shared infrastructure. Only markers below it can name its threads.
-        let explicitMarkers = byPID.compactMapValues(\.agentMarker).filter { !daemonPIDs.contains($0.key) }
-        let nearestMarker = ancestry.nearest(explicitMarkers, stoppingAt: daemonPIDs)
-        let markerKinds = Set(explicitMarkers.values.map(\.kind))
+        let rawMarkers = byPID.compactMapValues(\.agentMarker).filter { !daemonPIDs.contains($0.key) }
+        let markerKinds = Set(rawMarkers.values.map(\.kind))
         var nearestAgentOfKind: [AgentKind: [pid_t: pid_t]] = [:]
         for kind in markerKinds {
             let matching = Dictionary(uniqueKeysWithValues: liveAgents.compactMap { pid, value in
@@ -78,6 +76,27 @@ enum Attribution {
             })
             nearestAgentOfKind[kind] = ancestry.nearest(matching)
         }
+        func validatedHost(_ marker: AgentMarker, for entry: ProcessEntry) -> ProcessEntry? {
+            guard let pid = marker.hostPID, pid > 1, let host = byPID[pid],
+                  liveAgents[pid] == marker.kind,
+                  host.startedSeconds < entry.startedSeconds ||
+                    (host.startedSeconds == entry.startedSeconds && host.startedMicroseconds <= entry.startedMicroseconds)
+            else { return nil }
+            return host
+        }
+        let ambientMarkers = daemonPIDs.reduce(into: [pid_t: AgentMarker]()) { $0[$1] = byPID[$1]?.agentMarker }
+        let nearestDaemon = ambientMarkers.isEmpty ? [:] :
+            ancestry.nearest(Dictionary(uniqueKeysWithValues: daemonPIDs.map { ($0, $0) }))
+        // An inherited ambient marker alone is not evidence that a shared daemon child belongs to a thread.
+        let explicitMarkers = rawMarkers.filter { pid, marker in
+            guard let daemon = nearestDaemon[pid], let ambient = ambientMarkers[daemon],
+                  sessionIdentity(marker) == sessionIdentity(ambient) else { return true }
+            if let host = validatedHost(marker, for: byPID[pid]!), !daemonPIDs.contains(host.pid) { return true }
+            return nearestAgentOfKind[marker.kind]?[pid].map { agent in
+                !daemonPIDs.contains(agent) && nearestDaemon[agent] == daemon
+            } ?? false
+        }
+        let nearestMarker = ancestry.nearest(explicitMarkers, stoppingAt: daemonPIDs)
         // An agent often sets its session marker only in its children's environment.
         var agentMarkers: [pid_t: Set<AgentMarker>] = [:]
         var markerAgents: [AgentMarker: ProcessEntry] = [:]
@@ -91,10 +110,8 @@ enum Attribution {
                     markerAgents[marker] = agent
                 }
             }
-            if let pid = rawMarker.hostPID, pid > 1, let host = byPID[pid],
-               agents[pid] == marker.kind, !isAgentHelper(host),
-               host.startedSeconds < entry.startedSeconds ||
-                (host.startedSeconds == entry.startedSeconds && host.startedMicroseconds <= entry.startedMicroseconds) {
+            if let host = validatedHost(rawMarker, for: entry) {
+                let pid = host.pid
                 if hostAgents[marker] == nil || pid < hostAgents[marker]!.pid { hostAgents[marker] = host }
             }
         }

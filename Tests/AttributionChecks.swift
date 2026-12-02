@@ -89,10 +89,27 @@ enum AttributionChecks {
         let shared = ambientPool.liveSessions.first { $0.state == .host }
         precondition(shared?.agentPID == ambientDaemon.pid && shared?.sessionID == nil)
         precondition(Set(shared?.processes.flatMap(\.tree).map(\.pid) ?? []) == [302, 303])
-        let ambientWithThread = Attribution.build(from: [ambientDaemon, daemonTree[1], pool],
-            now: now, sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))])
-        precondition(ambientWithThread.leftoverSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid) == [301])
-        precondition(ambientWithThread.liveSessions.first?.processes.map(\.id) == [302])
+        let separateThread = AgentMarker(kind: .codex, sessionID: "separate-thread")
+        var inheritedPool = pool
+        inheritedPool.agentMarker = codex
+        var ownedServer = daemonTree[1]
+        ownedServer.agentMarker = separateThread
+        let ambientInputs = [ambientDaemon, daemonTree[1], inheritedPool,
+                             entry(306, "worker", parent: inheritedPool.pid)]
+        let oldFiles = [codex: Attribution.SessionFile(modifiedAt: now.addingTimeInterval(-1_200)),
+                        separateThread: Attribution.SessionFile(modifiedAt: now.addingTimeInterval(-1_200))]
+        let ambiguous = Attribution.build(from: ambientInputs, now: now, sessionFiles: oldFiles)
+        precondition(ambiguous.leftoverCount == 0 && ambiguous.liveSessions.first?.state == .host)
+        precondition(Set(ambiguous.liveSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid)) == [301, 302, 306])
+        precondition(Attribution.badgeSnapshot(from: ambientInputs, now: now, sessionFiles: oldFiles).leftoverCount == 0)
+        let distinct = Attribution.build(from: [ambientDaemon, ownedServer, inheritedPool], now: now, sessionFiles: oldFiles)
+        precondition(distinct.leftoverSessions.flatMap(\.processes).flatMap(\.tree).map(\.pid) == [301])
+        precondition(distinct.liveSessions.first?.processes.map(\.id) == [302])
+        let nestedCLI = entry(307, "codex", parent: ambientDaemon.pid)
+        let cliWorker = entry(308, "node", parent: nestedCLI.pid, marker: codex, ports: ["8081"])
+        let ownCLI = Attribution.build(from: ambientInputs + [nestedCLI, cliWorker], now: now, sessionFiles: oldFiles)
+        precondition(ownCLI.liveSessions.first(where: { $0.agentPID == nestedCLI.pid })?.sessionID == codex.sessionID)
+        precondition(ownCLI.liveSessions.first(where: { $0.agentPID == ambientDaemon.pid })?.state == .host)
         let idleDaemon = Attribution.build(from: [daemonTree[0]], now: now)
         precondition(idleDaemon.liveSessions.isEmpty && idleDaemon.leftoverSessions.isEmpty, "A daemon without tasks is not a session row")
         let noAgent = Attribution.build(from: Array(daemonTree.dropFirst()), now: now,
@@ -446,7 +463,7 @@ enum AttributionChecks {
         precondition(ended.leftoverSessions[0].processes.contains { $0.id == 1_002 })
         precondition(ended.leftoverSessions[0].processes.contains { $0.id == 1_004 })
         var idleTree = tree.map { entry -> ProcessEntry in var changed = entry; changed.agentMarker = codex; return changed }
-        idleTree[0] = entry(1_000, "codex", command: "/home/app-server-daemon/bin/codex", marker: codex)
+        idleTree[0] = entry(1_000, "codex", command: "/home/app-server-daemon/bin/codex")
         let idle = Attribution.build(from: idleTree, now: now, sessionFiles: [codex: .init(modifiedAt: now.addingTimeInterval(-1_200))])
         precondition(idle.leftoverSessions[0].state == .idle(seconds: 1_200))
         precondition(idle.leftoverSessions[0].processes.contains { $0.id == 1_001 })
