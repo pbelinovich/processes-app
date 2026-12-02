@@ -22,17 +22,15 @@ enum TaskUIChecks {
 
     private actor HeldPreviewLookups {
         private(set) var lookups: [TaskPreviewResolver.Lookup] = []
-        private var pending: CheckedContinuation<TaskPreviewResolver.Executable, Never>?
+        private var pending: [String: CheckedContinuation<TaskPreviewResolver.Executable, Never>] = [:]
 
         func resolve(_ lookup: TaskPreviewResolver.Lookup) async -> TaskPreviewResolver.Executable {
             lookups.append(lookup)
-            return await withCheckedContinuation { pending = $0 }
+            return await withCheckedContinuation { pending[lookup.executable] = $0 }
         }
 
-        func complete(_ path: String) {
-            let continuation = pending
-            pending = nil
-            continuation?.resume(returning: .init(path: path, isExecutable: true))
+        func complete(_ executable: String, at path: String) {
+            pending.removeValue(forKey: executable)!.resume(returning: .init(path: path, isExecutable: true))
         }
     }
 
@@ -48,26 +46,64 @@ enum TaskUIChecks {
     @MainActor
     private static func checkPreviewResolution() async throws {
         let lookups = HeldPreviewLookups()
-        let resolver = TaskPreviewResolver(resolve: { await lookups.resolve($0) })
-        var first = TaskDefinition(name: "Preview", executable: "fixture", workingDirectory: "/tmp", schedule: .daily(hour: 12, minute: 0))
+        let pool = TaskPreviewLookupPool { await lookups.resolve($0) }
+        let resolver = TaskPreviewResolver(pool: pool)
+        var first = TaskDefinition(name: "Preview", executable: "obsolete", workingDirectory: "/tmp", schedule: .daily(hour: 12, minute: 0))
         first.path = "/old"
         var second = first
+        second.executable = "current"
         second.environment["PATH"] = "/updated"
         var updates = 0
-        precondition(resolver.command(for: first) { updates += 1 } == nil)
+        precondition(resolver.command(for: first) { preconditionFailure("An obsolete lookup published") } == nil)
         try await waitUntil { await lookups.lookups.count == 1 }
         precondition(resolver.command(for: second) { updates += 1 } == nil)
-        await lookups.complete("/old/fixture")
         try await waitUntil { await lookups.lookups.count == 2 }
-        precondition(updates == 0, "Completing an obsolete PATH lookup must not publish a preview")
-        await lookups.complete("/updated/fixture")
+        await lookups.complete("current", at: "/updated/current")
         try await waitUntil { updates == 1 }
+        await lookups.complete("obsolete", at: "/old/obsolete")
         second.arguments = ["new argument"]
         second.timeoutMinutes = 90
         let cached = resolver.command(for: second) { preconditionFailure("Reused lookup must not publish again") }
-        precondition(cached?.argv == ["/updated/fixture", "new argument"], "Arguments and unrelated edits reuse the executable lookup")
+        precondition(cached?.argv == ["/updated/current", "new argument"], "Arguments and unrelated edits reuse the executable lookup")
         let paths = await lookups.lookups.map(\.path)
-        precondition(paths == ["/old", "/updated"], "Only changes to effective lookup inputs probe again")
+        precondition(paths == ["/old", "/updated"], "A current lookup can finish while the obsolete lookup is still blocked")
+    }
+
+    @MainActor
+    private static func checkLocalPreviewWithBlockedLookups() async throws {
+        let lookups = HeldPreviewLookups()
+        let pool = TaskPreviewLookupPool { await lookups.resolve($0) }
+        let rowResolver = TaskPreviewResolver(pool: pool)
+        let task = TaskDefinition(name: "Network preview", executable: "blocked-row", workingDirectory: "/tmp", schedule: .daily(hour: 12, minute: 0))
+        precondition(rowResolver.command(for: task) {} == nil)
+        try await waitUntil { await lookups.lookups.count == 1 }
+
+        var draft = task
+        draft.executable = "blocked-editor"
+        let editor = TaskEditorController(task: draft, previewResolver: TaskPreviewResolver(pool: pool))
+        _ = editor.view
+        try await waitUntil { await lookups.lookups.count == 2 }
+        editor.executable.stringValue = "never-probed"
+        editor.changed()
+        editor.executable.stringValue = "/usr/bin/true"
+        editor.changed()
+        var saved: TaskDefinition?
+        editor.onSave = { value, _ in saved = value }
+        precondition(editor.preview.string.contains("[0] /usr/bin/true"),
+                     "An absolute path can be previewed with both shared workers blocked")
+        editor.saveTask()
+        try await waitUntil { saved?.executable == "/usr/bin/true" && editor.canDismiss }
+        let held = await lookups.lookups.map(\.executable)
+        precondition(held == ["blocked-row", "blocked-editor"], "Only two executable probes are active across the row and editor")
+
+        await lookups.complete("blocked-editor", at: "/obsolete/blocked-editor")
+        try await waitUntil { await lookups.lookups.count == 3 }
+        let completed = await lookups.lookups.map(\.executable)
+        precondition(completed.last == "/usr/bin/true" && editor.preview.string.contains("[0] /usr/bin/true"),
+                     "Only the newest queued lookup starts, and an obsolete result cannot replace the saved preview")
+        await lookups.complete("/usr/bin/true", at: "/usr/bin/true")
+        await lookups.complete("blocked-row", at: "/obsolete/blocked-row")
+        print("PASS: a local absolute command previews and saves with both probe slots blocked")
     }
 
     @MainActor
@@ -219,6 +255,7 @@ enum TaskUIChecks {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         try await checkPreviewResolution()
+        try await checkLocalPreviewWithBlockedLookups()
         try await checkPendingSave()
         let output = ProcessInfo.processInfo.environment["PROCESSES_SCREENSHOT_DIR"] ?? "/tmp/processes-ui-04"
         try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)

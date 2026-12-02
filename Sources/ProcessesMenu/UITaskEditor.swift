@@ -57,7 +57,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     private var initialForm: TaskDefinition?
     private var initialArguments = ""
     private var initialEnvironment = ""
-    private let previewResolver = TaskPreviewResolver()
+    private let previewResolver: TaskPreviewResolver
     private var previewContent: PreviewContent?
     var onSave: ((TaskDefinition, TaskDefinition?) async throws -> Void)?
     private var saveInFlight = false
@@ -94,7 +94,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     private var timeRow: NSGridRow!
     private var weekdayRow: NSGridRow!
 
-    init(task: TaskDefinition?, defaultFolder: String = NSHomeDirectory()) {
+    init(task: TaskDefinition?, defaultFolder: String = NSHomeDirectory(), previewResolver: TaskPreviewResolver? = nil) {
+        self.previewResolver = previewResolver ?? TaskPreviewResolver()
         isNew = task == nil
         self.task = task ?? TaskDefinition(name: "", workingDirectory: defaultFolder, schedule: .daily(hour: 12, minute: 0))
         super.init(nibName: nil, bundle: nil)
@@ -436,7 +437,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             updatePreview(current())
         }
         let content = PreviewContent(command: command, executable: task.mode == .direct ? task.executable : "",
-                                     folder: task.workingDirectory, path: task.environment["PATH"] ?? task.effectivePath,
+                                     folder: task.workingDirectory, path: task.executionPath,
                                      environmentKeys: task.environment.keys.sorted(), hasEmbeddedNUL: invalid)
         guard content != previewContent else { return }
         previewContent = content
