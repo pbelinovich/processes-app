@@ -501,6 +501,23 @@ enum TaskSchedulerChecks {
                    "the replacement has fresh runtime and never adopts the old run")
         }
 
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))
+            let job = task("Original generation", .interval(minutes: 5))
+            let previous = makeScheduler(store, launcher, clock)
+            try previous.add(job)
+            let old = previous.tasks[0]
+            let oldLog = store.logDirectory(old.id, creationID: old.creationID).appendingPathComponent("old.log")
+            try store.write(Data("old".utf8), to: oldLog)
+            _ = try store.modify(now: { clock.now }) { $0.tasks.removeAll() }
+            let recreated = try store.modify(now: { clock.now }) { $0.tasks.append(job) }.tasks[0]
+            let newLog = store.logDirectory(recreated.id, creationID: recreated.creationID).appendingPathComponent("new.log")
+            try store.write(Data("new".utf8), to: newLog)
+            let restarted = makeScheduler(store, launcher, clock)
+            expect(restarted.tasks[0].creationID == recreated.creationID && !FileManager.default.fileExists(atPath: oldLog.path)
+                   && FileManager.default.fileExists(atPath: newLog.path), "restart cleans the saved old generation without touching its replacement")
+        }
+
         // Decodable but unreasonable runtime values never reach the timer or formatters.
         for damagedAnchor in [true, false] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))

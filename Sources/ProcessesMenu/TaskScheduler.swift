@@ -124,6 +124,12 @@ final class TaskScheduler {
     private func activateLoadedState() {
         stateActivated = true
         let ids = Set(config.tasks.map(\.id))
+        // A CLI remove/re-add may have committed just before the previous app stopped.
+        let definitions = Dictionary(uniqueKeysWithValues: config.tasks.map { ($0.id, $0) })
+        for (id, runtime) in state.tasks where !stateRecovery.needsSafeAnchor(id) {
+            if let task = definitions[id], task.creationID == runtime.creationID { continue }
+            store.removeLogs(id, creationID: runtime.creationID)
+        }
         let legacyIDs = Set(config.tasks.filter { $0.creationID == nil }.map(\.id))
         store.migrateLogs(for: legacyIDs, otherIDs: ids, state: &state)
         let anchor = wholeSecond(now())
