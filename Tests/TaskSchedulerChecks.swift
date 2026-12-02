@@ -1316,8 +1316,9 @@ enum TaskSchedulerChecks {
             let releasedAt = claimedAt.addingTimeInterval(600)
             launcher.onResume = { pid in
                 let state = try! store.loadState().file.tasks[job.id]!
-                expect(clock.now == releasedAt && state.current?.pid == pid && state.current?.startedAt == nil,
-                       "the PID is durable and the timestamp is sampled only after the blocked write")
+                expect(clock.now == releasedAt && state.current?.pid == pid && state.current?.startedAt == nil
+                       && state.current?.launchTimeoutMinutes == 1 && launcher.requests.first?.timeout == 60,
+                       "the PID and launcher timeout are durable before the release timestamp can be sampled")
                 let lockURL = store.directory.appendingPathComponent(".tasks.lock")
                 let fd = open(lockURL.path, O_RDWR | O_CLOEXEC)
                 expect(fd >= 0, "the config lock exists")
@@ -1332,29 +1333,35 @@ enum TaskSchedulerChecks {
             let disk = try store.loadState().file
             expect(disk.tasks[job.id]?.lastStartedAt == releasedAt, "the actual release time is persisted")
             clock.now += 10
-            for missingStart in [false, true] {
+            for (missingStart, legacyTimeout) in [(false, false), (true, false), (false, true), (true, true)] {
                 let restartStore = freshStore(), adopter = FakeLauncher()
-                try restartStore.save(scheduler.config)
+                var editedConfig = scheduler.config
+                editedConfig.tasks[0].timeoutMinutes = 15
+                try restartStore.save(editedConfig)
                 var saved = disk
                 if missingStart {
                     saved.tasks[job.id]?.lastStartedAt = nil
                     saved.tasks[job.id]?.current?.startedAt = nil
                 }
+                if legacyTimeout { saved.tasks[job.id]?.current?.launchTimeoutMinutes = nil }
                 try restartStore.save(saved)
                 let survivor = FakeRun(pid: launcher.runs[0].pid, auto: nil)
                 adopter.adoptable = survivor
                 let restarted = await makeScheduler(restartStore, adopter, clock)
-                expect(adopter.remainingTimeouts == [missingStart ? 60 : 50],
-                       "adoption deducts only elapsed execution, and a PID-only crash uses the observation time")
-                expect(restarted.runtime(job.id)?.current?.startedAt == (missingStart ? clock.now : releasedAt),
-                       "a verified survivor records the recovered start estimate durably")
+                let limit: TimeInterval = legacyTimeout ? 900 : 60
+                expect(adopter.remainingTimeouts == [limit - (missingStart ? 0 : 10)],
+                       "adoption uses the durable launch timeout even after a definition edit and falls back for legacy state")
+                let recovered = try restartStore.loadState().file.tasks[job.id]?.current
+                expect(recovered?.startedAt == (missingStart ? clock.now : releasedAt) &&
+                       recovered?.launchTimeoutMinutes == (legacyTimeout ? 15 : 1),
+                       "adoption durably records its start and timeout, including a legacy fallback")
                 survivor.finish(RunOutcome(status: .succeeded, endedAt: clock.now))
                 await restarted.waitUntilIdle()
             }
             launcher.runs[0].finish(RunOutcome(status: .succeeded, endedAt: clock.now))
             await scheduler.waitUntilIdle()
             expect(history(scheduler, job.id).last?.duration == 10, "elapsed result time excludes suspended preflight and PID write")
-            print("TASK-R4-5 release timestamp: 600 s before resume excluded from duration and restored timeout")
+            print("PASS: timeout is durable before resume, survives definition edits, and falls back for legacy PID records")
         }
 
         do {

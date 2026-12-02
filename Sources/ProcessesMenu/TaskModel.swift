@@ -349,9 +349,34 @@ struct CurrentRun: Codable, Equatable, Sendable {
     var pidStartSeconds: UInt64? = nil
     var pidStartMicroseconds: UInt64? = nil
     var logPath: String? = nil
+    /// The limit supplied to the launcher, saved with the PID before resume.
+    var launchTimeoutMinutes: Int? = nil
 
     var hasValidTimestamps: Bool {
         claimedAt.isTaskTimestamp && slot?.isTaskTimestamp != false && startedAt?.isTaskTimestamp != false
+    }
+}
+
+extension CurrentRun {
+    private enum CodingKeys: String, CodingKey {
+        case runID, slot, trigger, claimedAt, startedAt, pid, pidStartSeconds, pidStartMicroseconds, logPath, launchTimeoutMinutes
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        runID = try fields.decode(String.self, forKey: .runID)
+        slot = try fields.decodeIfPresent(Date.self, forKey: .slot)
+        trigger = try fields.decode(RunTrigger.self, forKey: .trigger)
+        claimedAt = try fields.decode(Date.self, forKey: .claimedAt)
+        startedAt = try fields.decodeIfPresent(Date.self, forKey: .startedAt)
+        pid = try fields.decodeIfPresent(Int32.self, forKey: .pid)
+        pidStartSeconds = try fields.decodeIfPresent(UInt64.self, forKey: .pidStartSeconds)
+        pidStartMicroseconds = try fields.decodeIfPresent(UInt64.self, forKey: .pidStartMicroseconds)
+        logPath = try fields.decodeIfPresent(String.self, forKey: .logPath)
+        // Preserve a verified PID even if this optional metadata is missing or damaged.
+        if let timeout = try? fields.decode(Int.self, forKey: .launchTimeoutMinutes), (1...1440).contains(timeout) {
+            launchTimeoutMinutes = timeout
+        }
     }
 }
 
