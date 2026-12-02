@@ -21,6 +21,8 @@ struct ProcessEntry: Identifiable, Sendable {
     var agentMarker: AgentMarker? = nil
     /// "<task id>/<run id>" when a background task of this app started the process (PROCESSES_TASK_RUN).
     var backgroundTaskRun: String? = nil
+    /// Structured arguments from PROCARGS2, separate from the display command.
+    var argv: [String]? = nil
     var id: pid_t { pid }
     var canTerminate: Bool { pid > 1 && pid != getpid() && uid == getuid() }
     func wasBorn(noLaterThan other: ProcessEntry) -> Bool {

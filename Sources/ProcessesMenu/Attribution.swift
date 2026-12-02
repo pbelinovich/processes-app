@@ -7,7 +7,7 @@ enum Attribution {
     private static let codexIdleAge: TimeInterval = 600
 
     static func isApplicationProcess(_ entry: ProcessEntry) -> Bool {
-        entry.pid == getpid() || (executable(entry.command) as NSString).lastPathComponent == "ProcessesMenu" ||
+        entry.pid == getpid() || (executable(entry) as NSString).lastPathComponent == "ProcessesMenu" ||
             (entry.command.isEmpty && entry.name == "ProcessesMenu")
     }
 
@@ -203,6 +203,15 @@ enum Attribution {
         let first: String
         if command.first == "\"" { first = String(command.dropFirst().prefix { $0 != "\"" }) }
         else { first = String(command.drop(while: { $0 == " " }).prefix { $0 != " " }) }
+        return launcherOrExecutable(first)
+    }
+
+    static func executable(_ entry: ProcessEntry) -> String {
+        if let argv = entry.argv { return launcherOrExecutable(argv.first ?? "") }
+        return executable(entry.command)
+    }
+
+    private static func launcherOrExecutable(_ first: String) -> String {
         // setproctitle can replace argv[0] with "npm exec … --browser chrome".
         // Its arguments must not make npm itself look like a Chrome executable.
         return ProcessDisplayName.launchers.first(where: { first.hasPrefix($0 + " ") }) ?? first
@@ -210,7 +219,7 @@ enum Attribution {
 
     static func agentKind(_ entry: ProcessEntry) -> AgentKind? {
         let name = entry.name.lowercased()
-        let basename = (executable(entry.command) as NSString).lastPathComponent.lowercased()
+        let basename = (executable(entry) as NSString).lastPathComponent.lowercased()
         let names = [name, basename]
         if names.contains("claude") || names.contains("claude-code") { return .claude }
         if names.contains("codex") || names.contains("codex-code-mode-host") { return .codex }
@@ -220,23 +229,24 @@ enum Attribution {
     }
 
     static func isAgentHelper(_ entry: ProcessEntry) -> Bool {
-        entry.name.lowercased() == "codex-code-mode-host" || (executable(entry.command) as NSString).lastPathComponent == "codex-code-mode-host"
+        entry.name.lowercased() == "codex-code-mode-host" || (executable(entry) as NSString).lastPathComponent == "codex-code-mode-host"
     }
 
     static func isCodexDaemon(_ entry: ProcessEntry) -> Bool {
-        agentKind(entry) == .codex && executable(entry.command).contains("/app-server-daemon/")
+        agentKind(entry) == .codex && executable(entry).contains("/app-server-daemon/")
     }
 
     static func role(_ entry: ProcessEntry) -> ProcessRole {
         let text = (entry.name + " " + entry.command).lowercased()
         // MCP's --browser chrome argument is not a browser executable.
-        let nameAndExecutable = (entry.name + " " + executable(entry.command)).lowercased()
+        let executable = executable(entry)
+        let nameAndExecutable = (entry.name + " " + executable).lowercased()
         if nameAndExecutable.contains("chrome") || nameAndExecutable.contains("chromium") || nameAndExecutable.contains("headless_shell") ||
             ((nameAndExecutable.contains("webkit") || nameAndExecutable.contains("firefox")) &&
              (text.contains("playwright") || text.contains("ms-playwright"))) { return .browser }
         if !entry.listeningPorts.isEmpty { return .server }
         let shellNames = ["sh", "bash", "zsh", "fish"]
-        let isShell = shellNames.contains((executable(entry.command) as NSString).lastPathComponent.lowercased()) || shellNames.contains(entry.name.lowercased())
+        let isShell = shellNames.contains((executable as NSString).lastPathComponent.lowercased()) || shellNames.contains(entry.name.lowercased())
         // Shell payloads often contain inspection/test source mentioning MCP. They are wrappers,
         // not MCP servers; an actual MCP child still supplies the group's representative.
         if !isShell && (text.contains("@playwright/mcp") || text.contains("mcp-server") || text.contains("/mcp/") ||
@@ -705,7 +715,7 @@ extension ProcessService {
 
 extension ProcessEntry {
     /// Short task/application name. Positional values and arbitrary option values are never shown.
-    var displayName: String { ProcessDisplayName.name(command: command, fallback: name) }
+    var displayName: String { ProcessDisplayName.name(argv: argv ?? ProcessDisplayName.words(command), fallback: name) }
 }
 
 private enum ProcessDisplayName {
@@ -732,8 +742,8 @@ private enum ProcessDisplayName {
         return result
     }
 
-    static func name(command: String, fallback: String) -> String {
-        var arguments = words(command)
+    static func name(argv: [String], fallback: String) -> String {
+        var arguments = Array(argv.prefix(32))
         // npm/setproctitle may flatten the whole command into argv[0]. Only unwrap known
         // launchers; a real executable path containing spaces remains one token.
         if let title = arguments.first, launchers.contains(where: { title.hasPrefix($0 + " ") }) {

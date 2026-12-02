@@ -25,12 +25,13 @@ enum ProcessServiceChecks {
         precondition(own.parentPID == getppid())
         precondition(own.processGroup == getpgrp())
         precondition(!own.command.isEmpty)
+        precondition(own.argv == CommandLine.arguments)
         precondition(own.workingDirectory == FileManager.default.currentDirectoryPath)
         expectFailure { try ProcessService.terminate(own) }
 
         let attributionEntries = ProcessService.attributionEntries()
         let compactOwn = attributionEntries.first { $0.pid == own.pid }
-        precondition(compactOwn?.command == own.command && compactOwn?.parentPID == own.parentPID)
+        precondition(compactOwn?.command == own.command && compactOwn?.argv == own.argv && compactOwn?.parentPID == own.parentPID)
         precondition(attributionEntries.allSatisfy {
             $0.uid == getuid() && $0.residentBytes == nil && $0.workingDirectory.isEmpty && $0.owner.isEmpty
         })
@@ -78,6 +79,7 @@ enum ProcessServiceChecks {
         checkMessagingSocketParser()
         checkIncompleteArguments()
         checkEmptyArgvZero()
+        checkStructuredArgv()
         try checkExitedIdentity()
         try await checkMarkersAndStopping()
         print("PASS: RSS, parent PID, PGID, command, cwd, TCP listener, whitelist parser, self/stale identity protection, inherited marker, child-first tree stop, TERM-to-KILL escalation")
@@ -289,6 +291,22 @@ enum ProcessServiceChecks {
         precondition((Attribution.executable(parsed.command) as NSString).lastPathComponent == (executable as NSString).lastPathComponent)
         precondition(!parsed.command.contains("UNRELATED") && parsed.marker?.sessionID == "empty-argv-fixture")
         print("PASS: empty argv[0] uses the saved executable path and keeps environment entries out of the command")
+    }
+
+    static func checkStructuredArgv() {
+        let paths = ["/fixture/name\"quoted", "/fixture/space and 'quote", "/fixture/back\\slash",
+                     "/fixture/with \"quote\" and \\slash/codex"]
+        for path in paths {
+            let args = [path, "synthetic-position", "", "another argument"]
+            let parsed = parseFixture(Int32(args.count), path: path, contents: args.joined(separator: "\0") + "\0\0")
+            let process = ProcessEntry(pid: 155_000, name: "fixture", owner: "synthetic", uid: getuid(),
+                                       startedSeconds: 1, startedMicroseconds: 0, command: parsed.command, argv: parsed.argv)
+            precondition(parsed.argv == args && Attribution.executable(process) == path)
+            precondition(process.displayName == (path as NSString).lastPathComponent)
+            precondition(parsed.command.contains("synthetic-position \"\" \"another argument\""))
+            precondition(Attribution.agentKind(process) == (path.hasSuffix("/codex") ? .codex : nil))
+        }
+        print("PASS: argv preserves literal executable punctuation and token boundaries for labels and recognition")
     }
 
     static func checkMessagingSocketParser() {

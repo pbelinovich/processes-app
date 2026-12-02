@@ -114,7 +114,7 @@ enum ProcessService {
                                 residentBytes: residentBytes, command: arguments.command,
                                 listeningPorts: portsMatch ? ports[pid] ?? [] : [],
                                 workingDirectory: directory, agentMarker: arguments.marker,
-                                backgroundTaskRun: arguments.taskRun)
+                                backgroundTaskRun: arguments.taskRun, argv: arguments.argv)
         }
         let resolved = resolvingMarkers(entries, candidates: markerCandidates)
         guard includeDetails else { return resolved }
@@ -176,12 +176,21 @@ enum ProcessService {
     }
 
     struct Arguments {
-        let command: String
+        let argv: [String]
         let markers: [AgentMarker]
         /// PROCESSES_TASK_RUN: set on processes started by a background task of this app.
         var taskRun: String? = nil
         var marker: AgentMarker? { markers.first }
-        static let empty = Arguments(command: "", markers: [])
+        static let empty = Arguments(argv: [], markers: [])
+
+        var command: String {
+            argv.map { word in
+                guard word.isEmpty || word.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "'" || $0 == "\\" })
+                else { return word }
+                let escaped = word.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                return "\"\(escaped)\""
+            }.joined(separator: " ")
+        }
     }
 
     static func processArguments(_ pid: pid_t, capacity: Int) -> Arguments {
@@ -279,7 +288,7 @@ enum ProcessService {
                 guard end < buffer.count else { return .empty }
                 // An empty argv[0] still consumes one argument. Use the saved executable name for display.
                 let argument = index == 0 && end == offset ? decode(pathStart, pathEnd) : decode(offset, end)
-                arguments.append(argument.contains(where: { $0.isWhitespace }) ? "\"\(argument)\"" : argument)
+                arguments.append(argument)
                 offset = end + 1
             }
             var markers: [Int: AgentMarker] = [:]
@@ -319,7 +328,7 @@ enum ProcessService {
                 if marker.kind == .claude { marker.hostPID = messagingHost }
                 return marker
             }
-            return Arguments(command: arguments.joined(separator: " "), markers: ordered, taskRun: taskRun)
+            return Arguments(argv: arguments, markers: ordered, taskRun: taskRun)
         }
     }
 
