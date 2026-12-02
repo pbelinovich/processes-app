@@ -21,23 +21,24 @@ protocol NetworkWaiter: Sendable {
 /// Local path check only; the app itself makes no network requests.
 struct LiveNetworkWaiter: NetworkWaiter {
     func waitForNetwork(timeout: TimeInterval) async -> Bool {
-        final class Once: @unchecked Sendable {
-            let lock = NSLock()
-            var done = false
-            func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
-        }
-        return await withCheckedContinuation { continuation in
-            let monitor = NWPathMonitor()
-            let once = Once()
-            let finish: @Sendable (Bool) -> Void = { value in
-                guard once.claim() else { return }
-                monitor.cancel()
-                continuation.resume(returning: value)
+        guard !Task.isCancelled else { return false }
+        let monitor = NWPathMonitor()
+        let (results, result) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        monitor.pathUpdateHandler = { path in
+            if path.status == .satisfied {
+                result.yield(true)
+                result.finish()
             }
-            monitor.pathUpdateHandler = { path in if path.status == .satisfied { finish(true) } }
-            monitor.start(queue: .global(qos: .utility))
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(false) }
         }
+        monitor.start(queue: .global(qos: .utility))
+        let expiry = Task {
+            do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
+            result.yield(false)
+            result.finish()
+        }
+        defer { expiry.cancel(); monitor.cancel(); result.finish() }
+        var iterator = results.makeAsyncIterator()
+        return await iterator.next() ?? false
     }
 }
 
@@ -333,6 +334,10 @@ private final class TaskEngine: @unchecked Sendable {
 
     deinit {
         configWatcher?.cancel()
+        for launch in pending.values {
+            launch.cancellation.cancel()
+            launch.networkWait?.cancel()
+        }
         if let schedulerLock { close(schedulerLock) }
     }
 
@@ -527,6 +532,7 @@ private final class TaskEngine: @unchecked Sendable {
     private struct PendingLaunch {
         let cancellation = TaskWorkCancellation()
         var networkWait: Task<Void, Never>?
+        var networkWaitID: UUID?
     }
 
     private struct ReadyLaunch: Sendable {
@@ -602,22 +608,42 @@ private final class TaskEngine: @unchecked Sendable {
         for launch in batch where isPending(launch) {
             guard let task = tasks[launch.id] else { continue }
             if task.needsNetwork, launch.networkAvailable == nil {
-                waitingForNetwork.insert(launch.id)
-                changedNetworkStatus = true
-                pending[launch.id]?.networkWait = Task { [weak self, network, networkTimeout] in
-                    let online = await network.waitForNetwork(timeout: networkTimeout)
-                    self?.enqueue { worker in
-                        guard worker.isPending(launch) else { return }
-                        worker.queueLaunches([ReadyLaunch(id: launch.id, runID: launch.runID, networkAvailable: online)])
-                    }
+                if pending[launch.id]?.networkWaitID == nil {
+                    startNetworkWait(launch)
+                    changedNetworkStatus = true
                 }
             } else if inFlightLaunches < launchLimit, let cancellation = pending[launch.id]?.cancellation {
+                cancelNetworkWait(launch.id)
                 startPreparation(launch, task: task, cancellation: cancellation)
             } else {
                 ready.append(launch)
             }
         }
         if changedNetworkStatus { notify() }
+    }
+
+    private func startNetworkWait(_ launch: ReadyLaunch) {
+        let waitID = UUID()
+        waitingForNetwork.insert(launch.id)
+        pending[launch.id]?.networkWaitID = waitID
+        pending[launch.id]?.networkWait = Task { [weak self, network, networkTimeout] in
+            let online = await network.waitForNetwork(timeout: networkTimeout)
+            guard !Task.isCancelled else { return }
+            self?.enqueue { worker in
+                guard worker.isPending(launch), worker.pending[launch.id]?.networkWaitID == waitID else { return }
+                worker.pending[launch.id]?.networkWait = nil
+                worker.waitingForNetwork.remove(launch.id)
+                worker.queueLaunches([ReadyLaunch(id: launch.id, runID: launch.runID, networkAvailable: online)])
+                worker.notify()
+            }
+        }
+    }
+
+    private func cancelNetworkWait(_ id: String) {
+        pending[id]?.networkWait?.cancel()
+        pending[id]?.networkWait = nil
+        pending[id]?.networkWaitID = nil
+        waitingForNetwork.remove(id)
     }
 
     private func startPreparation(_ launch: ReadyLaunch, task: TaskDefinition, cancellation: TaskWorkCancellation) {
@@ -684,7 +710,11 @@ private final class TaskEngine: @unchecked Sendable {
             Self.discard(item, keepLog: keepLog)
             self?.enqueue { worker in
                 worker.finishPreparation()
-                if retry && worker.isPending(item.ready) { worker.queueLaunches([item.ready]) }
+                if retry, worker.isPending(item.ready), let task = worker.config.tasks.first(where: { $0.id == item.task.id }) {
+                    var launch = item.ready
+                    if task.needsNetwork != item.task.needsNetwork { launch.networkAvailable = nil }
+                    worker.queueLaunches([launch])
+                }
             }
         }
     }
@@ -1009,11 +1039,21 @@ private final class TaskEngine: @unchecked Sendable {
                 runtime.lastDueAt = nil
             }
             state.tasks[task.id] = runtime
-            guard pending[task.id] != nil, let current = runtime.current, current.trigger != .manual else { continue }
-            if !task.enabled {
-                cancelPending(task.id, reason: "Disabled before it started.")
-            } else if previous?.scheduleRevision?.id != task.scheduleRevision?.id || previous?.schedule != task.schedule {
-                cancelPending(task.id, reason: "The schedule changed before the run started.")
+            guard pending[task.id] != nil, let current = runtime.current else { continue }
+            if current.trigger != .manual {
+                if !task.enabled {
+                    cancelPending(task.id, reason: "Disabled before it started.")
+                    continue
+                }
+                if previous?.scheduleRevision?.id != task.scheduleRevision?.id || previous?.schedule != task.schedule {
+                    cancelPending(task.id, reason: "The schedule changed before the run started.")
+                    continue
+                }
+            }
+            if !task.needsNetwork, pending[task.id]?.networkWaitID != nil {
+                cancelNetworkWait(task.id)
+                ready.removeAll { $0.id == task.id }
+                queueLaunches([ReadyLaunch(id: task.id, runID: current.runID)])
             }
         }
         for removed in old.tasks where !ids.contains(removed.id) {

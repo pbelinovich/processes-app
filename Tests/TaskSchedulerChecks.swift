@@ -195,7 +195,7 @@ actor HeldNetwork: NetworkWaiter {
         await withCheckedContinuation { waits.append($0) }
     }
 
-    func allowFirst() { waits.removeFirst().resume(returning: true) }
+    func allowFirst(online: Bool = true) { waits.removeFirst().resume(returning: online) }
 }
 
 final class Clock: @unchecked Sendable {
@@ -223,12 +223,13 @@ func settle() async {
 }
 
 @MainActor
-func waitFor(_ message: String, timeout: Duration = .seconds(5), until condition: () -> Bool) async throws {
+func waitFor(_ message: String, timeout: Duration = .seconds(5), until condition: () async -> Bool) async throws {
     let deadline = ContinuousClock.now.advanced(by: timeout)
-    while !condition() && ContinuousClock.now < deadline {
+    while !(await condition()) && ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(5))
     }
-    expect(condition(), message)
+    let met = await condition()
+    expect(met, message)
 }
 
 final class PreviewReads: @unchecked Sendable {
@@ -784,6 +785,65 @@ enum TaskSchedulerChecks {
             } else {
                 expect(launcher.requests.isEmpty && !scheduler.isActive(job.id), "stale scheduled claim cannot launch after \(edit)")
             }
+        }
+
+        for manual in [false, true] {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
+            await scheduler.start()
+            var job = task("Clear Needs network", .interval(minutes: 5))
+            job.needsNetwork = true
+            try await scheduler.add(job)
+            if manual { try await scheduler.runNow(job.id) }
+            else { clock.now += 300; await scheduler.evaluate() }
+            try await waitFor("the original claim is waiting on the network") { await network.count == 1 }
+            let runID = scheduler.runtime(job.id)?.current?.runID
+            _ = try store.modify(now: { clock.now }) { $0.tasks[0].needsNetwork = false }
+            await scheduler.reloadFromDisk()
+            await scheduler.waitUntilIdle()
+            expect(launcher.requests.count == 1 && launcher.requests[0].runID == runID && launcher.requests[0].notes.isEmpty,
+                   "clearing Needs network resumes the existing claim without a path callback or timeout note")
+            await network.allowFirst(online: false)
+            await settle()
+            expect(launcher.requests.count == 1 && history(scheduler, job.id).last?.status == .succeeded,
+                   "the superseded network response cannot start a second run")
+        }
+
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00")), network = HeldNetwork()
+            let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now })
+            await scheduler.start()
+            var job = task("Recheck Needs network", .interval(minutes: 5))
+            job.needsNetwork = true
+            try await scheduler.add(job)
+            try await scheduler.runNow(job.id)
+            try await waitFor("the first wait entered") { await network.count == 1 }
+            let originalRunID = scheduler.runtime(job.id)?.current?.runID
+            let gate = DispatchSemaphore(value: 0)
+            let first = OnceFlag()
+            launcher.afterSpawn = { _ in
+                if first.take() {
+                    expect(gate.wait(timeout: .now() + .seconds(10)) == .success, "the network-change fixture was released")
+                }
+            }
+            _ = try store.modify(now: { clock.now }) { $0.tasks[0].needsNetwork = false }
+            await scheduler.reloadFromDisk()
+            try await waitFor("the same claim prepares without a network requirement") { launcher.requests.count == 1 }
+            _ = try store.modify(now: { clock.now }) { $0.tasks[0].needsNetwork = true }
+            await scheduler.reloadFromDisk()
+            gate.signal()
+            try await waitFor("the re-enabled requirement starts a distinct wait") { await network.count == 2 }
+            await network.allowFirst(online: false)
+            await settle()
+            expect(launcher.requests.count == 1 && launcher.runs[0].aborted && !launcher.runs[0].resumed
+                   && scheduler.status(job.id) == .waitingForNetwork,
+                   "the old response cannot satisfy a new wait for the same claim")
+            await network.allowFirst()
+            await scheduler.waitUntilIdle()
+            expect(launcher.requests.count == 2 && launcher.requests.allSatisfy { $0.runID == originalRunID }
+                   && launcher.runs[1].resumed && launcher.requests[1].notes.isEmpty,
+                   "only the new wait authorizes release of the original run ID")
+            print("TASK-R4-6 network toggle: one claim survives, and an earlier response cannot satisfy a later wait")
         }
 
         for reload in [true, false] {
