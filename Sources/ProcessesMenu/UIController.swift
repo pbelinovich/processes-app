@@ -155,6 +155,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private let sleepVerificationInterval: TimeInterval
     private var sleepVerificationTimer: Timer?
     private var snapshot: AttributedSnapshot = .empty
+    private var hasCurrentFullSnapshot = false
+    private var latestBadgeCount: Int?
     private var projectByPID: [pid_t: String]?
     private(set) var rows: [ProcessRow] = []
     private var renderedTab: Int?
@@ -495,7 +497,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         refreshTask = Task { [weak self, captureSnapshot] in
             let result = await captureSnapshot(mode)
             guard let self else { return }
-            if mode == .badge { onSnapshot?(result) }
+            if mode == .badge { receiveBadge(result) }
             else { receive(result) }
             refreshTask = nil
             if refreshPending { refreshIfNeeded() }
@@ -534,8 +536,17 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         }
     }
 
+    private func receiveBadge(_ result: AttributedSnapshot) {
+        latestBadgeCount = result.leftoverCount
+        // Equal counts can still represent different processes.
+        hasCurrentFullSnapshot = false
+        if panelIsOpen, !panelIsOpenForTasks { rebuildRows() }
+        onSnapshot?(result)
+    }
+
     func receive(_ result: AttributedSnapshot) {
         snapshot = result
+        hasCurrentFullSnapshot = true
         projectByPID = nil
         if !expandedSessions.isEmpty || !searchDisclosure.isEmpty {
             let sessionIDs = Set((result.liveSessions + result.leftoverSessions).map(\.id))
@@ -595,7 +606,9 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private func rebuildRows() {
         guard panelIsOpen else { return }
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !query.isEmpty, tabs.selectedSegment != Self.tasksTab, projectByPID == nil { indexProjects() }
+        let showsProcesses = !panelIsOpenForTasks
+        let loadingProcesses = showsProcesses && !hasCurrentFullSnapshot
+        if !query.isEmpty, showsProcesses, !loadingProcesses, projectByPID == nil { indexProjects() }
         if tabs.selectedSegment != Self.tasksTab { taskPreview.cancelPendingLookup() }
         var nextRows: [ProcessRow] = []
         var processCount = 0
@@ -624,8 +637,10 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
                 for item in ordered { appendProcess(item, leftover: leftover) }
             }
         }
-        if tabs.selectedSegment == Self.tasksTab {
+        if panelIsOpenForTasks {
             appendTaskRows(query: query, rows: &nextRows)
+        } else if loadingProcesses {
+            nextRows.append(.message("Loading processes…"))
         } else if tabs.selectedSegment == 1 {
             let matching = snapshot.all.filter { matches($0, query: query) }
             processCount = matching.count
@@ -658,10 +673,17 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             }
         }
         if nextRows.isEmpty { nextRows = [.message("No results found")] }
-        let text = statusMessage ?? (tabs.selectedSegment == Self.tasksTab ? taskStatusLine
-            : tabs.selectedSegment == 1
-            ? "Processes: \(processCount) · RSS · every 3 s"
-            : "Sessions: \(snapshot.liveSessions.count) · left behind: \(snapshot.leftoverCount) · every 3 s")
+        let defaultStatus: String
+        if panelIsOpenForTasks {
+            defaultStatus = taskStatusLine
+        } else if loadingProcesses {
+            defaultStatus = latestBadgeCount.map { "Left behind: \($0)" } ?? ""
+        } else if tabs.selectedSegment == 1 {
+            defaultStatus = "Processes: \(processCount) · RSS · every 3 s"
+        } else {
+            defaultStatus = "Sessions: \(snapshot.liveSessions.count) · left behind: \(snapshot.leftoverCount) · every 3 s"
+        }
+        let text = statusMessage ?? defaultStatus
         if status.stringValue != text { status.stringValue = text }
         let tooltip = stopErrors ?? text
         if status.toolTip != tooltip { status.toolTip = tooltip }
@@ -829,7 +851,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private func confirmStopAll() {
-        guard stopTask == nil, bulkStopCheck == nil else { return }
+        guard hasCurrentFullSnapshot, stopTask == nil, bulkStopCheck == nil else { return }
         let items = snapshot.leftoverSessions.flatMap { $0.processes.filter { $0.depth == 0 } }
         guard !items.isEmpty else { return }
         let alert = NSAlert()
@@ -877,7 +899,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func stopItems(_ items: [AttributedProcess]) {
-        guard stopTask == nil, bulkStopCheck == nil else { return }
+        guard hasCurrentFullSnapshot, stopTask == nil, bulkStopCheck == nil else { return }
         var seen: Set<pid_t> = []
         let tree = items.flatMap(\.tree).filter { seen.insert($0.pid).inserted }
         guard !tree.isEmpty else { return }

@@ -253,6 +253,52 @@ enum RefreshChecks {
     }
 
     @MainActor
+    private static func checkBadgeReadiness() async throws {
+        let scans = HeldScans()
+        let stops = RecordedStops()
+        let controller = ProcessListController(captureSnapshot: { await scans.capture($0) }, stopProcessTree: { await stops.stop($0) })
+        controller.receive(.empty)
+        let full = UIFixtures.agents
+        var badge = AttributedSnapshot.empty
+        badge.badgeCount = full.leftoverCount
+        precondition(badge.leftoverCount > 0)
+        var published = 0
+        controller.onSnapshot = { _ in published += 1 }
+
+        controller.refreshNow()
+        try await waitUntil { await scans.modes == [.badge] }
+        await scans.complete(badge)
+        try await waitUntil { published == 1 }
+        controller.showCachedRows()
+        defer { controller.stopUpdating() }
+        func isLoading() -> Bool {
+            guard controller.rows.count == 1, case .message("Loading processes…") = controller.rows[0] else { return false }
+            return true
+        }
+        precondition(isLoading(), "A positive badge supersedes the cached empty full result")
+        controller.refreshNow()
+        try await waitUntil { await scans.modes == [.badge, .full] }
+        precondition(isLoading(), "Do not show cached process controls while waiting for full rows")
+        await scans.complete(full)
+        try await waitUntil { published == 2 }
+        precondition(controller.rows.contains { if case .leftovers = $0 { return true }; return false },
+                     "Leftover rows and controls become available after the full result")
+
+        controller.stopUpdating()
+        controller.refreshNow()
+        try await waitUntil { await scans.modes == [.badge, .full, .badge] }
+        await scans.complete(badge)
+        try await waitUntil { published == 3 }
+        controller.showCachedRows()
+        precondition(isLoading(), "Even an unchanged badge count cannot vouch for cached process identities")
+        controller.stopItems(full.leftoverSessions.flatMap(\.processes))
+        try await Task.sleep(for: .milliseconds(30))
+        let requestedStops = await stops.trees
+        precondition(requestedStops.isEmpty, "An action captured from old rows cannot stop processes after a newer badge")
+        print("PASS: a newer badge shows loading and gates stop actions until a full scan")
+    }
+
+    @MainActor
     private static func checkConfirmedStops() async throws {
         let root = UIFixtures.entry(91_100, "still-leftover")
         let child = UIFixtures.entry(91_101, "confirmed-child", parent: root.pid)
@@ -390,6 +436,7 @@ enum RefreshChecks {
         app.setActivationPolicy(.prohibited)
         try await checkCoalescing()
         try await checkTasksCaptureMode()
+        try await checkBadgeReadiness()
         try await checkConfirmedStops()
         checkRowUpdates()
         try await checkSystemSampleCoalescing()
