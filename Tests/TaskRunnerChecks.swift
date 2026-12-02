@@ -17,11 +17,51 @@ func alive(_ pid: pid_t) -> Bool {
     return info.pbi_status != UInt32(SZOMB)
 }
 
+/// Starts only this check executable, without the task marker. With a group argument,
+/// the test owns the child directly and can reap it after verifying that Stop left it alone.
+private func spawnUnmarkedHold(group: pid_t? = nil) throws -> pid_t {
+    var attributes: posix_spawnattr_t?
+    let initError = posix_spawnattr_init(&attributes)
+    guard initError == 0 else { throw POSIXError(.init(rawValue: initError) ?? .EIO) }
+    defer { posix_spawnattr_destroy(&attributes) }
+    if let group {
+        let groupError = posix_spawnattr_setpgroup(&attributes, group)
+        let flagError = posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP))
+        guard groupError == 0 && flagError == 0 else { throw POSIXError(.EINVAL) }
+    }
+    let executable = CommandLine.arguments[0]
+    let args = [strdup(executable), strdup("--hold-for-adoption"), nil]
+    defer { args.forEach { free($0) } }
+    var child: pid_t = 0
+    let result = posix_spawn(&child, executable, nil, &attributes, args, [nil])
+    guard result == 0 else { throw POSIXError(.init(rawValue: result) ?? .EIO) }
+    return child
+}
+
+private func waitForFixture(_ condition: () -> Bool) async throws {
+    for _ in 0..<200 {
+        if condition() { return }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    throw LaunchFailure(message: "Fixture did not reach the expected state.")
+}
+
 @main
 enum TaskRunnerChecks {
     static func main() async throws {
         if CommandLine.arguments.dropFirst().elementsEqual(["--hold-for-adoption"]) {
             sleep(8)
+            return
+        }
+        if CommandLine.arguments.count == 5 && CommandLine.arguments[1] == "--spawn-unmarked-after-leader" {
+            let leader = pid_t(CommandLine.arguments[2])!
+            let childFile = URL(fileURLWithPath: CommandLine.arguments[3])
+            let ready = URL(fileURLWithPath: CommandLine.arguments[4])
+            try Data().write(to: ready)
+            try await waitForFixture { getppid() != leader }
+            let child = try spawnUnmarkedHold()
+            try Data(String(child).utf8).write(to: childFile, options: .atomic)
+            while waitpid(child, nil, 0) < 0 && errno == EINTR {}
             return
         }
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-runner-\(UUID().uuidString)")
@@ -226,33 +266,127 @@ enum TaskRunnerChecks {
             expect(error.localizedDescription.contains("not found"), "launch failure explains PATH: \(error)")
         }
 
-        for stopByUser in [true, false] {
-            let ready = work.appendingPathComponent("adopted-ready-\(stopByUser)")
-            let childFile = work.appendingPathComponent("adopted-child-\(stopByUser).pid")
-            let command = request(["/bin/sh", "-c", """
-                trap 'trap "" TERM; "$1" --hold-for-adoption </dev/null >/dev/null 2>&1 & echo $! > "$2"; exit 0' TERM
-                echo ready > "$3"
-                while :; do /bin/sleep 0.05; done
-                """, "fixture", CommandLine.arguments[0], childFile.path, ready.path])
-            let leader = try start(command)
-            for _ in 0..<100 where !FileManager.default.fileExists(atPath: ready.path) {
-                try await Task.sleep(for: .milliseconds(10))
+        let auditFixture = try start(request([CommandLine.arguments[0], "--hold-for-adoption"]))
+        let auditTarget = ProcessEntry(pid: auditFixture.pid, name: "", owner: "", uid: getuid(),
+                                       startedSeconds: auditFixture.pidStartSeconds,
+                                       startedMicroseconds: auditFixture.pidStartMicroseconds)
+        let supportsVerifiedSignals: Bool
+        do {
+            try ProcessService.signalVerified(auditTarget, SIGCONT)
+            supportsVerifiedSignals = true
+        } catch ProcessService.Failure.identitySignalUnavailable {
+            supportsVerifiedSignals = false
+        }
+        if supportsVerifiedSignals {
+            let differentBirth = ProcessEntry(pid: auditTarget.pid, name: "", owner: "", uid: getuid(),
+                                              startedSeconds: auditTarget.startedSeconds + 1, startedMicroseconds: auditTarget.startedMicroseconds)
+            do {
+                try ProcessService.signalVerified(differentBirth, SIGCONT)
+                fatalError("strict signaling accepted a mismatched birth")
+            } catch ProcessService.Failure.gone {}
+        }
+        auditFixture.stop()
+        _ = await auditFixture.waitForExit()
+
+        if supportsVerifiedSignals {
+            for stopByUser in [true, false] {
+                let ready = work.appendingPathComponent("adopted-ready-\(stopByUser)")
+                let childFile = work.appendingPathComponent("adopted-child-\(stopByUser).pid")
+                let command = request(["/bin/sh", "-c", """
+                    trap 'trap "" TERM; "$1" --hold-for-adoption </dev/null >/dev/null 2>&1 & echo $! > "$2"; exit 0' TERM
+                    echo ready > "$3"
+                    i=0; while [ "$i" -lt 60 ]; do /bin/sleep 0.05; i=$((i+1)); done
+                    """, "fixture", CommandLine.arguments[0], childFile.path, ready.path])
+                let leader = try start(command)
+                for _ in 0..<100 where !FileManager.default.fileExists(atPath: ready.path) {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                expect(FileManager.default.fileExists(atPath: ready.path), "adopted fixture installed its TERM handler")
+                let recoveryLauncher = LiveTaskLauncher(stopGrace: 0.2)
+                guard let recovered = recoveryLauncher.adopt(pid: leader.pid, seconds: leader.pidStartSeconds,
+                                                              microseconds: leader.pidStartMicroseconds,
+                                                              timeout: stopByUser ? 30 : 0.1, logURL: nil, marker: command.marker) else {
+                    fatalError("live leader could not be adopted")
+                }
+                let began = ContinuousClock.now
+                if stopByUser { recovered.stop() }
+                let recoveredOutcome = await recovered.waitForExit()
+                let child = pid_t((try String(contentsOf: childFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines))!
+                expect(recoveredOutcome.status == (stopByUser ? .stopped : .timedOut) && !alive(child),
+                       "adopted termination waits for the late group child: \(recoveredOutcome)")
+                expect(ContinuousClock.now - began >= .milliseconds(190) && recovered.endedAt == recoveredOutcome.endedAt,
+                       "the leader exit is recorded separately from the grace period")
             }
-            expect(FileManager.default.fileExists(atPath: ready.path), "adopted fixture installed its TERM handler")
-            let recoveryLauncher = LiveTaskLauncher(stopGrace: 0.2)
-            guard let recovered = recoveryLauncher.adopt(pid: leader.pid, seconds: leader.pidStartSeconds,
-                                                          microseconds: leader.pidStartMicroseconds,
-                                                          timeout: stopByUser ? 30 : 0.1, logURL: nil, marker: command.marker) else {
-                fatalError("live leader could not be adopted")
+
+
+            // An unmarked process born after the original leader exits is still
+            // safe to stop if its own parent is a retained, verified descendant.
+            do {
+                let childFile = work.appendingPathComponent("unmarked-descendant.pid")
+                let ready = work.appendingPathComponent("unmarked-parent-ready")
+                let command = request(["/bin/sh", "-c", """
+                    trap 'exit 0' TERM
+                    (trap '' TERM; exec "$1" --spawn-unmarked-after-leader "$$" "$2" "$3") </dev/null >/dev/null 2>&1 &
+                    i=0; while [ "$i" -lt 60 ]; do /bin/sleep 0.05; i=$((i+1)); done
+                    """, "fixture", CommandLine.arguments[0], childFile.path, ready.path])
+                let root = try start(command)
+                defer { root.stop() }
+                try await waitForFixture { FileManager.default.fileExists(atPath: ready.path) }
+                let recovered = LiveTaskLauncher(stopGrace: 0.8)
+                    .adopt(pid: root.pid, seconds: root.pidStartSeconds, microseconds: root.pidStartMicroseconds,
+                           timeout: 30, logURL: nil, marker: nil)!
+                recovered.stop()
+                try await waitForFixture { FileManager.default.fileExists(atPath: childFile.path) }
+                let child = pid_t(try String(contentsOf: childFile, encoding: .utf8))!
+                expect(alive(child) && ProcessService.processArguments(child, capacity: ProcessService.argumentBufferCapacity()).taskRun == nil,
+                       "the late fixture child has no readable marker")
+                let result = await recovered.waitForExit()
+                expect(result.status == .stopped && !alive(child), "a verified parent proves ownership of the unmarked child")
             }
-            let began = ContinuousClock.now
-            if stopByUser { recovered.stop() }
-            let recoveredOutcome = await recovered.waitForExit()
-            let child = pid_t((try String(contentsOf: childFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines))!
-            expect(recoveredOutcome.status == (stopByUser ? .stopped : .timedOut) && !alive(child),
-                   "adopted termination waits for the late group child: \(recoveredOutcome)")
-            expect(ContinuousClock.now - began >= .milliseconds(190) && recovered.endedAt == recoveredOutcome.endedAt,
-                   "the leader exit is recorded separately from the grace period")
+
+            // A still-live original member alone cannot authorize signals to a
+            // peer first seen after the leader's identity disappears.
+            do {
+                let ready = work.appendingPathComponent("unverified-peer-anchor-ready")
+                let command = request(["/bin/sh", "-c", """
+                    trap 'exit 0' TERM
+                    (trap '' TERM; exec "$1" --hold-for-adoption) </dev/null >/dev/null 2>&1 &
+                    echo ready > "$2"
+                    i=0; while [ "$i" -lt 60 ]; do /bin/sleep 0.05; i=$((i+1)); done
+                    """, "fixture", CommandLine.arguments[0], ready.path])
+                let root = try start(command)
+                defer { root.stop() }
+                try await waitForFixture { FileManager.default.fileExists(atPath: ready.path) }
+                let recovered = LiveTaskLauncher(stopGrace: 0.8)
+                    .adopt(pid: root.pid, seconds: root.pidStartSeconds, microseconds: root.pidStartMicroseconds,
+                           timeout: 30, logURL: nil, marker: command.marker)!
+                recovered.stop()
+                try await waitForFixture { ProcessService.details(root.pid) == nil }
+                let peer = try spawnUnmarkedHold(group: root.pid)
+                defer {
+                    // Our direct child is unreaped, so its PID cannot be recycled here.
+                    Darwin.kill(peer, SIGKILL)
+                    while waitpid(peer, nil, 0) < 0 && errno == EINTR {}
+                }
+                let result = await recovered.waitForExit()
+                expect(result.status == .interrupted && alive(peer), "the unverified peer must remain untouched: \(result)")
+                expect(result.summary?.contains("Cleanup incomplete") == true && result.summary?.contains(String(peer)) == true
+                       && result.summary?.contains("All processes") == true, "incomplete cleanup identifies the surviving candidate")
+            }
+            print("PASS: adopted Stop proves unmarked descendants and leaves unverified peers untouched")
+        } else {
+            print("SKIP: macOS did not provide an identity-bound signal for the owned fixture")
+            let process = try start(request([CommandLine.arguments[0], "--hold-for-adoption"]))
+            let recovered = LiveTaskLauncher(stopGrace: 0.05)
+                .adopt(pid: process.pid, seconds: process.pidStartSeconds, microseconds: process.pidStartMicroseconds,
+                       timeout: 30, logURL: nil)!
+            recovered.stop()
+            try await waitForFixture { recovered.tail(8).contains { $0.contains("Cleanup incomplete") } }
+            expect(alive(process.pid), "unavailable identity-bound signaling leaves the live process untouched")
+            process.stop()
+            let result = await recovered.waitForExit()
+            expect(result.status == .interrupted && result.summary?.contains("identity-bound signaling") == true,
+                   "the cleanup issue remains in the final result")
         }
 
         // Adoption after a restart: identity checked, outcome is "interrupted" with unknown code.

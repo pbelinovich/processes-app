@@ -298,15 +298,18 @@ enum TaskSchedulerChecks {
             let noon = task("Noon", .daily(hour: 12, minute: 0))
             try await scheduler.add(noon)
             clock.now = at("2026-12-01 12:00:30")
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate()
+            await scheduler.waitUntilIdle()
             clock.calendar = zoned("Asia/Tokyo")
             clock.now = at("2026-12-01 13:00") // 21:00 in Tokyo
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate()
+            await scheduler.waitUntilIdle()
             expect(launcher.requests.count == 1, "moving east does not repeat today's run")
             expect(scheduler.nextWake == at("2026-12-02 12:00", "Asia/Tokyo"), "next run at 12:00 Tokyo time")
             clock.calendar = zoned("America/New_York")
             clock.now = at("2026-12-02 08:00", "America/New_York") // missed Tokyo noon while flying west
-            await scheduler.evaluate(); await settle()
+            await scheduler.evaluate()
+            await scheduler.waitUntilIdle()
             expect(launcher.requests.count == 2, "a slot missed during the zone change runs once")
             expect(scheduler.nextWake == at("2026-12-02 12:00", "America/New_York"), "then local noon in the new zone")
         }
@@ -420,8 +423,12 @@ enum TaskSchedulerChecks {
             } catch TaskScheduler.EditError.runAlreadyActive {}
             await settle()
             expect(launcher.requests.count == 1, "no second run beside an adopted one")
-            survivor.finish(RunOutcome(status: .interrupted, summary: "exit code unknown")); await settle()
-            expect(history(recovered, job.id).last?.status == .interrupted && launcher.requests.count == 1, "adopted run completes once")
+            let cleanup = "Cleanup incomplete. Inspect the possible survivor in All processes."
+            survivor.finish(RunOutcome(status: .interrupted, summary: cleanup))
+            await recovered.waitUntilIdle()
+            let persisted = try store.loadState().file.tasks[job.id]?.history.last
+            expect(persisted?.status == .interrupted && persisted?.summary == cleanup && launcher.requests.count == 1,
+                   "adopted run completes once and preserves the cleanup diagnostic in history")
         }
 
         // 9. A PID-less or stopped claim is interrupted without signalling or replaying it.

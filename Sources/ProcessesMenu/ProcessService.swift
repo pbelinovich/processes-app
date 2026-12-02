@@ -493,8 +493,16 @@ enum ProcessService {
     }
 
     static func terminate(_ process: ProcessEntry, force: Bool = false) throws {
+        try signal(process, force ? SIGKILL : SIGTERM, allowNumericFallback: true)
+    }
+
+    /// Adopted tasks cannot pin the target's lifetime. Require a kernel-checked token for every signal.
+    static func signalVerified(_ process: ProcessEntry, _ value: Int32) throws {
+        try signal(process, value, allowNumericFallback: false)
+    }
+
+    private static func signal(_ process: ProcessEntry, _ signal: Int32, allowNumericFallback: Bool) throws {
         guard process.canTerminate else { throw Failure.forbidden }
-        let signal = force ? SIGKILL : SIGTERM
         if let signalWithAuditToken, var token = auditToken(for: process.pid) {
             // Acquire the token first, then confirm it still names the birth the caller selected.
             guard isAlive(process) else { throw Failure.gone }
@@ -510,6 +518,7 @@ enum ProcessService {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
             }
         }
+        guard allowNumericFallback else { throw Failure.identitySignalUnavailable }
         // Restricted targets and older systems may offer only a numeric PID. Check it immediately before kill.
         // If the PID is recycled between the check and the syscall, the replacement can still receive the signal.
         guard isAlive(process) else { throw Failure.gone }
@@ -521,11 +530,12 @@ enum ProcessService {
     }
 
     enum Failure: LocalizedError {
-        case forbidden, gone
+        case forbidden, gone, identitySignalUnavailable
         var errorDescription: String? {
             switch self {
             case .forbidden: "This process cannot be stopped from the app."
             case .gone: "The process has already exited or been replaced. Refresh the list."
+            case .identitySignalUnavailable: "macOS did not provide identity-bound signaling for this process."
             }
         }
     }
