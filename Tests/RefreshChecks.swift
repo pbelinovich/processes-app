@@ -349,6 +349,12 @@ enum RefreshChecks {
         precondition(ProcessListController.rowChanges(from: identities, to: movedEarlier)?.count == 2,
                      "Moving one row within a large snapshot still preserves its neighbors")
 
+        let grouped = identities.prefix(100).flatMap { [ProcessRow.Identity.gap, $0] }
+        var newGroup = grouped
+        newGroup.insert(contentsOf: [.gap, .process(2501)], at: 40)
+        precondition(ProcessListController.rowChanges(from: grouped, to: newGroup)?.count == 2,
+                     "Repeated section gaps still allow a local insertion in a large table")
+
         let first = UIFixtures.entry(91_110, "unchanged", memory: 64)
         var second = UIFixtures.entry(91_111, "changes", memory: 8)
         func snapshot(_ entries: [ProcessEntry]) -> AttributedSnapshot {

@@ -15,7 +15,7 @@ enum ProcessRow {
     case task(TaskRowModel, Bool)
     case taskDetails(TaskRowModel, Bool)
 
-    enum Identity: Hashable {
+    enum Identity: Equatable {
         case leftovers, session(String), process(pid_t), details(pid_t), message, other, gap
         case notice(String, String?), taskSection, task(String), taskDetails(String)
     }
@@ -700,37 +700,39 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         updateTaskTicker()
     }
 
-    /// Certify a small edit distance with an ordered common subsequence before running the diff.
+    /// Find a cheap alignment before asking the diff to find the best one.
+    /// Each mismatch either consumes the edit budget or ends the check.
     static func rowChanges(from previous: [ProcessRow.Identity], to next: [ProcessRow.Identity])
         -> CollectionDifference<ProcessRow.Identity>? {
         if previous == next { return CollectionDifference([]) }
-        let budget = 24
+        var budget = 24
         guard abs(previous.count - next.count) <= budget else { return nil }
-        if previous.count + next.count <= 2 * budget { return next.difference(from: previous) }
-
-        var previousIndices: [ProcessRow.Identity: Int] = [:]
-        for (index, identity) in previous.enumerated() { previousIndices[identity] = index }
-        let minimumMatches = (previous.count + next.count - budget + 1) / 2
-        var matchCount = 0
-        var last = -1
-        for (index, identity) in next.enumerated() {
-            guard let oldIndex = previousIndices[identity], oldIndex > last,
-                  abs(oldIndex - index) <= budget else { continue }
-            matchCount += 1
-            last = oldIndex
-        }
-        if matchCount < minimumMatches {
-            // A row moved earlier can hide nearby survivors in the forward pass.
-            matchCount = 0
-            last = previous.count
-            for index in next.indices.reversed() {
-                guard let oldIndex = previousIndices[next[index]], oldIndex < last,
-                      abs(oldIndex - index) <= budget else { continue }
-                matchCount += 1
-                last = oldIndex
+        var oldIndex = 0
+        var newIndex = 0
+        while oldIndex < previous.count, newIndex < next.count {
+            if previous[oldIndex] == next[newIndex] {
+                oldIndex += 1
+                newIndex += 1
+                continue
+            }
+            guard budget > 0 else { return nil }
+            let oldLookahead = previous[(oldIndex + 1)..<min(previous.count, oldIndex + budget + 1)]
+            let newLookahead = next[(newIndex + 1)..<min(next.count, newIndex + budget + 1)]
+            let removal = oldLookahead.firstIndex(of: next[newIndex]).map { $0 - oldIndex }
+            let insertion = newLookahead.firstIndex(of: previous[oldIndex]).map { $0 - newIndex }
+            if let insertion, insertion <= (removal ?? budget) {
+                newIndex += insertion
+                budget -= insertion
+            } else if let removal {
+                oldIndex += removal
+                budget -= removal
+            } else {
+                oldIndex += 1
+                newIndex += 1
+                budget -= 2
             }
         }
-        guard matchCount >= minimumMatches else { return nil }
+        guard previous.count - oldIndex + next.count - newIndex <= budget else { return nil }
         return next.difference(from: previous)
     }
 

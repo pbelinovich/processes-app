@@ -267,13 +267,18 @@ enum ScreenshotUIChecks {
         longController.toggleProcess(longEntry.pid)
         let detailRow = longController.rows.firstIndex { if case .details = $0 { return true }; return false }!
         let detail = longController.tableView(longController.table, viewFor: nil, row: detailRow) as! InlineDetailsCell
-        let command = detail.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == longEntry.command }!
-        precondition(command.isSelectable && command.maximumNumberOfLines == 3)
+        let command = detail.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue.hasPrefix("/fixture/bin/vite") }!
+        precondition(command.isSelectable && command.maximumNumberOfLines == 3
+                     && command.stringValue.unicodeScalars.count <= 512 && longEntry.command.hasPrefix(command.stringValue),
+                     "The collapsed line layout receives a bounded prefix of even a long command")
         let showAll = detail.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Show all" }!
         precondition(!showAll.isHidden)
         let initialHeight = longController.rows[detailRow].height
         showAll.performClick(nil)
         precondition(longController.rows[detailRow].height > initialHeight, "Show all expands the full command inline")
+        let expanded = longController.tableView(longController.table, viewFor: nil, row: detailRow) as! InlineDetailsCell
+        precondition(expanded.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == longEntry.command },
+                     "Show all still lays out the complete, selectable command")
         precondition(longController.preferredContentSize.height == 688, "Long details cap the window and scroll")
         try render("command-preview-dark", snapshot: longSnapshot, expandedPID: 91_020)
         try render("command-full-dark", snapshot: longSnapshot, expandedPID: 91_020, fullCommand: true)
