@@ -39,14 +39,27 @@ enum TaskSchedule: Codable, Equatable, Sendable {
             let slot = anchor.addingTimeInterval(k * step)
             return slot > date && slot.isTaskTimestamp ? slot : nil
         case .daily(let hour, let minute):
-            return calendar.nextDate(after: date, matching: DateComponents(hour: hour, minute: minute, second: 0),
-                                     matchingPolicy: .nextTime, repeatedTimePolicy: .first, direction: .forward)
+            return Self.nextWallClockSlot(after: date, matching: DateComponents(hour: hour, minute: minute, second: 0), calendar: calendar)
         case .weekly(let days, let hour, let minute):
             return Set(days).compactMap {
-                calendar.nextDate(after: date, matching: DateComponents(hour: hour, minute: minute, second: 0, weekday: $0),
-                                  matchingPolicy: .nextTime, repeatedTimePolicy: .first, direction: .forward)
+                Self.nextWallClockSlot(after: date, matching: DateComponents(hour: hour, minute: minute, second: 0, weekday: $0),
+                                       calendar: calendar)
             }.min()
         }
+    }
+
+    private static func nextWallClockSlot(after date: Date, matching components: DateComponents, calendar: Calendar) -> Date? {
+        func next(after cursor: Date) -> Date? {
+            calendar.nextDate(after: cursor, matching: components, matchingPolicy: .nextTime,
+                              repeatedTimePolicy: .first, direction: .forward)
+        }
+        guard let candidate = next(after: date) else { return nil }
+        // Calendar can return the second occurrence when the search starts inside
+        // the repeated hour. Resolve the candidate again from before its day.
+        guard calendar.isDate(candidate, inSameDayAs: date),
+              let first = next(after: calendar.startOfDay(for: candidate).addingTimeInterval(-1)),
+              first < candidate, calendar.isDate(first, inSameDayAs: candidate) else { return candidate }
+        return first > date ? first : next(after: candidate)
     }
 
     /// The most recent slot `s` with `after < s <= now`, or nil. Several missed slots collapse into this one,
