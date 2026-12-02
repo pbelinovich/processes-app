@@ -511,6 +511,7 @@ enum ProcessService {
             }
         }
         // Restricted targets and older systems may offer only a numeric PID. Check it immediately before kill.
+        // If the PID is recycled between the check and the syscall, the replacement can still receive the signal.
         guard isAlive(process) else { throw Failure.gone }
         guard Darwin.kill(process.pid, signal) == 0 else {
             let error = errno
