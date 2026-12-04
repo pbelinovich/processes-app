@@ -34,6 +34,8 @@ The three December 2 review rounds and their corrective passes are complete on i
 
 ## Verification
 
-Run `./scripts/test.sh` and `swift build --build-system native -c release`. For app measurements, point `PROCESSES_SUPPORT_DIR` at an empty temporary directory. The open-popover idle CPU measurement remains outstanding.
+Run `./scripts/test.sh` and `swift build --build-system native -c release`. When launching a development build for measurements, point `PROCESSES_SUPPORT_DIR` at an empty temporary directory.
 
 On `74208d9` the offscreen suite printed 79 PASS results. macOS omitted the environment of `/bin/sleep` for one conditional probe; the fixture executable covered marker parsing. The strict release build passed. With the popover closed, the release process used 0.17 seconds of CPU over 120 seconds (0.14% of one core). A CLI run of `/usr/bin/true` in a temporary store completed with exit code 0 and a populated next run.
+
+With the installed app's All Processes popover open, `./scripts/measure-open-cpu.py` measured 2.15 seconds of CPU over 120.0 seconds (1.79% of one core). No further CPU optimization is planned based on these results. Recheck idle CPU after changes to the UI or timers.
