@@ -91,7 +91,6 @@ enum ScreenshotUIChecks {
             try cache(controller.view, name: name)
             if name == "agents-dark" {
                 let total = controller.rows.reduce(CGFloat.zero) { $0 + $1.height }
-                precondition(total <= controller.table.enclosingScrollView!.contentSize.height + 1, "Default six-session fixture must fit")
                 try cache(controller.view, name: "agents-dark-crop", rect: NSRect(x: 0, y: controller.view.bounds.height - 300, width: 560, height: 214))
                 let pixels = NSBitmapImageRep(data: try Data(contentsOf: URL(fileURLWithPath: output).appendingPathComponent(name + ".png")))!
                 func glyphBottom(in rect: NSRect, blue: Bool) -> Int {
@@ -143,6 +142,11 @@ enum ScreenshotUIChecks {
                         precondition(process.subviews.compactMap { $0 as? NSTextField }.count == 2, "Process rows must not repeat session metadata")
                     }
                 }
+                let lastRow = controller.rows.count - 1
+                let lastRowRect = controller.table.rect(ofRow: lastRow)
+                precondition(!controller.table.visibleRect.contains(lastRowRect), "The six-session fixture extends below the compact viewport")
+                controller.table.scrollRowToVisible(lastRow)
+                precondition(controller.table.visibleRect.contains(lastRowRect), "The last row remains reachable by scrolling")
                 print("PASS: grid 12/28/42/62/548; content \(total)pt / \(controller.table.enclosingScrollView!.contentSize.height)pt; window \(controller.preferredContentSize.height)pt")
             }
             if name == "process-expanded-dark" {
@@ -173,7 +177,7 @@ enum ScreenshotUIChecks {
             precondition(checkbox.frame.maxY <= controller.table.enclosingScrollView!.frame.minY,
                          "Sleep checkbox must stay below process list")
             overlay?.removeFromSuperview()
-            precondition(!window.isVisible && (368...688).contains(controller.preferredContentSize.height))
+            precondition(!window.isVisible && controller.view.bounds.size == ProcessListController.panelSize)
             print("PASS: offscreen \(name) → \(output)/\(name).png")
             withExtendedLifetime(window) {}
         }
@@ -279,15 +283,20 @@ enum ScreenshotUIChecks {
         let expanded = longController.tableView(longController.table, viewFor: nil, row: detailRow) as! InlineDetailsCell
         precondition(expanded.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == longEntry.command },
                      "Show all still lays out the complete, selectable command")
-        precondition(longController.preferredContentSize.height == 688, "Long details cap the window and scroll")
+        longController.view.layoutSubtreeIfNeeded()
+        let scrollHeight = longController.table.enclosingScrollView!.contentSize.height
+        precondition(longController.rows.reduce(CGFloat.zero) { $0 + $1.height } > scrollHeight,
+                     "Long details scroll inside the panel")
         try render("command-preview-dark", snapshot: longSnapshot, expandedPID: 91_020)
         try render("command-full-dark", snapshot: longSnapshot, expandedPID: 91_020, fullCommand: true)
+        let agentsSize = controller.preferredContentSize
         controller.selectTab(1)
+        precondition(controller.preferredContentSize == agentsSize, "Switching from Agents to All processes keeps the panel size")
         controller.setQuery("sessions-online-third/frontend")
         precondition(processIDs() == [91_001, 91_002], "All processes retains session project context")
         controller.setQuery("no-such-fixture")
         precondition(processIDs().isEmpty)
-        precondition(controller.preferredContentSize.height == 368, "Empty lists shrink to minimum height")
+        precondition(controller.preferredContentSize == agentsSize, "Filtering to an empty list keeps the panel size")
         controller.setQuery("")
         controller.stopUpdating()
         controller.receive(.empty)

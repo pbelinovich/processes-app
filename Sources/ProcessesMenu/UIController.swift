@@ -120,6 +120,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     let search = NSSearchField()
     let table = NSTableView()
     let tabs = PointerSegmentedControl(labels: ["Agents", "All processes", "Tasks"], trackingMode: .selectOne, target: nil, action: nil)
+    static let panelSize = NSSize(width: 560, height: 560)
     static let tasksTab = 2
     /// Background tasks; nil until the app attaches one (checks attach a fixture scheduler).
     var scheduler: TaskScheduler?
@@ -196,7 +197,6 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var searchOtherExpanded: Bool?
     private var expandedProcess: pid_t?
     private var fullCommand = false
-    var onContentSize: ((NSSize) -> Void)?
     var onSnapshot: ((AttributedSnapshot) -> Void)?
     var onSleepState: ((Bool?) -> Void)?
 
@@ -222,8 +222,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func loadView() {
-        view = UIBackgroundView(frame: NSRect(x: 0, y: 0, width: 560, height: 640))
-        preferredContentSize = view.frame.size
+        view = UIBackgroundView(frame: NSRect(origin: .zero, size: Self.panelSize))
+        preferredContentSize = Self.panelSize
         tabs.selectedSegment = 0
         tabs.target = self
         tabs.action = #selector(filtersChanged)
@@ -456,11 +456,11 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     func startUpdating() {
         showCachedRows()
+        view.window?.makeFirstResponder(nil)
         refreshSleepState()
         scheduleRefresh(every: 3, tolerance: 0.3)
         refreshSystemInformation()
         requestProcessRefresh()
-        view.window?.makeFirstResponder(search)
     }
 
     /// Render synchronously from the latest snapshot before starting the next scan.
@@ -611,6 +611,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
 
     func controlTextDidChange(_ obj: Notification) { searchDisclosure = [:]; searchOtherExpanded = nil; rebuildRows() }
     @objc private func filtersChanged() {
+        if search.currentEditor() != nil { view.window?.makeFirstResponder(nil) }
         let leavingTasks = panelIsOpen && renderedTab == Self.tasksTab && !panelIsOpenForTasks
         updateSearchPlaceholder()
         rebuildRows()
@@ -769,7 +770,6 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         guard let changes else {
             rows = nextRows
             table.reloadData()
-            resizeForRows()
             return
         }
         var removed = IndexSet()
@@ -801,17 +801,6 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
         }
         if !changedHeights.isEmpty { table.noteHeightOfRows(withIndexesChanged: changedHeights) }
         if !changed.isEmpty { table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0)) }
-        if !changes.isEmpty || !changedHeights.isEmpty { resizeForRows() }
-    }
-
-    private func resizeForRows() {
-        let height = min(688, max(368, 152 + rows.reduce(CGFloat.zero) { $0 + $1.height }))
-        let size = NSSize(width: 560, height: height)
-        if preferredContentSize != size {
-            preferredContentSize = size
-            // Inside a popover the host owns the view frame; resizing it here detaches the view from the popover.
-            if let onContentSize { onContentSize(size) } else { view.setFrameSize(size) }
-        }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
@@ -1206,10 +1195,7 @@ extension ProcessListController {
             default: break
             }
         }
-        if !changedHeights.isEmpty {
-            table.noteHeightOfRows(withIndexesChanged: changedHeights)
-            resizeForRows()
-        }
+        if !changedHeights.isEmpty { table.noteHeightOfRows(withIndexesChanged: changedHeights) }
     }
 
     private func performTaskAction(_ action: @escaping @MainActor (TaskScheduler) async throws -> Void) {

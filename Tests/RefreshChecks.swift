@@ -235,21 +235,26 @@ enum RefreshChecks {
         controller.selectTab(ProcessListController.tasksTab)
         controller.showCachedRows()
         defer { controller.stopUpdating() }
+        let panelSize = controller.preferredContentSize
 
         var published = 0
         controller.onSnapshot = { _ in published += 1 }
         controller.refreshNow()
         try await waitUntil { await scans.modes == [.badge] }
         controller.selectTab(1)
+        precondition(controller.preferredContentSize == panelSize, "All processes keeps the panel size while loading")
         let activeModes = await scans.modes
         precondition(activeModes == [.badge], "A tab change must not overlap a badge capture")
         await scans.complete(.empty)
         try await waitUntil { await scans.modes == [.badge, .full] }
-        await scans.complete(UIFixtures.agents)
+        let processes = (91_200..<91_240).map { UIFixtures.entry(pid_t($0), "process-\($0)") }
+        await scans.complete(AttributedSnapshot(liveSessions: [], leftoverSessions: [], otherServers: [], all: processes))
         try await waitUntil { published == 2 }
         precondition(controller.rows.contains { if case .process = $0 { return true }; return false },
                      "Returning to process rows immediately requests a full capture")
-        print("PASS: Tasks uses badge captures and queues a full capture when leaving the tab")
+        precondition(controller.preferredContentSize == panelSize && controller.view.frame.size == panelSize,
+                     "A full list keeps the same panel size as Tasks and the loading row")
+        print("PASS: Tasks uses badge captures and queues a full capture without resizing the panel")
     }
 
     @MainActor
@@ -444,6 +449,32 @@ enum RefreshChecks {
     }
 
     @MainActor
+    private static func checkSearchFocus() {
+        let sleep = SleepControl(run: { _, _ in .init(status: 0, output: "") })
+        let controller = ProcessListController(captureSnapshot: { _ in .empty }, sleepControl: sleep, sampleSystem: {
+            SystemInformation(cpuPercent: nil, memoryBytes: nil, freeDiskBytes: nil, uptime: 0)
+        })
+        let window = NSWindow(contentViewController: controller)
+        controller.startUpdating()
+        precondition(controller.search.currentEditor() == nil, "Opening the panel must not focus search")
+
+        controller.setQuery("fixture")
+        precondition(window.makeFirstResponder(controller.search) && controller.search.currentEditor() != nil,
+                     "Search still accepts manual focus")
+        controller.selectTab(1)
+        precondition(controller.search.currentEditor() == nil && controller.search.stringValue == "fixture",
+                     "Switching tabs releases search focus and preserves the query")
+
+        precondition(window.makeFirstResponder(controller.search) && controller.search.currentEditor() != nil)
+        controller.stopUpdating()
+        controller.startUpdating()
+        precondition(controller.search.currentEditor() == nil, "Reopening the panel clears previous search focus")
+        controller.stopUpdating()
+        precondition(!window.isVisible)
+        print("PASS: search focus is manual and clears on tab switches and reopen")
+    }
+
+    @MainActor
     static func main() async throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
@@ -456,6 +487,7 @@ enum RefreshChecks {
         try await checkSleepCadence()
         try await checkSleepToggleDuringRead()
         try await checkExternalSleepChanges()
+        checkSearchFocus()
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
         child.arguments = ["30"]

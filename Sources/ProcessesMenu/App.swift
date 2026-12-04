@@ -155,7 +155,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .applicationDefined
         popover.contentViewController = controller
         popover.delegate = self
-        controller.onContentSize = { [weak self] size in self?.popover.contentSize = size }
         controller.onSnapshot = { [weak self] snapshot in
             let count = snapshot.leftoverCount
             self?.leftoverCount = count
@@ -342,6 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown { popover.performClose(nil) }
         else if let button = item.button {
             NSApp.activate(ignoringOtherApps: true)
+            popover.contentSize = ProcessListController.panelSize
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             controller.startUpdating()
         }
