@@ -131,6 +131,8 @@ enum TaskCLI {
                       let task = config.tasks.first(where: { $0.id == id }) else {
                     throw Failure.usage("No task with id \(id).")
                 }
+                let problems = task.configurationProblems
+                guard problems.isEmpty else { throw Failure.usage("Task cannot run until it is fixed:\n- " + problems.joined(separator: "\n- ")) }
                 guard environment.isAppRunning() else { throw Failure.usage("Processes is not running; open it first.") }
                 environment.notify(runNotification, request: RunRequest(task: task))
                 return Result(output: "Requested. Check the result with --list-tasks.", code: 0)
@@ -232,6 +234,8 @@ enum TaskCLI {
                                 schedulerOnline: Bool = false) -> [String: Any] {
         var result: [String: Any] = ["id": task.id, "name": task.name, "enabled": task.enabled, "schedule": task.schedule.summary,
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
+        let problems = task.configurationProblems
+        if !problems.isEmpty { result["problems"] = problems }
         guard let snapshot else { return result }
         var state = snapshot.file.tasks[task.id]
         if state?.creationID != task.creationID { state = nil }
@@ -300,7 +304,8 @@ enum TaskCLI {
     They validate, lock and save the file. A running app reloads the changes asynchronously.
 
       --tasks-help                 this text
-      --list-tasks                 JSON: id, name, enabled, schedule, argv, folder, nextRun, lastRun, running
+      --list-tasks                 JSON: id, name, enabled, schedule, argv, folder, nextRun, lastRun, running,
+                                   problems (a task with problems is never run; fix it with --update-task)
       --add-task <file.json|->     add one task from a JSON object (- reads stdin); prints the saved task
       --update-task <file.json|->  change a task: give "id" plus only the fields to change
       --enable-task <id>           --disable-task <id>           --remove-task <id> (also deletes its logs)

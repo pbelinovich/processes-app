@@ -78,6 +78,8 @@ private struct TaskSchedulerSnapshot: Sendable {
     var running: [String: any RunningTask] = [:]
     var pending: Set<String> = []
     var waitingForNetwork: Set<String> = []
+    /// Loaded definitions that fail validation: shown, never scheduled or started.
+    var taskProblems: [String: [String]] = [:]
 }
 
 @MainActor
@@ -95,7 +97,17 @@ final class TaskScheduler {
     var config: TaskConfig { snapshot.config }
     var state: TaskStateFile { snapshot.state }
     var configError: (message: String, backup: String?)? { snapshot.configError }
-    var warning: String? { snapshot.warning }
+    /// State warnings plus one line per loaded task that cannot run.
+    var warning: String? {
+        let problems = config.tasks.compactMap { task -> String? in
+            guard let errors = snapshot.taskProblems[task.id], !errors.isEmpty else { return nil }
+            return "Task “\(task.name)” will not run until it is fixed: " + errors.joined(separator: " ")
+        }
+        let lines = [snapshot.warning].compactMap { $0 } + problems
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+    /// Validation problems of a loaded definition (empty when the task can run).
+    func problems(_ id: String) -> [String] { snapshot.taskProblems[id] ?? [] }
     var nextWake: Date? { snapshot.nextWake }
 
     init(store: TaskStore, launcher: any TaskLauncher = LiveTaskLauncher(), network: any NetworkWaiter = LiveNetworkWaiter(),
@@ -331,7 +343,10 @@ private final class TaskEngine: @unchecked Sendable {
     private var timerRevision = 0
     private var schedulerLock: Int32?
 
-    private var config = TaskConfig()
+    private var config = TaskConfig() {
+        didSet { taskProblems = Self.problems(in: config) }
+    }
+    private var taskProblems: [String: [String]] = [:]
     private var state = TaskStateFile()
     private var configError: (message: String, backup: String?)?
     private var warning: String?
@@ -389,7 +404,16 @@ private final class TaskEngine: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(executor.queue))
         return TaskSchedulerSnapshot(revision: revision, timerRevision: timerRevision, config: config, state: state, configError: configError,
                                      warning: warning, nextWake: nextWake, running: running, pending: Set(pending.keys),
-                                     waitingForNetwork: waitingForNetwork)
+                                     waitingForNetwork: waitingForNetwork, taskProblems: taskProblems)
+    }
+
+    private static func problems(in config: TaskConfig) -> [String: [String]] {
+        var result: [String: [String]] = [:]
+        for task in config.tasks {
+            let problems = task.configurationProblems
+            if !problems.isEmpty { result[task.id] = problems }
+        }
+        return result
     }
 
     var hasLaunchWork: Bool { inFlightLaunches > 0 }
@@ -479,7 +503,8 @@ private final class TaskEngine: @unchecked Sendable {
                 // A crash after resume but before the start write leaves a durable PID only.
                 // A verified survivor can use this observation time without charging it for suspension.
                 let startedAt = current.startedAt ?? observedAt
-                let timeoutMinutes = current.launchTimeoutMinutes ?? task.timeoutMinutes
+                // An invalid loaded timeout must neither kill the survivor at once nor let it run unbounded.
+                let timeoutMinutes = current.launchTimeoutMinutes ?? min(max(task.timeoutMinutes, 1), 24 * 60)
                 let remaining = Double(timeoutMinutes) * 60 - max(0, observedAt.timeIntervalSince(startedAt))
                 if let handle = launcher.adopt(pid: pid, seconds: seconds, microseconds: micro, timeout: max(0, remaining),
                                                logURL: logURL, marker: LaunchRequest.marker(taskID: task.id, runID: current.runID)) {
@@ -639,6 +664,14 @@ private final class TaskEngine: @unchecked Sendable {
         var changedNetworkStatus = false
         for launch in batch where isPending(launch) {
             guard let task = tasks[launch.id] else { continue }
+            if let problems = taskProblems[launch.id], let runtime = state.tasks[launch.id] {
+                // The definition changed on disk to one that fails validation before the run started.
+                clearPending(launch.id)
+                recordLaunchFailure(launch.id, in: runtime, at: now(), message: problems.joined(separator: " "))
+                persist()
+                changedNetworkStatus = true
+                continue
+            }
             if task.needsNetwork, launch.networkAvailable == nil {
                 if pending[launch.id]?.networkWaitID == nil {
                     startNetworkWait(launch)
@@ -1158,6 +1191,7 @@ private final class TaskEngine: @unchecked Sendable {
         guard configError == nil else { throw EditError.configBroken }
         guard stateActivated, !stateReadFailed else { throw EditError.unavailable }
         guard let task = config.tasks.first(where: { $0.id == id }) else { throw EditError.unknownTask }
+        if let problems = taskProblems[id] { throw EditError.invalid(problems) }
         var runPreview: TaskRunPreview?
         switch expected {
         case .current: break

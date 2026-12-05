@@ -446,6 +446,71 @@ enum TaskSchedulerChecks {
             print("PASS: overlap skips coalesce with a persisted count and never flush the last failure")
         }
 
+        // TASK-R6-4: values loaded from disk use the same validation as save; invalid tasks never run.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 10:00"))
+            var zeroTimeout = task("Zero timeout", .interval(minutes: 5))
+            zeroTimeout.timeoutMinutes = 0
+            var zeroCatchUp = task("Zero catch-up", .interval(minutes: 5))
+            zeroCatchUp.catchUpLimitHours = 0
+            var secretArgument = task("Secret argument", .interval(minutes: 5))
+            secretArgument.arguments = ["--token=abc"]
+            let valid = task("Valid", .interval(minutes: 5))
+            try store.save(TaskConfig(tasks: [zeroTimeout, zeroCatchUp, secretArgument, valid]))
+            let scheduler = await makeScheduler(store, launcher, clock)
+            expect(scheduler.configError == nil && scheduler.tasks.count == 4, "invalid tasks do not break the whole file")
+            for broken in [zeroTimeout, zeroCatchUp, secretArgument] {
+                expect(!scheduler.problems(broken.id).isEmpty && scheduler.nextRun(broken.id) == nil,
+                       "\(broken.name) is reported and has no next run")
+                expect(scheduler.warning?.contains("“\(broken.name)” will not run") == true, "the warning names \(broken.name)")
+                do {
+                    try await scheduler.runNow(broken.id)
+                    fatalError("an invalid task was started manually")
+                } catch TaskScheduler.EditError.invalid(let errors) {
+                    expect(errors == scheduler.problems(broken.id), "Run now reports the validation errors")
+                }
+            }
+            expect(scheduler.problems(valid.id).isEmpty && scheduler.nextRun(valid.id) != nil, "the valid task is scheduled")
+            clock.now += 5 * 60 + 1
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
+            expect(launcher.requests.map(\.name) == ["Valid"], "only the valid task runs: \(launcher.requests.map(\.name))")
+            expect(history(scheduler, zeroCatchUp.id).isEmpty, "a zero catch-up limit does not record skips")
+            let listed = try TaskCLI.list(TaskCLI.Environment(store: store, now: { clock.now }, calendar: clock.calendar))
+            let entries = try JSONSerialization.jsonObject(with: Data(listed.utf8)) as! [[String: Any]]
+            let zeroEntry = entries.first { $0["id"] as? String == zeroTimeout.id }
+            expect((zeroEntry?["problems"] as? [String])?.contains { $0.contains("Timeout") } == true && zeroEntry?["nextRun"] == nil,
+                   "--list-tasks reports problems and no nextRun")
+
+            var fixed = scheduler.config
+            fixed.tasks[0].timeoutMinutes = 5
+            fixed.tasks[3].timeoutMinutes = 0
+            _ = try store.modify(now: { clock.now }) { $0 = fixed }
+            await scheduler.reloadFromDisk()
+            expect(scheduler.problems(zeroTimeout.id).isEmpty && !scheduler.problems(valid.id).isEmpty, "problems follow the file")
+            clock.now += 5 * 60
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
+            expect(launcher.requests.map(\.name) == ["Valid", "Zero timeout"], "a repaired task runs, a broken one stops")
+
+            // A claim waiting for the network whose definition becomes invalid on disk fails before launch.
+            let network = HeldNetwork(), waitLauncher = FakeLauncher(), waitStore = freshStore()
+            let waiting = TaskScheduler(store: waitStore, launcher: waitLauncher, network: network,
+                                        now: { clock.now }, calendar: { clock.calendar })
+            await waiting.start()
+            var online = task("Needs network", .interval(minutes: 60))
+            online.needsNetwork = true
+            try await waiting.add(online)
+            try await waiting.runNow(online.id)
+            try await waitFor("the run waits for the network") { await network.count == 1 }
+            _ = try waitStore.modify(now: { clock.now }) { $0.tasks[0].environment = ["DB_PASSWORD": "x"] }
+            await waiting.reloadFromDisk()
+            await network.allowFirst()
+            await waiting.waitUntilIdle()
+            let failure = history(waiting, online.id).last
+            expect(waitLauncher.requests.isEmpty && failure?.status == .launchFailed && failure?.summary?.contains("DB_PASSWORD") == true,
+                   "a definition invalidated before launch fails with its validation error")
+            print("PASS: loaded definitions share save validation; invalid timeouts and catch-up limits are reported, not run")
+        }
+
         // 7. Crash during a run (process gone): recorded as interrupted, never repeated.
         for overlap in [true, false] {
             let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 11:00"))

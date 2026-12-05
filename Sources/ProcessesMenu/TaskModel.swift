@@ -166,6 +166,11 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     /// Problems that block saving. Secrets must not be stored in the config.
     var validationErrors: [String] { validationErrors(checkWorkingDirectory: true) }
 
+    /// The same rules without filesystem access, applied to definitions loaded from disk.
+    /// A loaded task with problems is kept and shown but never scheduled or started.
+    var configurationProblems: [String] { validationErrors(checkWorkingDirectory: false) }
+    var isRunnable: Bool { configurationProblems.isEmpty }
+
     func validationErrors(checkWorkingDirectory: Bool) -> [String] {
         guard !hasEmbeddedNUL else { return ["Task fields must not contain NUL characters."] }
         var errors: [String] = []
@@ -569,7 +574,7 @@ enum ScheduleDecision: Equatable {
 enum ScheduleRules {
     /// Slots that pass while a run is still going are skipped rather than queued.
     static func decide(_ task: TaskDefinition, state: TaskRuntimeState, now: Date, calendar: Calendar) -> ScheduleDecision {
-        guard task.enabled else { return .none }
+        guard task.enabled, task.isRunnable else { return .none }
         let after = max(state.anchor, state.lastDueAt ?? state.anchor)
         guard let slot = task.schedule.latestSlot(after: after, upTo: now, anchor: state.anchor, calendar: calendar) else { return .none }
         if state.current != nil { return .skip(slot: slot, reason: RunRecord.overlapReason) }
@@ -582,7 +587,7 @@ enum ScheduleRules {
     }
 
     static func nextRun(_ task: TaskDefinition, state: TaskRuntimeState, now: Date, calendar: Calendar) -> Date? {
-        guard task.enabled else { return nil }
+        guard task.enabled, task.isRunnable else { return nil }
         let after = max(now, state.lastDueAt ?? state.anchor, state.anchor)
         guard let slot = task.schedule.nextSlot(after: after, anchor: state.anchor, calendar: calendar),
               slot > after, slot.isTaskTimestamp else { return nil }
