@@ -32,6 +32,15 @@ The three December 2 review rounds and their corrective passes are complete on i
 - If the app exits after resume but before persisting the release timestamp, recovery starts the verified survivor’s timeout clock at observation. Older state without a recorded timeout uses the current definition.
 - An adopted run can leave descendants outside the observable tree or group. Its stop history reports Interrupted and the observed cleanup scope. Ordinary process Stop retains the numeric signal fallback described above.
 
+## December 5 round (branch `tasks-improvements`)
+
+- TASK-R6. A launching app retries the scheduler lock for 1.5 s, so a CLI probe cannot make it quit. Secret-name checks match whole trailing words and allow `_FILE`/`_DIR`/`_PATH`; `--token=…`-style arguments are refused. Overlap skips coalesce into `Skipped ×N`. Loaded tasks use the save validation and invalid ones are listed but never run. Timeouts count wall-clock time from resume for live and adopted runs. `STATUS:` prefers stdout. Read-only CLI commands write nothing. `TaskScheduler.swift` is split into TaskEngine, TaskConfigSync, TaskLaunchPipeline, TaskCompletion and TaskLogPreview with an explicit launch phase.
+- UI-R6, UI-R7-9. Task rows truncate on one line with the next run first; status symbols; durations as "1 min 05 s"; columnar history; literal `~` warning with "Expand ~"; "Save and Run"; overlay scrollers on the main list.
+- TASK-R7. Failure and recovery notifications (right-click menu setting); CLI `--history` and `--log`; per-task `keepAwake`, `onlyOnACPower`, `keychainEnvironment`; clock-aligned intervals; retry on failure (also after a failed manual run).
+- TEST-R8. The checks run under Swift Testing (`./scripts/test.sh --filter …`).
+
+Not verified on real hardware: notification display and click-through, the Keychain access prompt for an ad hoc-signed build (likely asked again after each rebuild), real IOKit sleep assertions and battery detection. Known limit: daily and weekly times inside Lord Howe's 30-minute DST gap skip that day.
+
 ## Verification
 
 Run `./scripts/test.sh` (Swift Testing; `--filter <Suite or test>` runs one) and `swift build --build-system native -c release`. When launching a development build for measurements, point `PROCESSES_SUPPORT_DIR` at an empty temporary directory.
@@ -39,3 +48,5 @@ Run `./scripts/test.sh` (Swift Testing; `--filter <Suite or test>` runs one) and
 On `74208d9` the offscreen suite printed 79 PASS results. macOS omitted the environment of `/bin/sleep` for one conditional probe; the fixture executable covered marker parsing. The strict release build passed. With the popover closed, the release process used 0.17 seconds of CPU over 120 seconds (0.14% of one core). A CLI run of `/usr/bin/true` in a temporary store completed with exit code 0 and a populated next run.
 
 With the installed app's All Processes popover open, `./scripts/measure-open-cpu.py` measured 2.15 seconds of CPU over 120.0 seconds (1.79% of one core). No further CPU optimization is planned based on these results. Recheck idle CPU after changes to the UI or timers.
+
+On `66737b6` the Swift Testing suite passed 170 tests in 19 suites (about 39 s) on repeated runs, the strict release build passed, and the closed-popover release process used 0.12 seconds of CPU over 120 seconds (0.10% of one core).
