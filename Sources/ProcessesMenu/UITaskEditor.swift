@@ -60,6 +60,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     private let previewResolver: TaskPreviewResolver
     private var previewContent: PreviewContent?
     var onSave: ((TaskDefinition, TaskDefinition?) async throws -> Void)?
+    /// After "Save and Run" saved: the saved form and the argv shown under "Will run".
+    var onRunAfterSave: ((TaskDefinition, [String]) -> Void)?
     private var saveInFlight = false
     var canDismiss: Bool { !saveInFlight }
     var onClose: (() -> Void)?
@@ -83,7 +85,13 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     let environment = TaskEditorController.textView()
     let preview = TaskEditorController.textView()
     let errors = NSTextField(wrappingLabelWithString: "")
+    /// Shown when a direct-mode argument starts with ~: without a shell it reaches the program literally.
+    let tildeWarning = NSTextField(wrappingLabelWithString: "")
+    let expandTilde = PointerButton(title: "Expand ~", target: nil, action: nil)
+    private var tildeRow: NSStackView!
     private let saveButton = PointerButton(title: "", target: nil, action: nil)
+    let saveAndRunButton = PointerButton(title: "Save and Run", target: nil, action: nil)
+    private var environmentHeight: NSLayoutConstraint!
     private let cancelButton = PointerButton(title: "Cancel", target: nil, action: nil)
     private var pickerButtons: [NSButton] = []
     private var contentHeightLimit: NSLayoutConstraint!
@@ -121,7 +129,9 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.heightAnchor.constraint(equalToConstant: height).isActive = true
+        let heightConstraint = scroll.heightAnchor.constraint(equalToConstant: height)
+        heightConstraint.isActive = true
+        if textView === environment { environmentHeight = heightConstraint }
         scroll.widthAnchor.constraint(equalToConstant: 380).isActive = true
         textView.minSize = NSSize(width: 0, height: height)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -167,9 +177,10 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         name.placeholderString = "Daily task"
         executable.placeholderString = "gh   or   /opt/homebrew/bin/age"
         path.placeholderString = TaskDefinition.defaultPath
+        path.lineBreakMode = .byTruncatingMiddle
         mode.target = self
         mode.action = #selector(changed)
-        kind.addItems(withTitles: ["Every…", "Daily", "On weekdays"])
+        kind.addItems(withTitles: ["Every…", "Daily", "On selected days"])
         kind.target = self
         kind.action = #selector(changed)
         unit.addItems(withTitles: ["minutes", "hours"])
@@ -212,13 +223,25 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         let argumentsScroll = scrolled(arguments, height: 54)
         let argumentsHelp = note(#"One per line. Use \e for an empty argument, \n for newline, and \\ for backslash."#)
         argumentsHelp.preferredMaxLayoutWidth = 380
-        let argumentsStack = NSStackView(views: [argumentsScroll, argumentsHelp])
+        tildeWarning.font = .systemFont(ofSize: 11)
+        tildeWarning.textColor = .systemOrange
+        tildeWarning.preferredMaxLayoutWidth = 290
+        expandTilde.bezelStyle = .rounded
+        expandTilde.controlSize = .small
+        expandTilde.target = self
+        expandTilde.action = #selector(expandTildeInArguments)
+        expandTilde.toolTip = "Replace a leading ~ in arguments with \(NSHomeDirectory())"
+        tildeRow = NSStackView(views: [tildeWarning, expandTilde])
+        tildeRow.alignment = .firstBaseline
+        tildeRow.spacing = 8
+        tildeRow.isHidden = true
+        let argumentsStack = NSStackView(views: [argumentsScroll, tildeRow, argumentsHelp])
         argumentsStack.orientation = .vertical
         argumentsStack.alignment = .leading
         argumentsStack.spacing = 2
         arguments.toolTip = #"Escapes: \\ backslash, \n newline, \r carriage return, \t tab, \e empty argument."#
         let scriptScroll = scrolled(script, height: 54)
-        let environmentScroll = scrolled(environment, height: 40)
+        let environmentScroll = scrolled(environment, height: Self.environmentHeight(lines: 1))
         let previewScroll = scrolled(preview, height: 112)
         previewScroll.borderType = .noBorder
         previewScroll.drawsBackground = false
@@ -264,7 +287,10 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         saveButton.target = self
         saveButton.action = #selector(saveTask)
         saveButton.keyEquivalent = "\r"
-        let buttons = NSStackView(views: [cancelButton, saveButton])
+        saveAndRunButton.target = self
+        saveAndRunButton.action = #selector(saveAndRun)
+        saveAndRunButton.toolTip = "Save, then run the command shown under “Will run” once"
+        let buttons = NSStackView(views: [cancelButton, saveAndRunButton, saveButton])
         let root = UIBackgroundView()
         let form = TaskEditorFormView()
         let scroll = NSScrollView()
@@ -448,6 +474,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         guard content != previewContent else { return }
         previewContent = content
         saveButton.isEnabled = !saveInFlight && !content.isResolving
+        saveAndRunButton.isEnabled = saveButton.isEnabled
         let text = content.text
         if !preview.string.hasSameUTF8(as: text) { preview.string = text }
     }
@@ -463,8 +490,43 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         timeRow.isHidden = schedule == 0
         weekdayRow.isHidden = schedule != 2
         limit.isEnabled = limitEnabled.state == .on
-        updatePreview(current())
+        let value = current()
+        updateTildeWarning(value, shell: shell)
+        let lines = max(1, TaskEditorText.normalizedLines(environment.string).split(separator: "\n", omittingEmptySubsequences: false).count)
+        let height = Self.environmentHeight(lines: lines)
+        if environmentHeight.constant != height { environmentHeight.constant = height }
+        let pathTip = "PATH used to find the executable and passed to the command:\n" + value.executionPath
+            + (value.environment["PATH"] != nil ? "\n(overridden by PATH in Environment)" : "")
+        if path.toolTip != pathTip { path.toolTip = pathTip }
+        updatePreview(value)
         errors.stringValue = ""
+    }
+
+    /// One line by default, growing with its contents up to five lines before scrolling.
+    static func environmentHeight(lines: Int) -> CGFloat { 10 + 15 * CGFloat(min(max(lines, 1), 5)) }
+
+    static func startsWithTilde(_ argument: String) -> Bool { argument == "~" || argument.hasPrefix("~/") }
+
+    private func updateTildeWarning(_ value: TaskDefinition, shell: Bool) {
+        let literal = shell ? nil : value.arguments.first(where: Self.startsWithTilde)
+        if let literal {
+            let program = (value.executable as NSString).lastPathComponent
+            let text = "~ is not expanded without a shell: \(program.isEmpty ? "the program" : program) gets a literal \(literal)."
+            if tildeWarning.stringValue != text { tildeWarning.stringValue = text }
+        }
+        if tildeRow.isHidden != (literal == nil) { tildeRow.isHidden = literal == nil }
+    }
+
+    @objc func expandTildeInArguments() {
+        guard !saveInFlight else { return }
+        let home = NSHomeDirectory()
+        let lines = TaskEditorText.normalizedLines(arguments.string).split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            if line == "~" { return home }
+            if line.hasPrefix("~/") { return home + line.dropFirst() }
+            return String(line)
+        }
+        arguments.string = lines.joined(separator: "\n")
+        changed()
     }
 
     func controlTextDidChange(_ obj: Notification) { changed() }
@@ -500,15 +562,21 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             name, mode, executable, folder, kind, every, unit, time, network, timeout, limitEnabled, path, cancelButton
         ]
         for control in controls { control.isEnabled = !saving }
+        expandTilde.isEnabled = !saving
         for button in weekdays + pickerButtons { button.isEnabled = !saving }
         for field in [arguments, script, environment] { field.isEditable = !saving }
         limit.isEnabled = !saving && limitEnabled.state == .on
         view.window?.standardWindowButton(.closeButton)?.isEnabled = !saving
         saveButton.title = saving ? "Saving…" : isNew ? "Add Task" : "Save"
         saveButton.isEnabled = !saving && previewContent?.isResolving != true
+        saveAndRunButton.isEnabled = saveButton.isEnabled
     }
 
-    @objc func saveTask() {
+    @objc func saveAndRun() { save(thenRun: true) }
+
+    @objc func saveTask() { save(thenRun: false) }
+
+    private func save(thenRun: Bool) {
         guard !saveInFlight else { return }
         if let window = view.window, !window.makeFirstResponder(nil) { return }
         let value = current()
@@ -522,11 +590,14 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             return
         }
         let original = isNew ? nil : task
+        let shownArgv = thenRun ? previewContent?.command?.argv : nil
         setSaveInFlight(true)
         Task {
             do {
                 try await onSave?(value, original)
                 setSaveInFlight(false)
+                // Run exactly what the form previewed; the controller checks it against the saved task.
+                if let shownArgv { onRunAfterSave?(value, shownArgv) }
                 onClose?()
             } catch TaskScheduler.EditError.commandConflict(let latest) {
                 setSaveInFlight(false)

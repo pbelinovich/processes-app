@@ -1247,7 +1247,24 @@ extension ProcessListController {
             self?.expandedTask = value.id
             self?.rebuildRows()
         }
+        editor.onRunAfterSave = { [weak self] value, argv in self?.runSavedTask(value, argv: argv) }
         editorWindow.show(editor, beforeShowing: onOpenWindow)
+    }
+
+    /// "Save and Run": runs the argv the editor showed, through the same generation- and
+    /// input-checked path as Run now. A concurrent change to the saved task refuses the run.
+    func runSavedTask(_ value: TaskDefinition, argv: [String]) {
+        guard let scheduler else { return }
+        guard let saved = scheduler.tasks.first(where: { $0.id == value.id }),
+              TaskRunPreview(task: value, argv: argv).matchesExecutionInputs(of: saved) else {
+            statusMessage = TaskScheduler.EditError.runPreviewChanged.localizedDescription
+            rebuildRows()
+            return
+        }
+        performTaskAction { [weak self] scheduler in
+            try await scheduler.runNow(TaskRunPreview(task: saved, argv: argv))
+            self?.statusMessage = nil
+        }
     }
 
     private func confirmDelete(_ task: TaskDefinition) {
