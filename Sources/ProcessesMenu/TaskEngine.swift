@@ -71,6 +71,8 @@ final class TaskEngine: @unchecked Sendable {
     var stateReadFailed = false
     var stateRecovery: TaskStore.StateRecovery = .none
     var stateActivated = false
+    /// Runs the last state activation closed as Interrupted because the previous app instance stopped during them.
+    var recoveredRunIDs: Set<String> = []
     var nextWake: Date?
     var running: [String: any RunningTask] = [:]
     var pending: [String: PendingLaunch] = [:]
@@ -123,7 +125,8 @@ final class TaskEngine: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(executor.queue))
         return TaskSchedulerSnapshot(revision: revision, timerRevision: timerRevision, config: config, state: state, configError: configError,
                                      warning: warning, nextWake: nextWake, running: running, pending: Set(pending.keys),
-                                     waitingForNetwork: waitingForNetwork, taskProblems: taskProblems)
+                                     waitingForNetwork: waitingForNetwork, taskProblems: taskProblems,
+                                     recoveredRunIDs: recoveredRunIDs)
     }
 
     static func problems(in config: TaskConfig) -> [String: [String]] {

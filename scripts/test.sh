@@ -7,7 +7,7 @@ CORE=(Sources/ProcessesMenu/Model.swift Sources/ProcessesMenu/ProcessService.swi
       Sources/ProcessesMenu/TaskModel.swift Sources/ProcessesMenu/TaskStore.swift Sources/ProcessesMenu/TaskRunner.swift Sources/ProcessesMenu/TaskScheduler.swift
       Sources/ProcessesMenu/TaskEngine.swift Sources/ProcessesMenu/TaskConfigSync.swift Sources/ProcessesMenu/TaskLaunchPipeline.swift
       Sources/ProcessesMenu/TaskCompletion.swift Sources/ProcessesMenu/TaskLogPreview.swift Sources/ProcessesMenu/TaskCLI.swift
-      Sources/ProcessesMenu/TaskCLIHistory.swift)
+      Sources/ProcessesMenu/TaskCLIHistory.swift Sources/ProcessesMenu/TaskNotifications.swift)
 UI=(${(f)"$(ls Sources/ProcessesMenu/*.swift | grep -v -e '/Model.swift$' -e '/ProcessService.swift$' -e '/Attribution.swift$' -e '/SleepControl.swift$' -e '/Task[A-Za-z]*\.swift$')"})
 # Data-layer checks: every Tests/*Checks.swift except UI ones (UI checks are named *UIChecks.swift or RefreshChecks.swift).
 for check in Tests/*Checks.swift(N); do
