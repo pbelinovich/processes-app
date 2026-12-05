@@ -126,11 +126,17 @@ enum TaskRunnerChecks {
         if okLog.contains("waitid failed") { print("NOTE: waitid is unavailable in this environment; exit detection falls back to polling") }
         expect(mode(ok.logURL.path) == 0o600 && mode(ok.logURL.deletingLastPathComponent().path) == 0o700, "log 0600, folder 0700")
         let streamLog = try TaskLogWriter(url: request(["/bin/echo"]).logURL, limit: 8192)
+        // TASK-R6-6: stdout's last STATUS line wins regardless of how the two pipes interleave.
+        streamLog.line("STATUS: early stderr", stream: "err")
+        expect(streamLog.statusLine == "early stderr", "without a stdout STATUS, stderr's STATUS is the fallback")
         streamLog.line("STATUS: earlier stdout", stream: "out")
-        streamLog.line("ordinary later stderr", stream: "err")
-        expect(streamLog.statusLine == nil, "an earlier STATUS is ignored when a different line is observed last")
+        streamLog.line("STATUS: newer stdout", stream: "out")
+        streamLog.line("ordinary later stdout", stream: "out")
         streamLog.line("STATUS: latest stderr", stream: "err")
-        expect(streamLog.statusLine == "latest stderr", "the last observed STATUS from either stream becomes the summary")
+        streamLog.line("ordinary later stderr", stream: "err")
+        expect(streamLog.statusLine == "newer stdout", "the last stdout STATUS line wins over stderr and later output")
+        streamLog.line("STATUS:   ", stream: "out")
+        expect(streamLog.statusLine == "newer stdout", "an empty STATUS line does not clear the summary")
         streamLog.close()
 
         // Non-zero exit, argument with spaces stays one argument.

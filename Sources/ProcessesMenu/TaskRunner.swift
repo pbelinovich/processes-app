@@ -125,8 +125,10 @@ final class TaskLogWriter: @unchecked Sendable {
     private var truncated = false
     private var writeFailure: String?
     private var tailLines: [String] = []
-    /// Pipes are read independently, so ordering across stdout and stderr is best effort.
-    private var lastLine: String?
+    /// Last non-empty `STATUS:` text per stream. Pipes are read independently, so ordering across
+    /// stdout and stderr is unknowable; stdout wins and stderr is only a fallback.
+    private var lastStatusOut: String?
+    private var lastStatusErr: String?
 
     init(url: URL, limit: Int, append: Bool = false) throws {
         try TaskStore.prepareDirectory(url.deletingLastPathComponent())
@@ -182,7 +184,12 @@ final class TaskLogWriter: @unchecked Sendable {
             tailLines.append(clean)
             if tailLines.count > 200 { tailLines.removeFirst(tailLines.count - 200) }
         }
-        lastLine = clean
+        if clean.hasPrefix("STATUS:") {
+            let text = clean.dropFirst("STATUS:".count).trimmingCharacters(in: .whitespaces)
+            if !text.isEmpty {
+                if stream == "err" { lastStatusErr = String(text.prefix(200)) } else { lastStatusOut = String(text.prefix(200)) }
+            }
+        }
         guard !truncated, writeFailure == nil else { return }
         let entry = "\(Self.timestamp()) \(stream) \(clean)\n"
         if entry.utf8.count > limit - written - footerReserve - truncationReserve {
@@ -197,11 +204,10 @@ final class TaskLogWriter: @unchecked Sendable {
         tailLock.withLock { Array(tailLines.suffix(count)) }
     }
 
+    /// The last `STATUS:` line on stdout, or the last one on stderr if stdout had none.
     var statusLine: String? {
         lock.lock(); defer { lock.unlock() }
-        guard let lastLine, lastLine.hasPrefix("STATUS:") else { return nil }
-        let text = lastLine.dropFirst("STATUS:".count).trimmingCharacters(in: .whitespaces)
-        return text.isEmpty ? nil : String(text.prefix(200))
+        return lastStatusOut ?? lastStatusErr
     }
 
     func close() {

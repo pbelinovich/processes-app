@@ -339,7 +339,8 @@ enum TaskCLI {
         (names ending in TOKEN, PASSWORD, API_KEY, SECRET … and arguments like --token=… are refused; names ending in
         _FILE, _DIR or _PATH are fine); let the command read secrets from Keychain or a protected file.
       - A missed run (sleep, shutdown, app closed) runs once when the app is back; overlapping runs are skipped.
-      - Exit code 0 = success. A final output line "STATUS: <text>" is shown as the run's summary.
+      - Exit code 0 = success. The last stdout line "STATUS: <text>" (or, without one, the last such stderr line)
+        is shown as the run's summary.
       - Logs: ~/Library/Application Support/Processes/Logs/ (a separate directory per task, one file per run, 5 MB cap, newest 50 kept).
       - Before adding, show the user the exact argv and folder from the command's output, and ask before enabling
         anything destructive. After --add-task, check `--list-tasks` for nextRun.
