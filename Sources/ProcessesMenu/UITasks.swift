@@ -475,7 +475,8 @@ final class TaskDetailsCell: NSTableCellView {
                   toolTip: (defaultPath ? "Default PATH:\n" : "") + path.split(separator: ":", omittingEmptySubsequences: false).joined(separator: "\n")),
         ]
         func plain(_ title: String, _ value: String) -> Field { Field(title: title, value: value, mono: false, toolTip: value) }
-        values.append(plain("Schedule", TaskFormat.schedule(task.schedule) + (task.needsNetwork ? " · needs network" : "") + " · timeout \(task.timeoutMinutes) min"
+        values.append(plain("Schedule", TaskFormat.schedule(task.schedule) + (task.needsNetwork ? " · needs network" : "")
+            + (task.keepAwake ? " · keeps awake" : "") + (task.onlyOnACPower ? " · AC only" : "") + " · timeout \(task.timeoutMinutes) min"
             + (task.catchUpLimitHours.map { " · catch up within \($0) h" } ?? "")))
         values.append(plain("Next run", model.nextRun.map { TaskFormat.when($0, in: model.dateContext) } ?? (task.enabled ? "—" : "Disabled")))
         if let last = model.lastAttempt {

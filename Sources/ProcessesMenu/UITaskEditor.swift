@@ -57,6 +57,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     private var initialForm: TaskDefinition?
     private var initialArguments = ""
     private var initialEnvironment = ""
+    private var initialKeychain = ""
     private let previewResolver: TaskPreviewResolver
     private var previewContent: PreviewContent?
     var onSave: ((TaskDefinition, TaskDefinition?) async throws -> Void)?
@@ -83,6 +84,10 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     let limit = NSTextField()
     let path = NSTextField()
     let environment = TaskEditorController.textView()
+    // Power and Keychain options.
+    let keepAwake = NSButton(checkboxWithTitle: "Keep Mac awake while running", target: nil, action: nil)
+    let acOnly = NSButton(checkboxWithTitle: "Only on AC power (skip on battery)", target: nil, action: nil)
+    let keychain = TaskEditorController.textView()
     let preview = TaskEditorController.textView()
     let errors = NSTextField(wrappingLabelWithString: "")
     /// Shown when a direct-mode argument starts with ~: without a shell it reaches the program literally.
@@ -197,7 +202,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             button.tag = day
             return button
         }
-        for button in [network, limitEnabled] { button.target = self; button.action = #selector(changed) }
+        for button in [network, limitEnabled, keepAwake, acOnly] { button.target = self; button.action = #selector(changed) }
         every.widthAnchor.constraint(equalToConstant: 60).isActive = true
         timeout.widthAnchor.constraint(equalToConstant: 60).isActive = true
         limit.widthAnchor.constraint(equalToConstant: 60).isActive = true
@@ -242,6 +247,10 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         arguments.toolTip = #"Escapes: \\ backslash, \n newline, \r carriage return, \t tab, \e empty argument."#
         let scriptScroll = scrolled(script, height: 54)
         let environmentScroll = scrolled(environment, height: Self.environmentHeight(lines: 1))
+        let keychainScroll = scrolled(keychain, height: Self.environmentHeight(lines: 2))
+        keychain.toolTip = "Each line: NAME=service/account of a generic password in your login Keychain. The value is read when the task starts and is passed only to the command."
+        let keychainHelp = note("One NAME=service/account per line (the account is after the last /). Values are read at launch and never saved. Create an item with: security add-generic-password -s <service> -a <account> -w")
+        keychainHelp.preferredMaxLayoutWidth = 380
         let previewScroll = scrolled(preview, height: 112)
         previewScroll.borderType = .noBorder
         previewScroll.drawsBackground = false
@@ -260,10 +269,14 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             [label("Days"), weekdayStack],
             [label("Options"), network],
             [NSGridCell.emptyContentView, limitStack],
+            [NSGridCell.emptyContentView, keepAwake],
+            [NSGridCell.emptyContentView, acOnly],
             [label("Timeout"), timeoutStack],
             [label("PATH"), path],
             [label("Environment"), environmentScroll],
             [NSGridCell.emptyContentView, note(#"One KEY=value per line. Escape values with \n, \r, \t, or \\. Read secrets from Keychain or a protected file."#)],
+            [label("Secrets from\nKeychain"), keychainScroll],
+            [NSGridCell.emptyContentView, keychainHelp],
             [label("Will run"), previewScroll],
             [NSGridCell.emptyContentView, errors]
         ])
@@ -277,7 +290,9 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         intervalRow = grid.row(at: 7)
         timeRow = grid.row(at: 8)
         weekdayRow = grid.row(at: 9)
-        for index in [3, 4, 14, 16] { grid.row(at: index).yPlacement = .top }
+        for view in [argumentsStack, scriptScroll, environmentScroll, keychainScroll, previewScroll] as [NSView] {
+            grid.cell(for: view)?.row?.yPlacement = .top
+        }
         argumentsRow.cell(at: 0).yPlacement = .top
 
         cancelButton.target = self
@@ -344,6 +359,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         fill()
         initialArguments = arguments.string
         initialEnvironment = environment.string
+        initialKeychain = keychain.string
         initialForm = formValue()
         changed()
     }
@@ -380,6 +396,9 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         path.stringValue = task.path ?? ""
         environment.string = task.environment.sorted { $0.key < $1.key }
             .map { "\($0.key)=\(TaskEditorText.escape($0.value))" }.joined(separator: "\n")
+        keepAwake.state = task.keepAwake ? .on : .off
+        acOnly.state = task.onlyOnACPower ? .on : .off
+        keychain.string = TaskKeychain.editorText(task.keychainEnvironment)
     }
 
     /// The definition as currently entered.
@@ -425,6 +444,11 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             }
             result.environment = variables
         }
+        result.keepAwake = keepAwake.state == .on
+        result.onlyOnACPower = acOnly.state == .on
+        if !keychain.string.hasSameUTF8(as: initialKeychain) {
+            result.keychainEnvironment = TaskKeychain.parseEditorLines(keychain.string)
+        }
         return result
     }
 
@@ -434,12 +458,14 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         let folder: String
         let path: String
         let environmentKeys: [String]
+        let keychainLines: [String]
         let hasEmbeddedNUL: Bool
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.hasEmbeddedNUL == rhs.hasEmbeddedNUL && lhs.command == rhs.command &&
                 lhs.executable.hasSameUTF8(as: rhs.executable) && lhs.folder.hasSameUTF8(as: rhs.folder) &&
-                lhs.path.hasSameUTF8(as: rhs.path) && lhs.environmentKeys.hasSameUTF8(as: rhs.environmentKeys)
+                lhs.path.hasSameUTF8(as: rhs.path) && lhs.environmentKeys.hasSameUTF8(as: rhs.environmentKeys) &&
+                lhs.keychainLines.hasSameUTF8(as: rhs.keychainLines)
         }
 
         var isResolving: Bool { !hasEmbeddedNUL && command == nil }
@@ -458,6 +484,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             if !environmentKeys.isEmpty {
                 lines.append("+ \(environmentKeys.count) variable(s): " + environmentKeys.joined(separator: ", "))
             }
+            lines += keychainLines.map { "+ " + $0 }
             return lines.joined(separator: "\n")
         }
     }
@@ -470,7 +497,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         }
         let content = PreviewContent(command: command, executable: task.mode == .direct ? task.executable : "",
                                      folder: task.workingDirectory, path: task.executionPath,
-                                     environmentKeys: task.environment.keys.sorted(), hasEmbeddedNUL: invalid)
+                                     environmentKeys: task.environment.keys.sorted(),
+                                     keychainLines: TaskKeychain.previewLines(task.keychainEnvironment), hasEmbeddedNUL: invalid)
         guard content != previewContent else { return }
         previewContent = content
         saveButton.isEnabled = !saveInFlight && !content.isResolving
@@ -559,12 +587,13 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     private func setSaveInFlight(_ saving: Bool) {
         saveInFlight = saving
         let controls: [NSControl] = [
-            name, mode, executable, folder, kind, every, unit, time, network, timeout, limitEnabled, path, cancelButton
+            name, mode, executable, folder, kind, every, unit, time, network, timeout, limitEnabled, path, cancelButton,
+            keepAwake, acOnly
         ]
         for control in controls { control.isEnabled = !saving }
         expandTilde.isEnabled = !saving
         for button in weekdays + pickerButtons { button.isEnabled = !saving }
-        for field in [arguments, script, environment] { field.isEditable = !saving }
+        for field in [arguments, script, environment, keychain] { field.isEditable = !saving }
         limit.isEnabled = !saving && limitEnabled.state == .on
         view.window?.standardWindowButton(.closeButton)?.isEnabled = !saving
         saveButton.title = saving ? "Saving…" : isNew ? "Add Task" : "Save"
