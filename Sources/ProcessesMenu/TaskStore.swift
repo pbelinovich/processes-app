@@ -21,14 +21,25 @@ struct TaskStore: Sendable {
     var notificationScope: String { directory.resolvingSymlinksInPath().standardizedFileURL.path }
     private var schedulerLockURL: URL { directory.appendingPathComponent(".scheduler.lock") }
 
-    /// The caller keeps the descriptor open for the scheduler's entire lifetime.
-    func acquireSchedulerLock() throws -> Int32? {
+    /// How long a launching scheduler keeps retrying a contended lock. A CLI probe (`hasScheduler`)
+    /// holds a shared lock for microseconds; only a scheduler holds it for longer than this.
+    static let schedulerLockPatience: Duration = .milliseconds(1500)
+
+    /// The caller keeps the descriptor open for the scheduler's entire lifetime. nil means another
+    /// scheduler kept the lock for the whole `patience` interval.
+    func acquireSchedulerLock(patience: Duration = TaskStore.schedulerLockPatience) throws -> Int32? {
         try prepareDirectory(directory)
         let fd = open(schedulerLockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let deadline = ContinuousClock.now.advanced(by: patience)
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
             let failure = errno
             if failure == EINTR { continue }
+            if failure == EWOULDBLOCK, ContinuousClock.now < deadline {
+                // A probe's brief shared lock must never make a launching app quit.
+                Thread.sleep(forTimeInterval: 0.02)
+                continue
+            }
             close(fd)
             if failure == EWOULDBLOCK { return nil }
             throw POSIXError(.init(rawValue: failure) ?? .EIO)
@@ -36,6 +47,8 @@ struct TaskStore: Sendable {
         return fd
     }
 
+    /// Read-only probe: a running scheduler holds the exclusive lock for its lifetime.
+    /// The shared lock is held only for the probe itself; a launching scheduler retries past it.
     var hasScheduler: Bool {
         let fd = open(schedulerLockURL.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { return false }
@@ -96,7 +109,8 @@ struct TaskStore: Sendable {
         case broken(message: String, backup: String?)
     }
 
-    func loadConfig() -> LoadResult {
+    /// `readOnly` callers (the CLI's list and run requests) never write a backup copy.
+    func loadConfig(readOnly: Bool = false) -> LoadResult {
         let data: Data
         do {
             guard let snapshot = try read(configURL) else { return .missing }
@@ -107,7 +121,7 @@ struct TaskStore: Sendable {
         do {
             return .loaded(try decodeConfig(data))
         } catch {
-            return .broken(message: "tasks.json is damaged: \(Self.describe(error))", backup: backup(data, of: configURL))
+            return .broken(message: "tasks.json is damaged: \(Self.describe(error))", backup: readOnly ? nil : backup(data, of: configURL))
         }
     }
 
@@ -154,7 +168,8 @@ struct TaskStore: Sendable {
     }
 
     /// Valid runtimes and individual runs survive damage elsewhere in the snapshot.
-    func loadState(now: Date = Date()) throws -> LoadedState {
+    /// `readOnly` recovers in memory without writing the verified copy the scheduler requires.
+    func loadState(now: Date = Date(), readOnly: Bool = false) throws -> LoadedState {
         let data: Data
         do {
             guard let snapshot = try read(stateURL) else { return LoadedState(file: TaskStateFile()) }
@@ -165,8 +180,14 @@ struct TaskStore: Sendable {
         if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1,
            state.tasks.values.allSatisfy(\.hasValidValues) { return LoadedState(file: state) }
 
-        guard let copy = backup(data, of: stateURL) else {
-            throw Failure.unreadableState("the damaged snapshot could not be backed up and verified")
+        let copy: String?
+        if readOnly {
+            copy = nil
+        } else {
+            guard let verified = backup(data, of: stateURL) else {
+                throw Failure.unreadableState("the damaged snapshot could not be backed up and verified")
+            }
+            copy = verified
         }
         if let envelope = try? Self.decoder.decode(StateVersion.self, from: data), envelope.version != 1 {
             throw Failure.unreadableState("unsupported version \(envelope.version)")
@@ -176,10 +197,10 @@ struct TaskStore: Sendable {
             let tasks = recovered.tasks.compactMapValues { $0.value?.runtime(fallbackAnchor: anchor) }
             let affected = recovered.tasks.filter { $0.value.value?.needsSafeAnchor != false }
             return LoadedState(file: TaskStateFile(tasks: tasks),
-                               warning: "state.json was damaged. Invalid records were repaired or set aside in \(copy).",
+                               warning: "state.json was damaged. Invalid records were " + (copy.map { "repaired or set aside in \($0)." } ?? "skipped."),
                                recovery: .records(Set(affected.keys)))
         }
-        return LoadedState(file: TaskStateFile(), warning: "state.json was damaged and was reset. A copy is at \(copy).",
+        return LoadedState(file: TaskStateFile(), warning: copy.map { "state.json was damaged and was reset. A copy is at \($0)." } ?? "state.json is damaged.",
                            recovery: .wholeFile)
     }
 

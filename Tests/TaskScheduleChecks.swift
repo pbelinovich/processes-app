@@ -29,6 +29,113 @@ func local(_ value: Date?, _ zone: String) -> String {
     return formatter.string(from: value)
 }
 
+/// TASK-R6-13: every stored TaskDefinition field must be compared by ==, encoded under its CodingKey,
+/// merged by the editor (or explicitly excluded) and NUL-checked if it holds text.
+func checkDefinitionFieldCoverage() {
+    let base = TaskDefinition(id: "base", name: "Base", executable: "/bin/echo", arguments: ["a"], workingDirectory: "/tmp",
+                              schedule: .interval(minutes: 60))
+    let mutations: [String: (inout TaskDefinition) -> Void] = [
+        "id": { $0.id = "other" }, "name": { $0.name = "Other" }, "mode": { $0.mode = .shell },
+        "executable": { $0.executable = "/bin/cat" }, "arguments": { $0.arguments = ["b"] }, "script": { $0.script = "true" },
+        "workingDirectory": { $0.workingDirectory = "/var" }, "schedule": { $0.schedule = .daily(hour: 1, minute: 2) },
+        "enabled": { $0.enabled.toggle() }, "needsNetwork": { $0.needsNetwork.toggle() }, "timeoutMinutes": { $0.timeoutMinutes = 30 },
+        "catchUpLimitHours": { $0.catchUpLimitHours = 5 }, "path": { $0.path = "/bin" }, "environment": { $0.environment = ["A": "b"] },
+        "scheduleRevision": { $0.scheduleRevision = TaskScheduleRevision(effectiveAt: Date(timeIntervalSince1970: 1_800_000_000)) },
+        "creationID": { $0.creationID = UUID() },
+    ]
+    let nulMutations: [String: (inout TaskDefinition) -> Void] = [
+        "id": { $0.id += "\0" }, "name": { $0.name += "\0" }, "executable": { $0.executable += "\0" },
+        "arguments": { $0.arguments.append("\0") }, "script": { $0.script += "\0" }, "workingDirectory": { $0.workingDirectory += "\0" },
+        "path": { $0.path = "\0" }, "environment": { $0.environment = ["A": "\0"] },
+    ]
+    // Fields the editor deliberately never copies: identity, the separate enable switch and store-managed metadata.
+    let notEdited: Set<String> = ["id", "enabled", "scheduleRevision", "creationID"]
+    let fields = Mirror(reflecting: base).children.compactMap(\.label)
+    expect(Set(fields) == Set(mutations.keys), "the field table matches TaskDefinition: \(Set(fields).symmetricDifference(mutations.keys))")
+    for field in fields {
+        var changed = base
+        mutations[field]!(&changed)
+        expect(changed != base, "== compares \(field)")
+        expect(TaskDefinition.CodingKeys(stringValue: field) != nil, "\(field) has a CodingKey")
+        let decoded = try! TaskStore.decoder.decode(TaskDefinition.self, from: TaskStore.encoder.encode(changed))
+        expect(decoded == changed, "\(field) survives encoding and decoding")
+        let merged = changed.applyingEditorChanges(since: base, to: base)
+        expect((merged == changed) != notEdited.contains(field), "the editor merge \(notEdited.contains(field) ? "skips" : "copies") \(field)")
+        let value = Mirror(reflecting: changed).children.first { $0.label == field }!.value
+        let holdsText = value is String || value is String? || value is [String] || value is [String: String]
+        expect(holdsText == (nulMutations[field] != nil), "\(field) has a NUL check exactly when it holds text")
+        if let addNUL = nulMutations[field] {
+            var withNUL = base
+            addNUL(&withNUL)
+            expect(withNUL.hasEmbeddedNUL, "hasEmbeddedNUL covers \(field)")
+        }
+    }
+    print("PASS: TaskDefinition fields are covered by ==, CodingKeys, the editor merge and the NUL check")
+}
+
+/// Deterministic so a failure reproduces; the seed is printed with any mismatch.
+struct SplitMix64: RandomNumberGenerator {
+    var state: UInt64
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
+/// TASK-R6-13: latestSlot(after:upTo:) agrees with walking nextSlot forward, across DST zones and random dates.
+func checkRandomSchedules() {
+    let seed: UInt64 = 0x5EED_2026_1205
+    var random = SplitMix64(state: seed)
+    let zones = ["Europe/Berlin", "America/New_York", "Australia/Lord_Howe", "Asia/Tokyo", "America/Santiago", "UTC"]
+    // Bias toward the hours DST transitions touch (00:00–03:59).
+    let hours = Array(0..<24) + [0, 1, 2, 2, 2, 3]
+    var cases = 0
+    for index in 0..<400 {
+        let zone = zones[Int.random(in: 0..<zones.count, using: &random)]
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: zone)!
+        let hour = hours.randomElement(using: &random)!, minute = [0, 15, 30, 45, 59].randomElement(using: &random)!
+        let schedule: TaskSchedule
+        switch index % 3 {
+        case 0: schedule = .daily(hour: hour, minute: minute)
+        case 1:
+            let days = (1...7).filter { _ in Bool.random(using: &random) }
+            schedule = .weekly(weekdays: days.isEmpty ? [1] : days, hour: hour, minute: minute)
+        default: schedule = .interval(minutes: [1, 7, 60, 90, 1440, 2880].randomElement(using: &random)!)
+        }
+        // 2025–2028, whole or fractional seconds, so walks cross spring and autumn transitions.
+        let anchor = Date(timeIntervalSince1970: Double.random(in: 1_735_689_600...1_830_297_600, using: &random).rounded(.down))
+        let start = anchor.addingTimeInterval(Double.random(in: 0...(10 * 86_400), using: &random))
+        let end = start.addingTimeInterval(Double.random(in: 1...(40 * 86_400), using: &random))
+        let limitedEnd: Date
+        if case .interval(let minutes) = schedule, minutes < 60 { limitedEnd = min(end, start.addingTimeInterval(2 * 86_400)) }
+        else { limitedEnd = end }
+        var walked: Date?
+        var cursor = start
+        var steps = 0
+        while let slot = schedule.nextSlot(after: cursor, anchor: anchor, calendar: cal), slot <= limitedEnd {
+            expect(slot > cursor, "nextSlot moves forward (seed \(seed), case \(index), \(zone), \(schedule))")
+            walked = slot
+            cursor = slot
+            steps += 1
+            expect(steps < 10_000, "the walk terminates")
+        }
+        let latest = schedule.latestSlot(after: start, upTo: limitedEnd, anchor: anchor, calendar: cal)
+        expect(latest == walked, "latestSlot agrees with nextSlot (seed \(seed), case \(index), \(zone), \(schedule), "
+               + "anchor \(anchor.timeIntervalSince1970), start \(start.timeIntervalSince1970), end \(limitedEnd.timeIntervalSince1970)): "
+               + "\(String(describing: latest)) vs \(String(describing: walked))")
+        if let latest {
+            expect(schedule.nextSlot(after: latest, anchor: anchor, calendar: cal).map { $0 > limitedEnd } != false,
+                   "no slot lies between latestSlot and now (case \(index))")
+        }
+        cases += 1
+    }
+    print("PASS: \(cases) random schedules: latestSlot matches iterated nextSlot across DST zones")
+}
+
 @main
 enum TaskScheduleChecks {
     static func main() {
@@ -130,6 +237,34 @@ enum TaskScheduleChecks {
         var secret = TaskDefinition(name: "s", executable: "/bin/echo", workingDirectory: "/tmp", schedule: daily)
         secret.environment = ["GITHUB_TOKEN": "x"]
         expect(secret.validationErrors.contains { $0.contains("secret") }, "secrets are rejected")
+        // TASK-R6-2: secret words match whole name segments at the end, locations are allowed.
+        for key in ["GH_TOKEN", "GITHUB_TOKEN", "API_KEY", "OPENAI_API_KEY", "DB_PASSWORD", "PASSWD", "AWS_SECRET_ACCESS_KEY",
+                    "githubToken", "apiKey", "CLIENT_SECRET", "SSH_PRIVATE_KEY", "NPM_AUTH_TOKEN", "SECRET"] {
+            secret.environment = [key: "x"]
+            expect(secret.validationErrors.contains { $0.contains("looks like a secret") }, "\(key) is refused")
+        }
+        secret.environment = ["GOOGLE_APPLICATION_CREDENTIALS": "inline-json"]
+        expect(!secret.validationErrors.isEmpty, "a credentials value that is not a path is refused")
+        for (key, value) in ["TOKENIZERS_PARALLELISM": "false", "PASSWORD_STORE_DIR": "/Users/me/.password-store",
+                             "GOOGLE_APPLICATION_CREDENTIALS": "/Users/me/key.json", "AWS_SHARED_CREDENTIALS_FILE": "~/.aws/credentials",
+                             "MAX_TOKENS": "512", "TOKEN_LIMIT": "4", "SECRETS_PATH": "/tmp/s", "MODE": "fast"] {
+            secret.environment = [key: value]
+            expect(secret.validationErrors.isEmpty, "\(key) is not a secret: \(secret.validationErrors)")
+        }
+        secret.environment = [:]
+        for argument in ["--token=abc", "--password=hunter2", "--api-key=sk-1", "-secret=x", "--github-token=ghp_1", "--apiKey=1"] {
+            secret.arguments = ["run", argument]
+            let errors = secret.validationErrors
+            expect(errors.count == 1 && errors[0].contains("passes a secret") && !errors[0].contains(argument),
+                   "\(argument) is refused without echoing its value: \(errors)")
+        }
+        for argument in ["--max-tokens=5", "--password-file=/tmp/p", "--token", "--token=", "token=abc", "--tokenizer=fast"] {
+            secret.arguments = [argument]
+            expect(secret.validationErrors.isEmpty, "\(argument) is allowed: \(secret.validationErrors)")
+        }
+        let shellToken = TaskDefinition(name: "s", mode: .shell, script: "echo --token=abc", workingDirectory: "/tmp", schedule: daily)
+        expect(shellToken.validationErrors.isEmpty, "only argv mode inspects arguments")
+        secret.arguments = []
         let sudo = TaskDefinition(name: "s", mode: .shell, script: "echo hi && sudo rm x", workingDirectory: "/tmp", schedule: daily)
         expect(sudo.validationErrors.contains { $0.contains("sudo") }, "sudo is rejected")
         for script in ["/usr/bin/sudo echo example", "'/usr/local/bin/doas' echo example", "\"sudo\" echo example"] {
@@ -139,5 +274,7 @@ enum TaskScheduleChecks {
         let resolved = TaskDefinition(name: "e", executable: "echo", arguments: ["a b"], workingDirectory: "/tmp", schedule: daily).argv()
         expect(resolved.first == "/bin/echo" && resolved.last == "a b", "argv resolves PATH and keeps arguments separate: \(resolved)")
         print("PASS: schedule math (daily, weekly, interval, DST gap/repeat, time zone change, catch-up once/limit, overlap, validation)")
+        checkDefinitionFieldCoverage()
+        checkRandomSchedules()
     }
 }

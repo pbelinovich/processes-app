@@ -48,6 +48,21 @@ private func waitForFixture(_ condition: () -> Bool) async throws {
     throw LaunchFailure(message: "Fixture did not reach the expected state.")
 }
 
+func checkWallClockTimeouts() {
+    let target = Date().addingTimeInterval(0.3)
+    let fired = DispatchSemaphore(value: 0)
+    TaskTimeout.schedule(at: target) { fired.signal() }
+    expect(fired.wait(timeout: .now() + 0.15) == .timedOut, "a wall-clock timeout does not fire early")
+    expect(fired.wait(timeout: .now() + 2) == .success && Date() >= target.addingTimeInterval(-0.01), "it fires at its wall time")
+    // A deadline that passed while the Mac slept fires at once on wake.
+    TaskTimeout.schedule(at: Date().addingTimeInterval(-600)) { fired.signal() }
+    expect(fired.wait(timeout: .now() + 1) == .success, "an overdue wall-clock deadline fires immediately")
+    let reference = Date(timeIntervalSince1970: 1_800_000_000.25)
+    let fromWall = DispatchWallTime(timespec: timespec(tv_sec: 1_800_000_000, tv_nsec: 250_000_000))
+    expect(TaskTimeout.wallDeadline(reference) == fromWall, "Date converts to the same wall time")
+    print("PASS: run timeouts use wall-clock deadlines that elapse during sleep")
+}
+
 @main
 enum TaskRunnerChecks {
     static func main() async throws {
@@ -111,11 +126,17 @@ enum TaskRunnerChecks {
         if okLog.contains("waitid failed") { print("NOTE: waitid is unavailable in this environment; exit detection falls back to polling") }
         expect(mode(ok.logURL.path) == 0o600 && mode(ok.logURL.deletingLastPathComponent().path) == 0o700, "log 0600, folder 0700")
         let streamLog = try TaskLogWriter(url: request(["/bin/echo"]).logURL, limit: 8192)
+        // TASK-R6-6: stdout's last STATUS line wins regardless of how the two pipes interleave.
+        streamLog.line("STATUS: early stderr", stream: "err")
+        expect(streamLog.statusLine == "early stderr", "without a stdout STATUS, stderr's STATUS is the fallback")
         streamLog.line("STATUS: earlier stdout", stream: "out")
-        streamLog.line("ordinary later stderr", stream: "err")
-        expect(streamLog.statusLine == nil, "an earlier STATUS is ignored when a different line is observed last")
+        streamLog.line("STATUS: newer stdout", stream: "out")
+        streamLog.line("ordinary later stdout", stream: "out")
         streamLog.line("STATUS: latest stderr", stream: "err")
-        expect(streamLog.statusLine == "latest stderr", "the last observed STATUS from either stream becomes the summary")
+        streamLog.line("ordinary later stderr", stream: "err")
+        expect(streamLog.statusLine == "newer stdout", "the last stdout STATUS line wins over stderr and later output")
+        streamLog.line("STATUS:   ", stream: "out")
+        expect(streamLog.statusLine == "newer stdout", "an empty STATUS line does not clear the summary")
         streamLog.close()
 
         // Non-zero exit, argument with spaces stays one argument.
@@ -186,6 +207,9 @@ enum TaskRunnerChecks {
             expect(writer.tail(1) == ["later output"] && !log(writerRequest).contains("later output"),
                    "the failed sink stays disabled while the in-memory tail grows")
         }
+
+        // TASK-R6-5: timeouts are wall-clock deadlines (they elapse during sleep) for live and adopted runs.
+        checkWallClockTimeouts()
 
         // Timeout.
         let started = Date()

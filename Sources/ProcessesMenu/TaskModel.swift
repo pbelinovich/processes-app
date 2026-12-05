@@ -166,6 +166,11 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     /// Problems that block saving. Secrets must not be stored in the config.
     var validationErrors: [String] { validationErrors(checkWorkingDirectory: true) }
 
+    /// The same rules without filesystem access, applied to definitions loaded from disk.
+    /// A loaded task with problems is kept and shown but never scheduled or started.
+    var configurationProblems: [String] { validationErrors(checkWorkingDirectory: false) }
+    var isRunnable: Bool { configurationProblems.isEmpty }
+
     func validationErrors(checkWorkingDirectory: Bool) -> [String] {
         guard !hasEmbeddedNUL else { return ["Task fields must not contain NUL characters."] }
         var errors: [String] = []
@@ -196,10 +201,16 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         if !schedule.isValid { errors.append("Check the schedule.") }
         if !(1...24 * 60).contains(timeoutMinutes) { errors.append("Timeout must be 1–1440 minutes.") }
         if let limit = catchUpLimitHours, limit < 1 { errors.append("The catch-up limit must be at least 1 hour.") }
-        for key in environment.keys {
+        for (key, value) in environment.sorted(by: { $0.key < $1.key }) {
             if key.isEmpty || key.contains("=") || key.contains(where: \.isWhitespace) { errors.append("Invalid variable name: \(key)") }
-            if Self.looksSecret(key) {
+            if Self.looksSecret(key, value: value) {
                 errors.append("\(key) looks like a secret. Do not store passwords or tokens here; let the command read them from Keychain or a protected file.")
+            }
+        }
+        if mode == .direct {
+            for argument in arguments {
+                guard let shown = Self.secretArgument(argument) else { continue }
+                errors.append("The argument \(shown) passes a secret on the command line. Let the command read it from Keychain or a protected file instead.")
             }
         }
         return errors
@@ -261,9 +272,65 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         return result
     }
 
-    static func looksSecret(_ key: String) -> Bool {
-        let upper = key.uppercased()
-        return ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "PRIVATE_KEY", "CREDENTIAL"].contains { upper.contains($0) }
+    /// Name check without a value: a credentials name is treated as secret.
+    static func looksSecret(_ key: String) -> Bool { looksSecret(key, value: nil) }
+
+    /// A name looks secret when its final word is a secret word (GH_TOKEN, DB_PASSWORD, OPENAI_API_KEY,
+    /// githubToken) or it contains SECRET/PASSWORD/PASSWD, unless it names a location (…_FILE, …_DIR, …_PATH).
+    /// Words are split at `_`, `-`, `.` and camelCase boundaries, so TOKENIZERS_PARALLELISM and MAX_TOKENS are fine.
+    /// A CREDENTIAL(S) name is accepted when its value is a path (GOOGLE_APPLICATION_CREDENTIALS=/…/key.json).
+    static func looksSecret(_ key: String, value: String?) -> Bool {
+        let words = secretNameWords(key)
+        guard let last = words.last else { return false }
+        if nonSecretEndings.contains(last) { return false }
+        if words.contains(where: { strongSecretWords.contains($0) }) { return true }
+        if secretEndings.contains(where: { last.hasSuffix($0) }) { return true }
+        if words.count >= 2, secretPairs.contains(words[words.count - 2] + "_" + last) { return true }
+        if last.hasSuffix("CREDENTIAL") || last.hasSuffix("CREDENTIALS") {
+            guard let value else { return true }
+            let trimmed = value.trimmingCharacters(in: .whitespaces)
+            return !(trimmed.hasPrefix("/") || trimmed.hasPrefix("~/"))
+        }
+        return false
+    }
+
+    /// `--token=…`, `-password=…`, `--api-key=…` with a value attached. Separate `--token VALUE` pairs
+    /// cannot be told apart from ordinary flags, so only the attached form is refused.
+    static func secretArgument(_ argument: String) -> String? {
+        guard argument.hasPrefix("-"), let equals = argument.firstIndex(of: "=") else { return nil }
+        let name = argument[..<equals].drop(while: { $0 == "-" })
+        let value = argument[argument.index(after: equals)...]
+        guard !name.isEmpty, !value.isEmpty, looksSecret(String(name), value: String(value)) else { return nil }
+        return String(argument[...equals]) + "…"
+    }
+
+    private static let nonSecretEndings: Set<String> = ["FILE", "FILES", "DIR", "DIRS", "DIRECTORY", "PATH", "PATHS", "HOME", "STORE",
+                                                     "HELPER", "COMMAND", "CMD", "PROGRAM", "LENGTH", "LIMIT"]
+    private static let strongSecretWords: Set<String> = ["SECRET", "SECRETS", "PASSWORD", "PASSWORDS", "PASSWD"]
+    private static let secretEndings = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "APIKEY", "PRIVATEKEY"]
+    private static let secretPairs: Set<String> = ["API_KEY", "PRIVATE_KEY", "SECRET_KEY", "ACCESS_KEY", "AUTH_KEY", "SIGNING_KEY",
+                                                   "ENCRYPTION_KEY", "CLIENT_SECRET", "AUTH_TOKEN"]
+
+    private static func secretNameWords(_ key: String) -> [String] {
+        var words: [String] = []
+        var current = ""
+        var previousLower = false
+        for character in key {
+            if character == "_" || character == "-" || character == "." || character.isWhitespace {
+                if !current.isEmpty { words.append(current) }
+                current = ""
+                previousLower = false
+                continue
+            }
+            if character.isUppercase && previousLower, !current.isEmpty {
+                words.append(current)
+                current = ""
+            }
+            current.append(character)
+            previousLower = character.isLowercase || character.isNumber
+        }
+        if !current.isEmpty { words.append(current) }
+        return words.map { $0.uppercased() }
     }
 }
 
@@ -351,7 +418,8 @@ struct RunRecord: Codable, Equatable, Sendable, Identifiable {
     }
 
     var hasValidValues: Bool {
-        startedAt.isTaskTimestamp && slot?.isTaskTimestamp != false && Self.displaySeconds(duration) != nil
+        startedAt.isTaskTimestamp && slot?.isTaskTimestamp != false && Self.displaySeconds(duration) != nil &&
+            skippedCount.map { $0 >= 1 } != false
     }
     var id: String
     var slot: Date?
@@ -364,6 +432,15 @@ struct RunRecord: Codable, Equatable, Sendable, Identifiable {
     /// Text after a final `STATUS:` line, or an explanation for skipped/failed launches.
     var summary: String? = nil
     var logPath: String? = nil
+    /// Set only on a Skipped record for slots that passed while a run was in progress: consecutive
+    /// overlap skips share one record (its `slot` and `startedAt` are the latest). nil in older state files.
+    var skippedCount: Int? = nil
+
+    static let overlapReason = "The previous run was still in progress."
+
+    static func overlapSummary(count: Int) -> String {
+        count == 1 ? overlapReason : "Skipped \(count) slots while the previous run was in progress."
+    }
 
     var resultLabel: String {
         switch status {
@@ -371,7 +448,7 @@ struct RunRecord: Codable, Equatable, Sendable, Identifiable {
         case .failed: signal.map { "Failed: signal \($0)" } ?? "Failed: exit \(exitCode.map(String.init) ?? "?")"
         case .timedOut: "Timed out"
         case .stopped: "Stopped by you"
-        case .skipped: "Skipped"
+        case .skipped: (skippedCount ?? 1) > 1 ? "Skipped ×\(skippedCount!)" : "Skipped"
         case .interrupted: "Interrupted"
         case .launchFailed: "Could not start"
         }
@@ -395,6 +472,16 @@ struct CurrentRun: Codable, Equatable, Sendable {
 
     var hasValidTimestamps: Bool {
         claimedAt.isTaskTimestamp && slot?.isTaskTimestamp != false && startedAt?.isTaskTimestamp != false
+    }
+}
+
+extension CurrentRun {
+    /// The history entry that closes this claim.
+    func record(_ status: RunStatus, startedAt: Date, duration: TimeInterval = 0, exitCode: Int32? = nil, signal: Int32? = nil,
+                summary: String?, logPath: String?) -> RunRecord {
+        RunRecord(id: runID, slot: slot, trigger: trigger, startedAt: startedAt,
+                  duration: min(RunRecord.maxDuration, max(0, duration)), status: status,
+                  exitCode: exitCode, signal: signal, summary: summary, logPath: logPath)
     }
 }
 
@@ -446,8 +533,33 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
         if history.count > Self.historyLimit { history.removeFirst(history.count - Self.historyLimit) }
     }
 
+    /// Ends the current claim with the record built from it. Returns false if there was no claim.
+    @discardableResult
+    mutating func finishCurrent(_ record: (CurrentRun) -> RunRecord) -> Bool {
+        guard let current else { return false }
+        append(record(current))
+        self.current = nil
+        return true
+    }
+
     /// The last attempt that actually tried to run (skips do not hide an earlier failure).
     var lastAttempt: RunRecord? { history.last { $0.status != .skipped } }
+
+    /// Accounts for a slot that will not run. Slots passing while a run is in progress (`overlap`)
+    /// extend a directly preceding overlap record instead of flushing real runs from the history.
+    mutating func recordSkip(id: String, slot: Date, at date: Date, reason: String, overlap: Bool) {
+        lastDueAt = slot
+        if overlap, var last = history.last, last.status == .skipped, let count = last.skippedCount {
+            last.skippedCount = count + 1
+            last.slot = slot
+            last.startedAt = date
+            last.summary = RunRecord.overlapSummary(count: count + 1)
+            history[history.count - 1] = last
+            return
+        }
+        append(RunRecord(id: id, slot: slot, trigger: .scheduled, startedAt: date, duration: 0, status: .skipped,
+                         summary: overlap ? RunRecord.overlapSummary(count: 1) : reason, skippedCount: overlap ? 1 : nil))
+    }
 
     @discardableResult
     mutating func applyScheduleRevision(of task: TaskDefinition) -> Bool {
@@ -481,10 +593,10 @@ enum ScheduleDecision: Equatable {
 enum ScheduleRules {
     /// Slots that pass while a run is still going are skipped rather than queued.
     static func decide(_ task: TaskDefinition, state: TaskRuntimeState, now: Date, calendar: Calendar) -> ScheduleDecision {
-        guard task.enabled else { return .none }
+        guard task.enabled, task.isRunnable else { return .none }
         let after = max(state.anchor, state.lastDueAt ?? state.anchor)
         guard let slot = task.schedule.latestSlot(after: after, upTo: now, anchor: state.anchor, calendar: calendar) else { return .none }
-        if state.current != nil { return .skip(slot: slot, reason: "The previous run was still in progress.") }
+        if state.current != nil { return .skip(slot: slot, reason: RunRecord.overlapReason) }
         let late = now.timeIntervalSince(slot)
         if let limit = task.catchUpLimitHours, late > Double(limit) * 3600 {
             return .skip(slot: slot, reason: "Overdue by \(ProcessEntry.durationLabel(seconds: Int(late))), more than the \(limit) h catch-up limit.")
@@ -494,7 +606,7 @@ enum ScheduleRules {
     }
 
     static func nextRun(_ task: TaskDefinition, state: TaskRuntimeState, now: Date, calendar: Calendar) -> Date? {
-        guard task.enabled else { return nil }
+        guard task.enabled, task.isRunnable else { return nil }
         let after = max(now, state.lastDueAt ?? state.anchor, state.anchor)
         guard let slot = task.schedule.nextSlot(after: after, anchor: state.anchor, calendar: calendar),
               slot > after, slot.isTaskTimestamp else { return nil }

@@ -67,6 +67,50 @@ extension RunningTask {
     var endedAt: Date? { nil }
 }
 
+/// Run timeouts count wall-clock time from resume, for live and adopted runs alike: a run that
+/// crossed sleep and exceeded its limit is stopped right after wake. (Monotonic dispatch time
+/// pauses during sleep and would extend the limit by the time asleep.)
+enum TaskTimeout {
+    static func wallDeadline(_ date: Date) -> DispatchWallTime {
+        let seconds = date.timeIntervalSince1970.rounded(.down)
+        let nanoseconds = Int((date.timeIntervalSince1970 - seconds) * 1e9)
+        return DispatchWallTime(timespec: timespec(tv_sec: Int(seconds), tv_nsec: min(max(0, nanoseconds), 999_999_999)))
+    }
+
+    /// Calls `fire` once the wall clock reaches `date` (immediately if it already passed).
+    static func schedule(at date: Date, _ fire: @escaping @Sendable () -> Void) {
+        DispatchQueue.global().asyncAfter(wallDeadline: wallDeadline(date), execute: fire)
+    }
+}
+
+/// The single place a run's outcome is published to every `waitForExit()` caller, early or late.
+final class RunOutcomeLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outcome: RunOutcome?
+    private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
+
+    /// The first outcome wins; later calls are ignored.
+    func resolve(_ value: RunOutcome) {
+        let ready = lock.withLock { () -> [CheckedContinuation<RunOutcome, Never>] in
+            guard outcome == nil else { return [] }
+            outcome = value
+            defer { waiters = [] }
+            return waiters
+        }
+        ready.forEach { $0.resume(returning: value) }
+    }
+
+    func wait() async -> RunOutcome {
+        await withCheckedContinuation { continuation in
+            let resolved = lock.withLock { () -> RunOutcome? in
+                if outcome == nil { waiters.append(continuation) }
+                return outcome
+            }
+            if let resolved { continuation.resume(returning: resolved) }
+        }
+    }
+}
+
 struct LaunchFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -109,8 +153,10 @@ final class TaskLogWriter: @unchecked Sendable {
     private var truncated = false
     private var writeFailure: String?
     private var tailLines: [String] = []
-    /// Pipes are read independently, so ordering across stdout and stderr is best effort.
-    private var lastLine: String?
+    /// Last non-empty `STATUS:` text per stream. Pipes are read independently, so ordering across
+    /// stdout and stderr is unknowable; stdout wins and stderr is only a fallback.
+    private var lastStatusOut: String?
+    private var lastStatusErr: String?
 
     init(url: URL, limit: Int, append: Bool = false) throws {
         try TaskStore.prepareDirectory(url.deletingLastPathComponent())
@@ -166,7 +212,12 @@ final class TaskLogWriter: @unchecked Sendable {
             tailLines.append(clean)
             if tailLines.count > 200 { tailLines.removeFirst(tailLines.count - 200) }
         }
-        lastLine = clean
+        if clean.hasPrefix("STATUS:") {
+            let text = clean.dropFirst("STATUS:".count).trimmingCharacters(in: .whitespaces)
+            if !text.isEmpty {
+                if stream == "err" { lastStatusErr = String(text.prefix(200)) } else { lastStatusOut = String(text.prefix(200)) }
+            }
+        }
         guard !truncated, writeFailure == nil else { return }
         let entry = "\(Self.timestamp()) \(stream) \(clean)\n"
         if entry.utf8.count > limit - written - footerReserve - truncationReserve {
@@ -181,11 +232,10 @@ final class TaskLogWriter: @unchecked Sendable {
         tailLock.withLock { Array(tailLines.suffix(count)) }
     }
 
+    /// The last `STATUS:` line on stdout, or the last one on stderr if stdout had none.
     var statusLine: String? {
         lock.lock(); defer { lock.unlock() }
-        guard let lastLine, lastLine.hasPrefix("STATUS:") else { return nil }
-        let text = lastLine.dropFirst("STATUS:".count).trimmingCharacters(in: .whitespaces)
-        return text.isEmpty ? nil : String(text.prefix(200))
+        return lastStatusOut ?? lastStatusErr
     }
 
     func close() {
@@ -246,8 +296,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     private var exitTime: Date?
     /// While false the leader is at most a zombie, so its PID (and group ID) cannot be reused.
     private var reaped = false
-    private var outcome: RunOutcome?
-    private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
+    private let outcome = RunOutcomeLatch()
     private var stopping = false
     private var escalated = false
     private var resumedAt: Date?
@@ -489,12 +538,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
                  + detail)
         log.close()
         result.summary = log.summary(addingFailureTo: log.statusLine)
-        lock.lock()
-        outcome = result
-        let pending = waiters
-        waiters = []
-        lock.unlock()
-        pending.forEach { $0.resume(returning: result) }
+        outcome.resolve(result)
     }
 
     func tail(_ count: Int) -> [String] { log.tail(count) }
@@ -507,9 +551,10 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     func resume() {
         lock.lock(); defer { lock.unlock() }
         guard !reaped, resumedAt == nil else { return }
-        resumedAt = Date()
+        let resumed = Date()
+        resumedAt = resumed
         kill(pid, SIGCONT)
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+        TaskTimeout.schedule(at: resumed.addingTimeInterval(timeout)) { [weak self] in
             self?.terminate(reason: .timedOut)
         }
     }
@@ -556,14 +601,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         log.note(reason == .timedOut ? "timeout reached; stopping the process group" : "stop requested; stopping the process group")
     }
 
-    func waitForExit() async -> RunOutcome {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if let outcome { lock.unlock(); continuation.resume(returning: outcome); return }
-            waiters.append(continuation)
-            lock.unlock()
-        }
-    }
+    func waitForExit() async -> RunOutcome { await outcome.wait() }
 
     static func quoted(_ argument: String) -> String {
         guard argument.isEmpty || argument.contains(where: { $0.isWhitespace || "\"'\\$`;&|<>()*?[]{}#~!".contains($0) }) else { return argument }
@@ -584,8 +622,7 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
     private var stopOutcome: RunOutcome?
     private var exitTime: Date?
     private var finalizing = false
-    private var outcome: RunOutcome?
-    private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
+    private let outcome = RunOutcomeLatch()
     private var source: DispatchSourceProcess?
     private var poll: DispatchSourceTimer?
     private let log: TaskLogWriter?
@@ -615,7 +652,8 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         // Either handler may complete the run, so both sources must already be published.
         timer.resume()
         source.resume()
-        DispatchQueue.global().asyncAfter(deadline: .now() + max(0, timeout)) { [weak self] in self?.terminate(.timedOut) }
+        // The scheduler passes the wall-clock time left since the recorded resume.
+        TaskTimeout.schedule(at: Date().addingTimeInterval(max(0, timeout))) { [weak self] in self?.terminate(.timedOut) }
     }
 
     private var leader: proc_bsdinfo? {
@@ -647,13 +685,7 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         log?.footer("finished \(TaskLogWriter.timestamp()): \(result.status.rawValue) (exit code unknown)")
         log?.close()
         result.summary = log?.summary(addingFailureTo: result.summary) ?? result.summary
-        let pending = lock.withLock {
-            outcome = result
-            let pending = waiters
-            waiters = []
-            return pending
-        }
-        pending.forEach { $0.resume(returning: result) }
+        outcome.resolve(result)
     }
 
     func tail(_ count: Int) -> [String] {
@@ -881,12 +913,5 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         return pids.prefix(bytes / elementSize).filter { $0 > 1 }
     }
 
-    func waitForExit() async -> RunOutcome {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if let outcome { lock.unlock(); continuation.resume(returning: outcome); return }
-            waiters.append(continuation)
-            lock.unlock()
-        }
-    }
+    func waitForExit() async -> RunOutcome { await outcome.wait() }
 }

@@ -158,12 +158,32 @@ enum TaskCLIChecks {
         guard let owner = try store.acquireSchedulerLock() else { fatalError("initial scheduler lock refused") }
         do {
             defer { close(owner) }
-            let duplicate = try store.acquireSchedulerLock()
+            let duplicate = try store.acquireSchedulerLock(patience: .milliseconds(100))
             expect(duplicate == nil && store.hasScheduler && !otherStore.hasScheduler, "the lock identifies only this store's scheduler")
             guard let otherOwner = try otherStore.acquireSchedulerLock() else { fatalError("another store was locked") }
             close(otherOwner)
         }
         expect(!store.hasScheduler, "closing the lifetime lock allows another scheduler")
+        do {
+            // TASK-R6-1: a CLI probe holding its shared lock while the app launches must not make the app quit.
+            let probeStore = TaskStore(directory: root.appendingPathComponent("probe-support"))
+            try probeStore.prepareDirectory(probeStore.directory)
+            let lockPath = probeStore.directory.appendingPathComponent(".scheduler.lock").path
+            let probe = open(lockPath, O_CREAT | O_RDONLY | O_CLOEXEC, 0o600)
+            expect(probe >= 0 && flock(probe, LOCK_SH | LOCK_NB) == 0, "a probe holds the shared lock")
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(150)) { close(probe) }
+            let probing = DispatchWorkItem {
+                for _ in 0..<200 { _ = probeStore.hasScheduler }
+            }
+            DispatchQueue.global().async(execute: probing)
+            guard let owner = try probeStore.acquireSchedulerLock() else {
+                fatalError("FAIL: a concurrent CLI probe made the launching scheduler give up")
+            }
+            probing.wait()
+            expect(probeStore.hasScheduler, "the scheduler owns the lock after the probe")
+            close(owner)
+            print("PASS: CLI scheduler probes never make a launching app quit")
+        }
         do {
             let lockPath = store.directory.appendingPathComponent(".tasks.lock").path
             let held = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
@@ -512,6 +532,31 @@ enum TaskCLIChecks {
         try store.save(TaskConfig(tasks: [invalid]))
         guard case .broken(let nulMessage, _) = store.loadConfig() else { fatalError("NUL persisted path accepted") }
         expect(nulMessage.contains("NUL"), "embedded NULs in persisted definitions are rejected")
+
+        // TASK-R6-7: read-only commands never write backups or any other file.
+        do {
+            func files() -> [String: Data] {
+                let names = (try? FileManager.default.subpathsOfDirectory(atPath: store.directory.path)) ?? []
+                var result: [String: Data] = [:]
+                for name in names { result[name] = (try? Data(contentsOf: store.directory.appendingPathComponent(name))) ?? Data() }
+                return result
+            }
+            let goodConfig = try TaskStore.encoder.encode(TaskConfig(tasks: [saved]))
+            try store.write(goodConfig, to: store.configURL)
+            let goodState = try? Data(contentsOf: store.stateURL)
+            try store.write(Data(#"{"version":1,"tasks":{"x":{"anchor":"bad"}}}"#.utf8), to: store.stateURL)
+            var before = files()
+            let listedDamagedState = cli("--list-tasks")
+            expect(listedDamagedState.code == 0 && files() == before,
+                   "--list-tasks with damaged state.json writes nothing: \(listedDamagedState) \(Set(files().keys).symmetricDifference(before.keys))")
+            try store.write(Data("{read-only damage".utf8), to: store.configURL)
+            before = files()
+            expect(cli("--list-tasks").code == 1 && files() == before, "--list-tasks with damaged tasks.json writes no backup")
+            expect(cli("--run-task", saved.id).code == 1 && files() == before, "--run-task with damaged tasks.json writes no backup")
+            try store.write(goodConfig, to: store.configURL)
+            if let goodState { try store.write(goodState, to: store.stateURL) } else { unlink(store.stateURL.path) }
+            print("PASS: read-only task commands leave the support directory untouched")
+        }
 
         // A damaged file is never overwritten by the command line.
         try store.write(Data("{broken".utf8), to: store.configURL)

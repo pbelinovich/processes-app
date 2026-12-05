@@ -391,7 +391,9 @@ enum TaskSchedulerChecks {
                 await scheduler.evaluate()
             }
             expect(launcher.requests.count == 1, "no concurrent second run")
-            expect(history(scheduler, every10.id).filter { $0.status == .skipped }.count == 2, "two slots skipped while running")
+            let overlapSkips = history(scheduler, every10.id).filter { $0.status == .skipped }
+            expect(overlapSkips.count == 1 && overlapSkips[0].skippedCount == 2 && overlapSkips[0].slot == at("2026-12-01 10:30")
+                   && overlapSkips[0].resultLabel == "Skipped ×2", "two slots skipped while running share one record")
             if case .running = scheduler.status(every10.id) {} else { expect(false, "shown as running") }
             clock.now = at("2026-12-01 10:35")
             launcher.runs[0].finish(RunOutcome(status: .succeeded, exitCode: 0)); await scheduler.waitUntilIdle()
@@ -399,6 +401,114 @@ enum TaskSchedulerChecks {
             clock.now = at("2026-12-01 10:40:01")
             await scheduler.evaluate(); try await waitForStart(scheduler, every10.id)
             expect(launcher.requests.count == 2, "schedule resumes at the next slot")
+        }
+
+        // TASK-R6-3: a long run coalesces its overlap skips, so earlier failures stay in history and keep the failure dot.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 10:00"))
+            launcher.auto = RunOutcome(status: .failed, exitCode: 3)
+            let scheduler = await makeScheduler(store, launcher, clock)
+            let job = task("Long runner", .interval(minutes: 1))
+            try await scheduler.add(job)
+            clock.now += 61
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
+            expect(history(scheduler, job.id).last?.status == .failed, "the first run failed")
+            launcher.auto = nil
+            clock.now = at("2026-12-01 10:02:01")
+            await scheduler.evaluate(); try await waitForStart(scheduler, job.id)
+            for minute in 3...(3 + TaskRuntimeState.historyLimit + 20) {
+                clock.now = at("2026-12-01 10:00").addingTimeInterval(Double(minute) * 60 + 1)
+                await scheduler.evaluate()
+            }
+            let records = history(scheduler, job.id)
+            let skipCount = TaskRuntimeState.historyLimit + 21
+            expect(records.map(\.status) == [.failed, .skipped] && records[1].skippedCount == skipCount
+                   && records[1].summary == "Skipped \(skipCount) slots while the previous run was in progress.",
+                   "overlap skips coalesce into one record: \(records.map(\.status))")
+            expect(scheduler.runtime(job.id)?.lastAttempt?.status == .failed && scheduler.failedTaskNames == [job.name],
+                   "the failure dot survives a long overlap")
+            let disk = try store.loadState().file.tasks[job.id]?.history
+            expect(disk?.last?.skippedCount == skipCount, "the count is persisted")
+            launcher.runs.last!.finish(RunOutcome(status: .succeeded, exitCode: 0, endedAt: clock.now))
+            await scheduler.waitUntilIdle()
+            expect(history(scheduler, job.id).map(\.status) == [.failed, .skipped, .succeeded], "the finished run follows the skips")
+
+            // Legacy records without the field still decode; only consecutive overlap skips coalesce.
+            let legacy = #"{"id":"a","trigger":"scheduled","startedAt":1800000000,"duration":0,"status":"skipped","summary":"x"}"#
+            let decoded = try TaskStore.decoder.decode(RunRecord.self, from: Data(legacy.utf8))
+            expect(decoded.skippedCount == nil && decoded.hasValidValues && decoded.resultLabel == "Skipped", "legacy skip decodes")
+            var runtime = TaskRuntimeState(anchor: clock.now, history: [decoded])
+            runtime.recordSkip(id: "b", slot: clock.now, at: clock.now, reason: RunRecord.overlapReason, overlap: true)
+            runtime.recordSkip(id: "c", slot: clock.now + 60, at: clock.now + 60, reason: RunRecord.overlapReason, overlap: true)
+            runtime.recordSkip(id: "d", slot: clock.now + 120, at: clock.now + 120, reason: "Overdue", overlap: false)
+            expect(runtime.history.map(\.skippedCount) == [nil, 2, nil] && runtime.lastDueAt == clock.now + 120,
+                   "only consecutive overlap skips coalesce")
+            print("PASS: overlap skips coalesce with a persisted count and never flush the last failure")
+        }
+
+        // TASK-R6-4: values loaded from disk use the same validation as save; invalid tasks never run.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 10:00"))
+            var zeroTimeout = task("Zero timeout", .interval(minutes: 5))
+            zeroTimeout.timeoutMinutes = 0
+            var zeroCatchUp = task("Zero catch-up", .interval(minutes: 5))
+            zeroCatchUp.catchUpLimitHours = 0
+            var secretArgument = task("Secret argument", .interval(minutes: 5))
+            secretArgument.arguments = ["--token=abc"]
+            let valid = task("Valid", .interval(minutes: 5))
+            try store.save(TaskConfig(tasks: [zeroTimeout, zeroCatchUp, secretArgument, valid]))
+            let scheduler = await makeScheduler(store, launcher, clock)
+            expect(scheduler.configError == nil && scheduler.tasks.count == 4, "invalid tasks do not break the whole file")
+            for broken in [zeroTimeout, zeroCatchUp, secretArgument] {
+                expect(!scheduler.problems(broken.id).isEmpty && scheduler.nextRun(broken.id) == nil,
+                       "\(broken.name) is reported and has no next run")
+                expect(scheduler.warning?.contains("“\(broken.name)” will not run") == true, "the warning names \(broken.name)")
+                do {
+                    try await scheduler.runNow(broken.id)
+                    fatalError("an invalid task was started manually")
+                } catch TaskScheduler.EditError.invalid(let errors) {
+                    expect(errors == scheduler.problems(broken.id), "Run now reports the validation errors")
+                }
+            }
+            expect(scheduler.problems(valid.id).isEmpty && scheduler.nextRun(valid.id) != nil, "the valid task is scheduled")
+            clock.now += 5 * 60 + 1
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
+            expect(launcher.requests.map(\.name) == ["Valid"], "only the valid task runs: \(launcher.requests.map(\.name))")
+            expect(history(scheduler, zeroCatchUp.id).isEmpty, "a zero catch-up limit does not record skips")
+            let listed = try TaskCLI.list(TaskCLI.Environment(store: store, now: { clock.now }, calendar: clock.calendar))
+            let entries = try JSONSerialization.jsonObject(with: Data(listed.utf8)) as! [[String: Any]]
+            let zeroEntry = entries.first { $0["id"] as? String == zeroTimeout.id }
+            expect((zeroEntry?["problems"] as? [String])?.contains { $0.contains("Timeout") } == true && zeroEntry?["nextRun"] == nil,
+                   "--list-tasks reports problems and no nextRun")
+
+            var fixed = scheduler.config
+            fixed.tasks[0].timeoutMinutes = 5
+            fixed.tasks[3].timeoutMinutes = 0
+            _ = try store.modify(now: { clock.now }) { $0 = fixed }
+            await scheduler.reloadFromDisk()
+            expect(scheduler.problems(zeroTimeout.id).isEmpty && !scheduler.problems(valid.id).isEmpty, "problems follow the file")
+            clock.now += 5 * 60
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
+            expect(launcher.requests.map(\.name) == ["Valid", "Zero timeout"], "a repaired task runs, a broken one stops")
+
+            // A claim waiting for the network whose definition becomes invalid on disk fails before launch.
+            let network = HeldNetwork(), waitLauncher = FakeLauncher(), waitStore = freshStore()
+            let waiting = TaskScheduler(store: waitStore, launcher: waitLauncher, network: network,
+                                        now: { clock.now }, calendar: { clock.calendar })
+            await waiting.start()
+            var online = task("Needs network", .interval(minutes: 60))
+            online.needsNetwork = true
+            try await waiting.add(online)
+            try await waiting.runNow(online.id)
+            try await waitFor("the run waits for the network") { await network.count == 1 }
+            _ = try waitStore.modify(now: { clock.now }) { $0.tasks[0].environment = ["DB_PASSWORD": "x"] }
+            await waiting.reloadFromDisk()
+            await network.allowFirst()
+            await waiting.waitUntilIdle()
+            let failure = history(waiting, online.id).last
+            expect(waitLauncher.requests.isEmpty && failure?.status == .launchFailed && failure?.summary?.contains("DB_PASSWORD") == true,
+                   "a definition invalidated before launch fails with its validation error")
+            print("PASS: loaded definitions share save validation; invalid timeouts and catch-up limits are reported, not run")
         }
 
         // 7. Crash during a run (process gone): recorded as interrupted, never repeated.

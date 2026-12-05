@@ -127,10 +127,12 @@ enum TaskCLI {
                 return Result(output: "OK" + appliesNote(environment), code: 0)
             case "--run-task":
                 guard let id = value else { throw Failure.usage("--run-task needs a task id.") }
-                guard case .loaded(let config) = store.loadConfig(),
+                guard case .loaded(let config) = store.loadConfig(readOnly: true),
                       let task = config.tasks.first(where: { $0.id == id }) else {
                     throw Failure.usage("No task with id \(id).")
                 }
+                let problems = task.configurationProblems
+                guard problems.isEmpty else { throw Failure.usage("Task cannot run until it is fixed:\n- " + problems.joined(separator: "\n- ")) }
                 guard environment.isAppRunning() else { throw Failure.usage("Processes is not running; open it first.") }
                 environment.notify(runNotification, request: RunRequest(task: task))
                 return Result(output: "Requested. Check the result with --list-tasks.", code: 0)
@@ -216,8 +218,10 @@ enum TaskCLI {
         }
     }
 
-    static func list(_ environment: Environment, loadState: (TaskStore) throws -> TaskStore.LoadedState = { try $0.loadState() }) throws -> String {
-        switch environment.store.loadConfig() {
+    /// Read-only: never creates directories, backups or any other file.
+    static func list(_ environment: Environment,
+                     loadState: (TaskStore) throws -> TaskStore.LoadedState = { try $0.loadState(readOnly: true) }) throws -> String {
+        switch environment.store.loadConfig(readOnly: true) {
         case .missing: return "[]"
         case .broken(let message, _): throw Failure.usage(message)
         case .loaded(let config):
@@ -232,6 +236,8 @@ enum TaskCLI {
                                 schedulerOnline: Bool = false) -> [String: Any] {
         var result: [String: Any] = ["id": task.id, "name": task.name, "enabled": task.enabled, "schedule": task.schedule.summary,
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
+        let problems = task.configurationProblems
+        if !problems.isEmpty { result["problems"] = problems }
         guard let snapshot else { return result }
         var state = snapshot.file.tasks[task.id]
         if state?.creationID != task.creationID { state = nil }
@@ -300,7 +306,8 @@ enum TaskCLI {
     They validate, lock and save the file. A running app reloads the changes asynchronously.
 
       --tasks-help                 this text
-      --list-tasks                 JSON: id, name, enabled, schedule, argv, folder, nextRun, lastRun, running
+      --list-tasks                 JSON: id, name, enabled, schedule, argv, folder, nextRun, lastRun, running,
+                                   problems (a task with problems is never run; fix it with --update-task)
       --add-task <file.json|->     add one task from a JSON object (- reads stdin); prints the saved task
       --update-task <file.json|->  change a task: give "id" plus only the fields to change
       --enable-task <id>           --disable-task <id>           --remove-task <id> (also deletes its logs)
@@ -331,9 +338,11 @@ enum TaskCLI {
     Rules:
       - With Processes closed, "running" is true only for a verified surviving process.
       - Runs as the current user. sudo/doas are refused. Do not put passwords or tokens in arguments or environment
-        (names containing TOKEN, SECRET, PASSWORD, API_KEY … are refused); let the command read them from Keychain or a file.
+        (names ending in TOKEN, PASSWORD, API_KEY, SECRET … and arguments like --token=… are refused; names ending in
+        _FILE, _DIR or _PATH are fine); let the command read secrets from Keychain or a protected file.
       - A missed run (sleep, shutdown, app closed) runs once when the app is back; overlapping runs are skipped.
-      - Exit code 0 = success. A final output line "STATUS: <text>" is shown as the run's summary.
+      - Exit code 0 = success. The last stdout line "STATUS: <text>" (or, without one, the last such stderr line)
+        is shown as the run's summary.
       - Logs: ~/Library/Application Support/Processes/Logs/ (a separate directory per task, one file per run, 5 MB cap, newest 50 kept).
       - Before adding, show the user the exact argv and folder from the command's output, and ask before enabling
         anything destructive. After --add-task, check `--list-tasks` for nextRun.
