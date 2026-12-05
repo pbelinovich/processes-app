@@ -533,6 +533,31 @@ enum TaskCLIChecks {
         guard case .broken(let nulMessage, _) = store.loadConfig() else { fatalError("NUL persisted path accepted") }
         expect(nulMessage.contains("NUL"), "embedded NULs in persisted definitions are rejected")
 
+        // TASK-R6-7: read-only commands never write backups or any other file.
+        do {
+            func files() -> [String: Data] {
+                let names = (try? FileManager.default.subpathsOfDirectory(atPath: store.directory.path)) ?? []
+                var result: [String: Data] = [:]
+                for name in names { result[name] = (try? Data(contentsOf: store.directory.appendingPathComponent(name))) ?? Data() }
+                return result
+            }
+            let goodConfig = try TaskStore.encoder.encode(TaskConfig(tasks: [saved]))
+            try store.write(goodConfig, to: store.configURL)
+            let goodState = try? Data(contentsOf: store.stateURL)
+            try store.write(Data(#"{"version":1,"tasks":{"x":{"anchor":"bad"}}}"#.utf8), to: store.stateURL)
+            var before = files()
+            let listedDamagedState = cli("--list-tasks")
+            expect(listedDamagedState.code == 0 && files() == before,
+                   "--list-tasks with damaged state.json writes nothing: \(listedDamagedState) \(Set(files().keys).symmetricDifference(before.keys))")
+            try store.write(Data("{read-only damage".utf8), to: store.configURL)
+            before = files()
+            expect(cli("--list-tasks").code == 1 && files() == before, "--list-tasks with damaged tasks.json writes no backup")
+            expect(cli("--run-task", saved.id).code == 1 && files() == before, "--run-task with damaged tasks.json writes no backup")
+            try store.write(goodConfig, to: store.configURL)
+            if let goodState { try store.write(goodState, to: store.stateURL) } else { unlink(store.stateURL.path) }
+            print("PASS: read-only task commands leave the support directory untouched")
+        }
+
         // A damaged file is never overwritten by the command line.
         try store.write(Data("{broken".utf8), to: store.configURL)
         let refused = cli("--add-task", "-", stdin: #"{"name":"x","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}}}"#)

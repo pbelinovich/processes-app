@@ -127,7 +127,7 @@ enum TaskCLI {
                 return Result(output: "OK" + appliesNote(environment), code: 0)
             case "--run-task":
                 guard let id = value else { throw Failure.usage("--run-task needs a task id.") }
-                guard case .loaded(let config) = store.loadConfig(),
+                guard case .loaded(let config) = store.loadConfig(readOnly: true),
                       let task = config.tasks.first(where: { $0.id == id }) else {
                     throw Failure.usage("No task with id \(id).")
                 }
@@ -218,8 +218,10 @@ enum TaskCLI {
         }
     }
 
-    static func list(_ environment: Environment, loadState: (TaskStore) throws -> TaskStore.LoadedState = { try $0.loadState() }) throws -> String {
-        switch environment.store.loadConfig() {
+    /// Read-only: never creates directories, backups or any other file.
+    static func list(_ environment: Environment,
+                     loadState: (TaskStore) throws -> TaskStore.LoadedState = { try $0.loadState(readOnly: true) }) throws -> String {
+        switch environment.store.loadConfig(readOnly: true) {
         case .missing: return "[]"
         case .broken(let message, _): throw Failure.usage(message)
         case .loaded(let config):

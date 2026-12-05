@@ -109,7 +109,8 @@ struct TaskStore: Sendable {
         case broken(message: String, backup: String?)
     }
 
-    func loadConfig() -> LoadResult {
+    /// `readOnly` callers (the CLI's list and run requests) never write a backup copy.
+    func loadConfig(readOnly: Bool = false) -> LoadResult {
         let data: Data
         do {
             guard let snapshot = try read(configURL) else { return .missing }
@@ -120,7 +121,7 @@ struct TaskStore: Sendable {
         do {
             return .loaded(try decodeConfig(data))
         } catch {
-            return .broken(message: "tasks.json is damaged: \(Self.describe(error))", backup: backup(data, of: configURL))
+            return .broken(message: "tasks.json is damaged: \(Self.describe(error))", backup: readOnly ? nil : backup(data, of: configURL))
         }
     }
 
@@ -167,7 +168,8 @@ struct TaskStore: Sendable {
     }
 
     /// Valid runtimes and individual runs survive damage elsewhere in the snapshot.
-    func loadState(now: Date = Date()) throws -> LoadedState {
+    /// `readOnly` recovers in memory without writing the verified copy the scheduler requires.
+    func loadState(now: Date = Date(), readOnly: Bool = false) throws -> LoadedState {
         let data: Data
         do {
             guard let snapshot = try read(stateURL) else { return LoadedState(file: TaskStateFile()) }
@@ -178,8 +180,14 @@ struct TaskStore: Sendable {
         if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1,
            state.tasks.values.allSatisfy(\.hasValidValues) { return LoadedState(file: state) }
 
-        guard let copy = backup(data, of: stateURL) else {
-            throw Failure.unreadableState("the damaged snapshot could not be backed up and verified")
+        let copy: String?
+        if readOnly {
+            copy = nil
+        } else {
+            guard let verified = backup(data, of: stateURL) else {
+                throw Failure.unreadableState("the damaged snapshot could not be backed up and verified")
+            }
+            copy = verified
         }
         if let envelope = try? Self.decoder.decode(StateVersion.self, from: data), envelope.version != 1 {
             throw Failure.unreadableState("unsupported version \(envelope.version)")
@@ -189,10 +197,10 @@ struct TaskStore: Sendable {
             let tasks = recovered.tasks.compactMapValues { $0.value?.runtime(fallbackAnchor: anchor) }
             let affected = recovered.tasks.filter { $0.value.value?.needsSafeAnchor != false }
             return LoadedState(file: TaskStateFile(tasks: tasks),
-                               warning: "state.json was damaged. Invalid records were repaired or set aside in \(copy).",
+                               warning: "state.json was damaged. Invalid records were " + (copy.map { "repaired or set aside in \($0)." } ?? "skipped."),
                                recovery: .records(Set(affected.keys)))
         }
-        return LoadedState(file: TaskStateFile(), warning: "state.json was damaged and was reset. A copy is at \(copy).",
+        return LoadedState(file: TaskStateFile(), warning: copy.map { "state.json was damaged and was reset. A copy is at \($0)." } ?? "state.json is damaged.",
                            recovery: .wholeFile)
     }
 
