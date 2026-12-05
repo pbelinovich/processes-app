@@ -1,20 +1,12 @@
 #!/bin/zsh
+# Runs the Swift Testing suite offscreen. Extra arguments go to `swift test`, e.g. `./scripts/test.sh --filter TaskRetryChecks`.
 set -euo pipefail
 cd "${0:A:h:h}"
-TEST_DIR=$(mktemp -d)
-trap 'rm -rf "$TEST_DIR"' EXIT
-CORE=(Sources/ProcessesMenu/Model.swift Sources/ProcessesMenu/ProcessService.swift Sources/ProcessesMenu/Attribution.swift Sources/ProcessesMenu/SleepControl.swift
-      Sources/ProcessesMenu/Task*.swift)
-UI=(${(f)"$(ls Sources/ProcessesMenu/*.swift | grep -v -e '/Model.swift$' -e '/ProcessService.swift$' -e '/Attribution.swift$' -e '/SleepControl.swift$' -e '/Task[A-Za-z]*\.swift$')"})
-# Data-layer checks: every Tests/*Checks.swift except UI ones (UI checks are named *UIChecks.swift or RefreshChecks.swift).
-for check in Tests/*Checks.swift(N); do
-  case "$check" in *UIChecks.swift|*RefreshChecks.swift) continue;; esac
-  name=${check:t:r}
-  swiftc $CORE "$check" -o "$TEST_DIR/$name"
-  "$TEST_DIR/$name"
-done
-for check in Tests/RefreshChecks.swift(N) Tests/*UIChecks.swift(N); do
-  name=${check:t:r}
-  swiftc -D PROCESS_UI_CHECKS $CORE $UI "$check" -o "$TEST_DIR/$name"
-  "$TEST_DIR/$name"
-done
+FLAGS=()
+# Command Line Tools ship Swift Testing outside the default search paths of the native build system.
+FRAMEWORKS="$(xcode-select -p)/Library/Developer/Frameworks"
+if [[ -d "$FRAMEWORKS/Testing.framework" ]]; then
+  FLAGS=(-Xswiftc -F -Xswiftc "$FRAMEWORKS" -Xlinker -rpath -Xlinker "$FRAMEWORKS")
+fi
+# Serial: some checks change process-wide state (file size limit, cursor, main-actor timing).
+swift test --build-system native --disable-xctest --no-parallel $FLAGS "$@"
