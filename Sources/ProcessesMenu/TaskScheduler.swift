@@ -519,11 +519,10 @@ private final class TaskEngine: @unchecked Sendable {
                     continue
                 }
             }
-            taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger,
-                                       startedAt: current.startedAt ?? current.claimedAt,
-                                       duration: 0, status: .interrupted,
-                                       summary: "The app stopped during this run; its outcome is unknown.", logPath: current.logPath))
-            taskState.current = nil
+            taskState.finishCurrent {
+                $0.record(.interrupted, startedAt: $0.startedAt ?? $0.claimedAt,
+                          summary: "The app stopped during this run; its outcome is unknown.", logPath: $0.logPath)
+            }
             state.tasks[task.id] = taskState
         }
     }
@@ -932,11 +931,8 @@ private final class TaskEngine: @unchecked Sendable {
     }
 
     private func recordLaunchFailure(_ id: String, in snapshot: TaskRuntimeState, at date: Date, message: String, logPath: String? = nil) {
-        guard let current = snapshot.current else { return }
         var taskState = snapshot
-        taskState.current = nil
-        taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: date, duration: 0,
-                                   status: .launchFailed, summary: message, logPath: logPath))
+        guard taskState.finishCurrent({ $0.record(.launchFailed, startedAt: date, summary: message, logPath: logPath) }) else { return }
         state.tasks[id] = taskState
     }
 
@@ -982,11 +978,10 @@ private final class TaskEngine: @unchecked Sendable {
            case .skip(let slot, let reason) = ScheduleRules.decide(task, state: taskState, now: endedAt, calendar: calendar()) {
             recordSkip(in: &taskState, slot: slot, at: endedAt, reason: reason)
         }
-        taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: startedAt,
-                                   duration: min(RunRecord.maxDuration, max(0, endedAt.timeIntervalSince(startedAt))), status: outcome.status,
-                                   exitCode: outcome.exitCode, signal: outcome.signal, summary: outcome.summary,
-                                   logPath: current.logPath))
-        taskState.current = nil
+        taskState.finishCurrent {
+            $0.record(outcome.status, startedAt: startedAt, duration: endedAt.timeIntervalSince(startedAt),
+                      exitCode: outcome.exitCode, signal: outcome.signal, summary: outcome.summary, logPath: $0.logPath)
+        }
         state.tasks[id] = taskState
         return true
     }
@@ -1223,10 +1218,9 @@ private final class TaskEngine: @unchecked Sendable {
 
     private func cancelPending(_ id: String, reason: String) {
         clearPending(id)
-        guard var taskState = state.tasks[id], let current = taskState.current else { return }
-        taskState.append(RunRecord(id: current.runID, slot: current.slot, trigger: current.trigger, startedAt: now(),
-                                   duration: 0, status: .stopped, summary: reason))
-        taskState.current = nil
+        guard var taskState = state.tasks[id] else { return }
+        let date = now()
+        guard taskState.finishCurrent({ $0.record(.stopped, startedAt: date, summary: reason, logPath: nil) }) else { return }
         state.tasks[id] = taskState
     }
 

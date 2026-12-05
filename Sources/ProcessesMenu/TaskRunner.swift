@@ -83,6 +83,34 @@ enum TaskTimeout {
     }
 }
 
+/// The single place a run's outcome is published to every `waitForExit()` caller, early or late.
+final class RunOutcomeLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outcome: RunOutcome?
+    private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
+
+    /// The first outcome wins; later calls are ignored.
+    func resolve(_ value: RunOutcome) {
+        let ready = lock.withLock { () -> [CheckedContinuation<RunOutcome, Never>] in
+            guard outcome == nil else { return [] }
+            outcome = value
+            defer { waiters = [] }
+            return waiters
+        }
+        ready.forEach { $0.resume(returning: value) }
+    }
+
+    func wait() async -> RunOutcome {
+        await withCheckedContinuation { continuation in
+            let resolved = lock.withLock { () -> RunOutcome? in
+                if outcome == nil { waiters.append(continuation) }
+                return outcome
+            }
+            if let resolved { continuation.resume(returning: resolved) }
+        }
+    }
+}
+
 struct LaunchFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -268,8 +296,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     private var exitTime: Date?
     /// While false the leader is at most a zombie, so its PID (and group ID) cannot be reused.
     private var reaped = false
-    private var outcome: RunOutcome?
-    private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
+    private let outcome = RunOutcomeLatch()
     private var stopping = false
     private var escalated = false
     private var resumedAt: Date?
@@ -511,12 +538,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
                  + detail)
         log.close()
         result.summary = log.summary(addingFailureTo: log.statusLine)
-        lock.lock()
-        outcome = result
-        let pending = waiters
-        waiters = []
-        lock.unlock()
-        pending.forEach { $0.resume(returning: result) }
+        outcome.resolve(result)
     }
 
     func tail(_ count: Int) -> [String] { log.tail(count) }
@@ -579,14 +601,7 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
         log.note(reason == .timedOut ? "timeout reached; stopping the process group" : "stop requested; stopping the process group")
     }
 
-    func waitForExit() async -> RunOutcome {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if let outcome { lock.unlock(); continuation.resume(returning: outcome); return }
-            waiters.append(continuation)
-            lock.unlock()
-        }
-    }
+    func waitForExit() async -> RunOutcome { await outcome.wait() }
 
     static func quoted(_ argument: String) -> String {
         guard argument.isEmpty || argument.contains(where: { $0.isWhitespace || "\"'\\$`;&|<>()*?[]{}#~!".contains($0) }) else { return argument }
@@ -607,8 +622,7 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
     private var stopOutcome: RunOutcome?
     private var exitTime: Date?
     private var finalizing = false
-    private var outcome: RunOutcome?
-    private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
+    private let outcome = RunOutcomeLatch()
     private var source: DispatchSourceProcess?
     private var poll: DispatchSourceTimer?
     private let log: TaskLogWriter?
@@ -671,13 +685,7 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         log?.footer("finished \(TaskLogWriter.timestamp()): \(result.status.rawValue) (exit code unknown)")
         log?.close()
         result.summary = log?.summary(addingFailureTo: result.summary) ?? result.summary
-        let pending = lock.withLock {
-            outcome = result
-            let pending = waiters
-            waiters = []
-            return pending
-        }
-        pending.forEach { $0.resume(returning: result) }
+        outcome.resolve(result)
     }
 
     func tail(_ count: Int) -> [String] {
@@ -905,12 +913,5 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         return pids.prefix(bytes / elementSize).filter { $0 > 1 }
     }
 
-    func waitForExit() async -> RunOutcome {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if let outcome { lock.unlock(); continuation.resume(returning: outcome); return }
-            waiters.append(continuation)
-            lock.unlock()
-        }
-    }
+    func waitForExit() async -> RunOutcome { await outcome.wait() }
 }

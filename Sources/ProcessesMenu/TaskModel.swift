@@ -476,6 +476,16 @@ struct CurrentRun: Codable, Equatable, Sendable {
 }
 
 extension CurrentRun {
+    /// The history entry that closes this claim.
+    func record(_ status: RunStatus, startedAt: Date, duration: TimeInterval = 0, exitCode: Int32? = nil, signal: Int32? = nil,
+                summary: String?, logPath: String?) -> RunRecord {
+        RunRecord(id: runID, slot: slot, trigger: trigger, startedAt: startedAt,
+                  duration: min(RunRecord.maxDuration, max(0, duration)), status: status,
+                  exitCode: exitCode, signal: signal, summary: summary, logPath: logPath)
+    }
+}
+
+extension CurrentRun {
     private enum CodingKeys: String, CodingKey {
         case runID, slot, trigger, claimedAt, startedAt, pid, pidStartSeconds, pidStartMicroseconds, logPath, launchTimeoutMinutes
     }
@@ -521,6 +531,15 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
     mutating func append(_ record: RunRecord) {
         history.append(record)
         if history.count > Self.historyLimit { history.removeFirst(history.count - Self.historyLimit) }
+    }
+
+    /// Ends the current claim with the record built from it. Returns false if there was no claim.
+    @discardableResult
+    mutating func finishCurrent(_ record: (CurrentRun) -> RunRecord) -> Bool {
+        guard let current else { return false }
+        append(record(current))
+        self.current = nil
+        return true
     }
 
     /// The last attempt that actually tried to run (skips do not hide an earlier failure).
