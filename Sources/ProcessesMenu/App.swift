@@ -3,7 +3,6 @@ import IOKit.ps
 import OSLog
 import ServiceManagement
 
-#if !PROCESS_UI_CHECKS
 @main
 enum ProcessesMenuApp {
     static func main() {
@@ -41,7 +40,6 @@ enum ProcessesMenuApp {
         withExtendedLifetime(delegate) {}
     }
 }
-#endif
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
