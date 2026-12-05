@@ -358,10 +358,11 @@ private final class TaskEngine: @unchecked Sendable {
     private var pending: [String: PendingLaunch] = [:]
     private var ready: [ReadyLaunch] = []
     private var launchPumpScheduled = false
-    private var inFlightLaunches = 0
+    /// Run IDs holding one of the `launchLimit` preparation workers. Taken in `startPreparation`,
+    /// returned only by `releaseSlot`, even after the task's pending entry is gone.
+    private var preparationSlots: Set<String> = []
     private var prepared: [PreparedLaunch] = []
     private var completions: [Completion] = []
-    private var waitingForNetwork: Set<String> = []
     private var started = false
     private var configWatcher: DispatchSourceFileSystemObject?
     private var configStamp: TaskStore.ConfigStamp?
@@ -416,7 +417,14 @@ private final class TaskEngine: @unchecked Sendable {
         return result
     }
 
-    var hasLaunchWork: Bool { inFlightLaunches > 0 }
+    var hasLaunchWork: Bool { !preparationSlots.isEmpty }
+
+    private var waitingForNetwork: Set<String> {
+        Set(pending.compactMap { id, launch in
+            if case .waitingForNetwork = launch.phase { return id }
+            return nil
+        })
+    }
 
     // MARK: Lifecycle
 
@@ -583,11 +591,23 @@ private final class TaskEngine: @unchecked Sendable {
         taskState.recordSkip(id: shortID(), slot: slot, at: date, reason: reason, overlap: taskState.current != nil)
     }
 
+    /// Where a claimed run is between its durable claim and `running`. Exactly one phase per pending task.
+    private enum LaunchPhase: Equatable {
+        /// Queued in `ready` for the launch pump.
+        case claimed
+        /// A network probe identified by its wait ID is outstanding.
+        case waitingForNetwork(UUID)
+        /// Holds a preparation slot; the suspended child may exist on a worker thread.
+        case preparing
+        /// The PID is durable; resume waits for the config lock.
+        case staged
+    }
+
     private struct PendingLaunch {
         let runPreview: TaskRunPreview?
         let cancellation = TaskWorkCancellation()
+        var phase = LaunchPhase.claimed
         var networkWait: Task<Void, Never>?
-        var networkWaitID: UUID?
     }
 
     private struct ReadyLaunch: Sendable {
@@ -672,11 +692,11 @@ private final class TaskEngine: @unchecked Sendable {
                 continue
             }
             if task.needsNetwork, launch.networkAvailable == nil {
-                if pending[launch.id]?.networkWaitID == nil {
+                if case .waitingForNetwork = pending[launch.id]?.phase {} else {
                     startNetworkWait(launch)
                     changedNetworkStatus = true
                 }
-            } else if inFlightLaunches < launchLimit, let cancellation = pending[launch.id]?.cancellation {
+            } else if preparationSlots.count < launchLimit, let cancellation = pending[launch.id]?.cancellation {
                 cancelNetworkWait(launch.id)
                 startPreparation(launch, task: task, cancellation: cancellation)
             } else {
@@ -688,15 +708,14 @@ private final class TaskEngine: @unchecked Sendable {
 
     private func startNetworkWait(_ launch: ReadyLaunch) {
         let waitID = UUID()
-        waitingForNetwork.insert(launch.id)
-        pending[launch.id]?.networkWaitID = waitID
+        pending[launch.id]?.phase = .waitingForNetwork(waitID)
         pending[launch.id]?.networkWait = Task { [weak self, network, networkTimeout] in
             let online = await network.waitForNetwork(timeout: networkTimeout)
             guard !Task.isCancelled else { return }
             self?.enqueue { worker in
-                guard worker.isPending(launch), worker.pending[launch.id]?.networkWaitID == waitID else { return }
+                guard worker.isPending(launch), worker.pending[launch.id]?.phase == .waitingForNetwork(waitID) else { return }
                 worker.pending[launch.id]?.networkWait = nil
-                worker.waitingForNetwork.remove(launch.id)
+                worker.pending[launch.id]?.phase = .claimed
                 worker.queueLaunches([ReadyLaunch(id: launch.id, runID: launch.runID, networkAvailable: online)])
                 worker.notify()
             }
@@ -706,18 +725,19 @@ private final class TaskEngine: @unchecked Sendable {
     private func cancelNetworkWait(_ id: String) {
         pending[id]?.networkWait?.cancel()
         pending[id]?.networkWait = nil
-        pending[id]?.networkWaitID = nil
-        waitingForNetwork.remove(id)
+        if case .waitingForNetwork = pending[id]?.phase { pending[id]?.phase = .claimed }
     }
 
     private func startPreparation(_ launch: ReadyLaunch, task: TaskDefinition, cancellation: TaskWorkCancellation) {
-        inFlightLaunches += 1
+        precondition(preparationSlots.count < launchLimit && preparationSlots.insert(launch.runID).inserted,
+                     "a run holds at most one preparation slot")
+        pending[launch.id]?.phase = .preparing
         let approvedArgv = pending[launch.id]?.runPreview?.argv
         launchQueue.async { [weak self, store, launcher, now, networkTimeout] in
             let item = Self.prepareLaunch(launch, task: task, approvedArgv: approvedArgv, cancellation: cancellation, store: store,
                                           launcher: launcher, now: now, networkTimeout: networkTimeout)
             if let self {
-                self.enqueue { $0.receivePreparation(item) }
+                self.enqueue { $0.receivePreparation(item, for: launch) }
             } else if let item {
                 Self.discard(item, keepLog: false)
             }
@@ -748,8 +768,8 @@ private final class TaskEngine: @unchecked Sendable {
                               failureLogPath: failureLogPath, result: result)
     }
 
-    private func receivePreparation(_ item: PreparedLaunch?) {
-        guard let item else { finishPreparation(); return }
+    private func receivePreparation(_ item: PreparedLaunch?, for launch: ReadyLaunch) {
+        guard let item else { releaseSlot(launch.runID); return }
         let needsFlush = prepared.isEmpty
         prepared.append(item)
         if needsFlush {
@@ -762,8 +782,9 @@ private final class TaskEngine: @unchecked Sendable {
         }
     }
 
-    private func finishPreparation() {
-        inFlightLaunches -= 1
+    /// The only place a preparation slot is returned.
+    private func releaseSlot(_ runID: String) {
+        precondition(preparationSlots.remove(runID) != nil, "released a preparation slot that was not held")
         scheduleLaunchPump()
     }
 
@@ -776,10 +797,11 @@ private final class TaskEngine: @unchecked Sendable {
         launchQueue.async { [weak self] in
             Self.discard(item, keepLog: keepLog)
             self?.enqueue { worker in
-                worker.finishPreparation()
+                worker.releaseSlot(item.ready.runID)
                 if retry, worker.isPending(item.ready), let task = worker.config.tasks.first(where: { $0.id == item.task.id }) {
                     var launch = item.ready
                     if task.needsNetwork != item.task.needsNetwork { launch.networkAvailable = nil }
+                    worker.pending[launch.id]?.phase = .claimed
                     worker.queueLaunches([launch])
                 }
             }
@@ -803,6 +825,7 @@ private final class TaskEngine: @unchecked Sendable {
             switch item.result {
             case .success(let handle):
                 staged.append(StagedLaunch(item: item, handle: handle))
+                pending[id]?.phase = .staged
                 var withPID = runtime
                 withPID.current?.pid = handle.pid
                 withPID.current?.pidStartSeconds = handle.pidStartSeconds
@@ -815,7 +838,7 @@ private final class TaskEngine: @unchecked Sendable {
                 recordLaunchFailure(id, in: runtime, at: item.preparedAt, message: error.localizedDescription,
                                     logPath: item.failureLogPath)
                 failed.append(item.task)
-                finishPreparation()
+                releaseSlot(item.ready.runID)
             }
         }
         guard !staged.isEmpty || !failed.isEmpty else { return }
@@ -886,7 +909,7 @@ private final class TaskEngine: @unchecked Sendable {
                 clearPending(id)
                 running[id] = launch.handle
                 watch(id, runID: item.ready.runID, handle: launch.handle)
-                finishPreparation()
+                releaseSlot(item.ready.runID)
                 released.append(item)
             } else if let gateFailure {
                 failBeforeRelease(launch, message: gateFailure)
@@ -927,7 +950,6 @@ private final class TaskEngine: @unchecked Sendable {
             removed.networkWait?.cancel()
             ready.removeAll { $0.id == id }
         }
-        waitingForNetwork.remove(id)
     }
 
     private func recordLaunchFailure(_ id: String, in snapshot: TaskRuntimeState, at date: Date, message: String, logPath: String? = nil) {
@@ -1160,7 +1182,7 @@ private final class TaskEngine: @unchecked Sendable {
                     continue
                 }
             }
-            if !task.needsNetwork, pending[task.id]?.networkWaitID != nil {
+            if !task.needsNetwork, case .waitingForNetwork = pending[task.id]?.phase {
                 cancelNetworkWait(task.id)
                 ready.removeAll { $0.id == task.id }
                 queueLaunches([ReadyLaunch(id: task.id, runID: current.runID)])
