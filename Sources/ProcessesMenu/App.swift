@@ -58,6 +58,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var quickMenuTask: Task<Void, Never>?
     private var powerSourceNotification: CFRunLoopSource?
     private let quickLoginItem = NSMenuItem(title: "Open at Login", action: nil, keyEquivalent: "")
+    private let quickNotifyItem = NSMenuItem(title: "Notify about failed tasks", action: nil, keyEquivalent: "")
+    /// Fixed items at the top of the right-click menu; the rest is rebuilt each time it opens.
+    private let quickMenuFixedItems = 3
+    private var notifier: SystemTaskNotifier?
+    private var notificationMonitor: TaskNotificationMonitor?
     private let scheduler: TaskScheduler
     private var taskTimer: DispatchSourceTimer?
     private var failedTasks: [String] = []
@@ -70,6 +75,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     init(store: TaskStore = .standard) {
         scheduler = TaskScheduler(store: store)
         super.init()
+        // Registered early so a click on a notification that launched the app is delivered.
+        notifier = SystemTaskNotifier { [weak self] taskID in self?.showTask(taskID) }
+        notificationMonitor = notifier.map { TaskNotificationMonitor(notifier: $0) }
     }
 
     struct ButtonState: Equatable {
@@ -150,6 +158,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         quickLoginItem.target = self
         quickLoginItem.action = #selector(toggleLoginItem)
         quickMenu.addItem(quickLoginItem)
+        quickNotifyItem.target = self
+        quickNotifyItem.action = #selector(toggleTaskNotifications)
+        quickMenu.addItem(quickNotifyItem)
         // Handle left clicks on mouse-down and own dismissal, so closing the
         // popover cannot turn the same click into another open on mouse-up.
         popover.behavior = .applicationDefined
@@ -214,6 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             controller.tasksDidChange()
             let failed = scheduler.failedTaskNames
             if failed != failedTasks { failedTasks = failed; updateButton() }
+            notificationMonitor?.update(from: scheduler)
         }
         // Wall-clock timers already fire after sleep; these cover wake, clock and time zone changes explicitly.
         let workspace = NSWorkspace.shared.notificationCenter
@@ -278,6 +290,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         timer.setEventHandler { [weak self] in Task { @MainActor in await self?.scheduler.evaluate() } }
         timer.resume()
         taskTimer = timer
+    }
+
+    @objc private func toggleTaskNotifications() {
+        let enabled = !TaskNotificationSetting.isEnabled()
+        TaskNotificationSetting.set(enabled)
+        quickNotifyItem.state = enabled ? .on : .off
+    }
+
+    /// Opens the popover on the Tasks tab with this task expanded (nil: just the tab), e.g. from a notification.
+    private func showTask(_ taskID: String?) {
+        guard let button = item?.button else { return }
+        if !popover.isShown {
+            NSApp.activate(ignoringOtherApps: true)
+            popover.contentSize = ProcessListController.panelSize
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            controller.startUpdating()
+        }
+        controller.showTask(taskID)
     }
 
     @objc private func toggleLoginItem() {
@@ -359,7 +389,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard let button = item.button else { return }
             quickSleepItem.isEnabled = controller.preventSleep.isEnabled
             quickLoginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-            while quickMenu.items.count > 2 { quickMenu.removeItem(at: 2) }
+            quickNotifyItem.state = TaskNotificationSetting.isEnabled() ? .on : .off
+            while quickMenu.items.count > quickMenuFixedItems { quickMenu.removeItem(at: quickMenuFixedItems) }
             quickMenu.addItem(.separator())
             let version = ProcessInfo.processInfo.operatingSystemVersion
             let heading = NSMenuItem(title: "macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", action: nil, keyEquivalent: "")

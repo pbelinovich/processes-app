@@ -1157,6 +1157,20 @@ extension ProcessListController {
         rebuildRows()
     }
 
+    /// Shows the Tasks tab with this task expanded and scrolled into view (nil: the tab only).
+    func showTask(_ id: String?) {
+        _ = view
+        if let id, scheduler?.tasks.contains(where: { $0.id == id }) == true {
+            expandedTask = id
+            fullTaskHistory = false
+            if !search.stringValue.isEmpty { search.stringValue = ""; searchDisclosure = [:]; searchOtherExpanded = nil }
+        }
+        selectTab(Self.tasksTab)
+        if let id, let row = rows.firstIndex(where: { if case .task(let model, _) = $0 { model.task.id == id } else { false } }) {
+            table.scrollRowToVisible(row)
+        }
+    }
+
     func toggleTask(_ id: String) {
         expandedTask = expandedTask == id ? nil : id
         fullTaskHistory = false

@@ -38,6 +38,8 @@ struct TaskSchedulerSnapshot: Sendable {
     var waitingForNetwork: Set<String> = []
     /// Loaded definitions that fail validation: shown, never scheduled or started.
     var taskProblems: [String: [String]] = [:]
+    /// Runs closed as Interrupted when state was activated after the previous app instance stopped.
+    var recoveredRunIDs: Set<String> = []
 }
 
 @MainActor
@@ -127,7 +129,19 @@ final class TaskScheduler {
     func runFromCLI(_ request: TaskCLI.RunRequest) async throws {
         try await submitAction(.run(request.id, .generation(request.creationID)))
     }
-    func stop(_ task: TaskDefinition, runID: String?) async throws { try await perform(.stop(task, runID)) }
+    func stop(_ task: TaskDefinition, runID: String?) async throws {
+        if let runID { noteStopRequest(runID) }
+        try await perform(.stop(task, runID))
+    }
+
+    /// Runs the person asked to stop: their outcome (Stopped by you, or Interrupted for an adopted run) is not a failure to report.
+    private var stopRequests: [String] = []
+    private func noteStopRequest(_ runID: String) {
+        stopRequests.append(runID)
+        if stopRequests.count > 64 { stopRequests.removeFirst(stopRequests.count - 64) }
+    }
+    func wasStoppedByUser(_ runID: String) -> Bool { stopRequests.contains(runID) }
+    var recoveredRunIDs: Set<String> { snapshot.recoveredRunIDs }
 
     func stop(_ id: String) async throws {
         guard let task = tasks.first(where: { $0.id == id }) else { throw EditError.unknownTask }

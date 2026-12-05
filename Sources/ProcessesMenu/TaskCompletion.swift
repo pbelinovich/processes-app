@@ -7,6 +7,7 @@ import Foundation
 extension TaskEngine {
     /// Watches verified survivors and accounts for ambiguous claims without signalling a process or replaying a slot.
     func recover() {
+        recoveredRunIDs = []
         for task in config.tasks {
             guard var taskState = state.tasks[task.id], let current = taskState.current else { continue }
             let logURL = current.logPath.map { URL(fileURLWithPath: $0) }
@@ -31,6 +32,7 @@ extension TaskEngine {
                     continue
                 }
             }
+            recoveredRunIDs.insert(current.runID)
             taskState.finishCurrent {
                 $0.record(.interrupted, startedAt: $0.startedAt ?? $0.claimedAt,
                           summary: "The app stopped during this run; its outcome is unknown.", logPath: $0.logPath)
