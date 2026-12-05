@@ -151,7 +151,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var taskLogPreviews: [String: CachedTaskLog] = [:]
     private var taskLogRead: (lookup: TaskLogLookup, work: Task<Void, Never>)?
     private let status = NSTextField(labelWithString: "Loading…")
-    private let scroll = NSScrollView()
+    private let scroll = OverlayScrollView()
     let systemSummary = SystemSummaryView()
     private let sampleSystem: @Sendable () async -> SystemInformation
     private var inFlightSystemSample: Task<SystemInformation, Never>?
@@ -1018,6 +1018,15 @@ func uiProcessCount(_ count: Int) -> String {
     "\(count) " + (count == 1 ? "process" : "processes")
 }
 
+/// Overlay scrollers draw over the content, so rows (switches, "Add task…") keep the same
+/// trailing inset whether or not the list scrolls, even with "Show scroll bars: Always".
+final class OverlayScrollView: NSScrollView {
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set { super.scrollerStyle = .overlay }
+    }
+}
+
 // MARK: Background tasks tab
 
 extension ProcessListController {
@@ -1238,7 +1247,24 @@ extension ProcessListController {
             self?.expandedTask = value.id
             self?.rebuildRows()
         }
+        editor.onRunAfterSave = { [weak self] value, argv in self?.runSavedTask(value, argv: argv) }
         editorWindow.show(editor, beforeShowing: onOpenWindow)
+    }
+
+    /// "Save and Run": runs the argv the editor showed, through the same generation- and
+    /// input-checked path as Run now. A concurrent change to the saved task refuses the run.
+    func runSavedTask(_ value: TaskDefinition, argv: [String]) {
+        guard let scheduler else { return }
+        guard let saved = scheduler.tasks.first(where: { $0.id == value.id }),
+              TaskRunPreview(task: value, argv: argv).matchesExecutionInputs(of: saved) else {
+            statusMessage = TaskScheduler.EditError.runPreviewChanged.localizedDescription
+            rebuildRows()
+            return
+        }
+        performTaskAction { [weak self] scheduler in
+            try await scheduler.runNow(TaskRunPreview(task: saved, argv: argv))
+            self?.statusMessage = nil
+        }
     }
 
     private func confirmDelete(_ task: TaskDefinition) {

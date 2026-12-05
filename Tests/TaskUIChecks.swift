@@ -320,6 +320,78 @@ enum TaskUIChecks {
     }
 
     @MainActor
+    private static func checkSaveAndRun(in directory: URL) async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let launcher = RecordingRunLauncher()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let scheduler = TaskScheduler(store: TaskStore(directory: directory), launcher: launcher, network: FixtureNetwork(), now: { now })
+        await scheduler.start()
+        let list = ProcessListController()
+        list.scheduler = scheduler
+        list.selectTab(ProcessListController.tasksTab)
+        list.showCachedRows()
+        defer { list.stopUpdating() }
+
+        let editor = TaskEditorController(task: nil, defaultFolder: directory.path)
+        _ = editor.view
+        var closed = false
+        editor.onClose = { closed = true }
+        editor.onSave = { value, original in
+            if let original { try await scheduler.update(value, original: original) } else { try await scheduler.add(value) }
+        }
+        editor.onRunAfterSave = { list.runSavedTask($0, argv: $1) }
+        editor.name.stringValue = "Save and run"
+        editor.executable.stringValue = "/bin/echo"
+        editor.arguments.string = "saved"
+        editor.changed()
+        precondition(editor.saveAndRunButton.isEnabled && editor.preview.string.contains("[1] saved"))
+        editor.saveAndRun()
+        try await waitUntil { closed && launcher.requests.count == 1 }
+        await scheduler.waitUntilIdle()
+        precondition(launcher.requests[0].argv == ["/bin/echo", "saved"] && scheduler.tasks.count == 1,
+                     "Save and Run adds the task, then runs the previewed argv once")
+
+        var changed = scheduler.tasks[0]
+        changed.arguments = ["not saved"]
+        list.runSavedTask(changed, argv: ["/bin/echo", "not saved"])
+        precondition(launcher.requests.count == 1 && list.view.subviews.compactMap { $0 as? NSTextField }
+            .contains { $0.stringValue == TaskScheduler.EditError.runPreviewChanged.localizedDescription },
+                     "Save and Run refuses an argv that differs from the saved task")
+        print("PASS: Save and Run saves first, then runs the shown command through the checked Run now path")
+    }
+
+    @MainActor
+    private static func checkFormatsAndTilde() async throws {
+        precondition(TaskFormat.duration(41) == "41 s" && TaskFormat.duration(65) == "1 min 05 s"
+                     && TaskFormat.duration(3720) == "1 h 02 min", "durations carry units")
+        precondition(TaskFormat.schedule(.interval(minutes: 1440)) == "Every 24 h" && TaskFormat.schedule(.interval(minutes: 2880)) == "Every 2 days"
+                     && TaskFormat.schedule(.daily(hour: 9, minute: 0)) == "Daily at 09:00", "interval schedules never read as daily")
+        let context = TaskRowModel.DateContext()
+        let date = Date()
+        precondition(TaskFormat.when(date, in: context) == TaskFormat.when(date, in: context))
+
+        let home = NSHomeDirectory()
+        let task = TaskDefinition(name: "Backup", executable: "/usr/bin/rsync", arguments: ["-a", "~/Pictures/", "/Volumes/B/"],
+                                  workingDirectory: "/tmp", schedule: .daily(hour: 9, minute: 0))
+        let editor = TaskEditorController(task: task)
+        _ = editor.view
+        try await waitUntil { editor.preview.string.contains("[0] /usr/bin/rsync") }
+        precondition(!editor.tildeWarning.isHiddenOrHasHiddenAncestor
+                     && editor.tildeWarning.stringValue == "~ is not expanded without a shell: rsync gets a literal ~/Pictures/."
+                     && editor.preview.string.contains("[2] ~/Pictures/"), "a literal ~ argument is warned about, and previewed as is: \(editor.tildeWarning.isHiddenOrHasHiddenAncestor) \(editor.tildeWarning.stringValue) \(editor.preview.string)")
+        editor.mode.selectedSegment = 1
+        editor.changed()
+        precondition(editor.tildeWarning.isHiddenOrHasHiddenAncestor, "shell mode expands ~ itself")
+        editor.mode.selectedSegment = 0
+        editor.changed()
+        editor.expandTilde.performClick(nil)
+        precondition(editor.current().arguments == ["-a", home + "/Pictures/", "/Volumes/B/"]
+                     && editor.tildeWarning.isHiddenOrHasHiddenAncestor
+                     && editor.preview.string.contains("[2] \(home)/Pictures/"), "Expand ~ rewrites only leading ~ and the preview follows")
+        print("PASS: durations and schedules carry units; a literal ~ argument is warned about and can be expanded")
+    }
+
+    @MainActor
     private static func checkCLIRunFeedback() {
         let list = ProcessListController(captureSnapshot: { _ in .empty },
             sampleSystem: { .init(cpuPercent: nil, memoryBytes: nil, freeDiskBytes: nil, uptime: 0) })
@@ -399,6 +471,7 @@ enum TaskUIChecks {
         try await checkPreviewResolution()
         try await checkLocalPreviewWithBlockedLookups()
         try await checkPendingSave()
+        try await checkFormatsAndTilde()
         let output = ProcessInfo.processInfo.environment["PROCESSES_SCREENSHOT_DIR"] ?? "/tmp/processes-ui-04"
         try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("processes-task-ui-\(UUID().uuidString)")
@@ -406,6 +479,7 @@ enum TaskUIChecks {
         try await checkLogRecovery(in: root.appendingPathComponent("log-recovery"))
         try await checkRunButtonExpectation(in: root.appendingPathComponent("clicked-run"))
         checkCLIRunFeedback()
+        try await checkSaveAndRun(in: root.appendingPathComponent("save-and-run"))
         try await checkTaskDateRefresh(in: root.appendingPathComponent("date-refresh"))
 
         func cache(_ view: NSView, name: String) throws {
@@ -454,6 +528,22 @@ enum TaskUIChecks {
                 precondition(cell.statusLabel.frame.maxX <= cell.toggle.frame.minX - 8 + 0.1 && cell.titleLabel.frame.maxX <= cell.statusLabel.frame.minX - 8 + 0.1,
                              "title, status and switch never overlap")
             }
+            // A long title stays on one line: next run first, schedule truncated with an ellipsis.
+            let backupCell = list.table.view(atColumn: 0, row: taskRow(list, "backup"), makeIfNecessary: true) as! TaskCell
+            backupCell.layoutSubtreeIfNeeded()
+            let title = backupCell.titleLabel
+            let style = title.attributedStringValue.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+            let shown = title.stringValue
+            let prefix = NSAttributedString(attributedString: title.attributedStringValue.attributedSubstring(
+                from: NSRange(location: 0, length: (shown as NSString).range(of: " · Mon").location)))
+            precondition(style?.lineBreakMode == .byTruncatingTail && title.cell?.wraps == false && title.maximumNumberOfLines == 1
+                         && shown.hasPrefix("Backup photos · next ") && shown.hasSuffix("Mon, Wed, Fri at 09:30")
+                         && title.attributedStringValue.size().width > title.frame.width
+                         && prefix.size().width < title.frame.width
+                         && title.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: title.frame.width, height: 1000)).height < 20,
+                         "the row title is one truncated line that keeps the next run visible: \(shown)")
+            precondition(backupCell.statusIcon.image != nil && backupCell.statusIcon.accessibilityLabel() == "Failed: exit 23",
+                         "status has a symbol and an accessibility label, not only a color")
             withExtendedLifetime(window) {}
             // A fresh controller: resizing an already laid-out offscreen window does not move the header.
             let (expanded, expandedWindow) = try await controller(dark: dark)
@@ -513,6 +603,13 @@ enum TaskUIChecks {
         let detailIndex = list.rows.firstIndex { if case .taskDetails = $0 { return true }; return false }!
         guard case .taskDetails(let syncModel, _) = list.rows[detailIndex] else { fatalError() }
         precondition(syncModel.tail.count == 5 && syncModel.canStop && syncModel.hasLiveOutput, "live output tail for a running task")
+        precondition(TaskDetailsCell.fieldValues(syncModel).contains { $0.title == "Shell" && !$0.value.contains("(via zsh)") && $0.value.hasPrefix("/bin/zsh -c") },
+                     "shell commands show the argv once")
+        let errorLine = TaskDetailsCell.outputText(syncModel.tail)
+        let warningAt = (errorLine.string as NSString).range(of: "warning").location
+        precondition(errorLine.attribute(.foregroundColor, at: warningAt, effectiveRange: nil) as? NSColor == .systemOrange
+                     && errorLine.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .secondaryLabelColor,
+                     "stderr lines are colored")
         let details = list.tableView(list.table, viewFor: nil, row: detailIndex) as! TaskDetailsCell
         let titles = details.subviews.compactMap { ($0 as? NSButton)?.title }
         precondition(titles.contains("Stop") && titles.contains("Edit…") && titles.contains("Open log") && titles.contains("Show in Finder") && titles.contains("Delete…"),
@@ -537,7 +634,7 @@ enum TaskUIChecks {
         guard case .taskDetails(let runningModel, _) = ticking.rows[runningDetails],
               case .running(let startedAt) = runningModel.status else { fatalError() }
         ticking.tickTasks(now: startedAt.addingTimeInterval(61))
-        precondition(runningCell.statusLabel.stringValue == "Running · 1:01"
+        precondition(runningCell.statusLabel.stringValue == "Running · 1 min 01 s"
                      && ticking.table.view(atColumn: 0, row: runningRow, makeIfNecessary: false) === runningCell,
                      "The elapsed label changes on the existing row")
 
@@ -596,8 +693,14 @@ enum TaskUIChecks {
         }
         guard case .taskDetails(let backupModel, _) = list.rows[backupDetail] else { fatalError() }
         let fields = TaskDetailsCell.fieldValues(backupModel)
-        precondition(fields.contains { $0.0 == "Last run" && $0.1.contains("Failed: exit 23") && $0.1.contains("not mounted") }, "last result with exit code and summary")
-        precondition(fields.contains { $0.0 == "Command" && $0.1.hasPrefix("/usr/bin/rsync -a") }, "command shows the exact argv")
+        precondition(fields.contains { $0.title == "Last run" && $0.value.contains("Failed: exit 23") && $0.value.contains("not mounted") }, "last result with exit code and summary")
+        precondition(fields.contains { $0.title == "Command" && $0.value.hasPrefix("/usr/bin/rsync -a") }, "command shows the exact argv")
+        precondition(fields.contains { $0.title == "PATH" && $0.value.hasPrefix("default") && $0.toolTip.contains("/opt/homebrew/sbin") }
+                     && fields.contains { $0.title == "Folder" && $0.mono }, "default PATH is collapsed with its full value in the tooltip")
+        let backupCell = list.tableView(list.table, viewFor: nil, row: backupDetail) as! TaskDetailsCell
+        let backupButtons = backupCell.subviews.compactMap { $0 as? NSButton }
+        precondition(backupButtons.filter { ["Open log", "Show in Finder"].contains($0.title) }
+            .allSatisfy { !$0.isEnabled && $0.toolTip?.hasPrefix("No log yet") == true }, "disabled log actions explain why")
         list.setQuery("rsync")
         precondition(list.rows.filter { if case .task = $0 { return true }; return false }.count == 1, "search filters tasks by command")
         list.setQuery("")
@@ -647,8 +750,8 @@ enum TaskUIChecks {
         precondition(visibleFrame.contains(compactWindow.frame) && formScroll.documentView!.frame.height > formScroll.contentSize.height,
                      "A weekly direct form fits a short screen by scrolling its contents")
         precondition(compactEditor.view.bounds.contains(actionsFrame) && !actionsFrame.intersects(formScroll.frame)
-                     && actions.arrangedSubviews.compactMap { $0 as? NSButton }.map(\.title) == ["Cancel", "Save"],
-                     "Cancel and Save stay within the window outside the scroll view")
+                     && actions.arrangedSubviews.compactMap { $0 as? NSButton }.map(\.title) == ["Cancel", "Save and Run", "Save"],
+                     "Cancel, Save and Run and Save stay within the window outside the scroll view")
         try await waitUntil { compactEditor.preview.string.contains("[0] /usr/bin/rsync") }
         compactEditor.environment.string = (1...12).map { "export FIELD\($0)=example" }.joined(separator: "\n")
         compactEditor.saveTask()
