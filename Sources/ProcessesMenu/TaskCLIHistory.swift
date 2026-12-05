@@ -25,6 +25,7 @@ extension TaskCLI {
         var summary: String?
         var logPath: String?
         var skippedCount: Int?
+        var retry: RetryAttempt? = nil
     }
 
     static func runReadCommand(_ command: String, _ options: [String], environment: Environment) -> Result {
@@ -92,13 +93,13 @@ extension TaskCLI {
         if let current = state.current {
             entries.append(HistoryEntry(index: 0, runID: current.runID, status: "running", result: "Running",
                                         startedAt: current.startedAt ?? current.claimedAt, trigger: current.trigger,
-                                        logPath: current.logPath))
+                                        logPath: current.logPath, retry: current.retry))
         }
         for (offset, record) in state.history.reversed().enumerated() {
             entries.append(HistoryEntry(index: offset + 1, runID: record.id, status: record.status.rawValue, result: record.resultLabel,
                                         startedAt: record.startedAt, duration: record.duration, exitCode: record.exitCode,
                                         signal: record.signal, trigger: record.trigger, summary: record.summary,
-                                        logPath: record.logPath, skippedCount: record.skippedCount))
+                                        logPath: record.logPath, skippedCount: record.skippedCount, retry: record.retry))
         }
         return (task, entries)
     }
@@ -117,6 +118,7 @@ extension TaskCLI {
                 if let summary = entry.summary { run["summary"] = summary }
                 if let log = entry.logPath { run["log"] = log }
                 if let count = entry.skippedCount { run["skippedCount"] = count }
+                if let retry = entry.retry { run["retry"] = retry.label }
                 return run
             }), code: 0)
         }
@@ -126,7 +128,7 @@ extension TaskCLI {
             if let duration = entry.duration, entry.status != RunStatus.skipped.rawValue {
                 fields.append(RunRecord.displaySeconds(duration).map { durationText($0) } ?? "?")
             }
-            fields.append(entry.trigger.rawValue)
+            fields.append(entry.retry?.label ?? entry.trigger.rawValue)
             fields.append("run \(entry.runID)")
             lines.append("\(entry.index). " + fields.joined(separator: " · "))
             if let summary = entry.summary {

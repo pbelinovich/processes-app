@@ -116,11 +116,15 @@ extension TaskEngine {
                 runtime.anchor = anchor
                 runtime.lastDueAt = nil
             }
+            if let retry = runtime.pendingRetry, !ScheduleRules.keepsPendingRetry(retry, task: task, previous: previous) {
+                runtime.pendingRetry = nil
+            }
             state.tasks[task.id] = runtime
             guard let launch = pending[task.id], let current = runtime.current else { continue }
             if let preview = launch.runPreview, !preview.matchesExecutionInputs(of: task) {
                 clearPending(task.id)
-                recordLaunchFailure(task.id, in: runtime, at: now(), message: EditError.runPreviewChanged.localizedDescription)
+                recordLaunchFailure(task.id, in: runtime, at: now(), message: EditError.runPreviewChanged.localizedDescription,
+                                    allowRetry: false)
                 continue
             }
             if current.trigger != .manual {

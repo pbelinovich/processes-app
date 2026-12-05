@@ -164,6 +164,8 @@ struct TaskRowModel: Equatable {
     let task: TaskDefinition
     let status: TaskDisplayStatus
     let nextRun: Date?
+    /// A retry after a failed attempt; shown instead of the next run when it comes first.
+    let pendingRetry: PendingRetry?
     let lastAttempt: RunRecord?
     let history: [RunRecord]
     var tail: [String]
@@ -184,6 +186,7 @@ struct TaskRowModel: Equatable {
         self.dateContext = dateContext
         status = scheduler.status(task.id)
         nextRun = scheduler.nextRun(task.id)
+        pendingRetry = scheduler.pendingRetry(task.id)
         let runtime = scheduler.runtime(task.id)
         history = runtime?.history ?? []
         lastAttempt = runtime?.lastAttempt
@@ -207,6 +210,12 @@ struct TaskRowModel: Equatable {
         commandText = expanded ? preview.map { $0.argv.map(LiveTaskProcess.quoted).joined(separator: " ") }
             ?? "Resolving executable…" : ""
         tail = liveTail ?? log?.lines ?? []
+    }
+
+    /// The pending retry when it comes before the next regular run ("retry at 14:05").
+    var soonerRetry: PendingRetry? {
+        guard let pendingRetry else { return nil }
+        return nextRun.map { pendingRetry.at < $0 } != false ? pendingRetry : nil
     }
 }
 
@@ -253,8 +262,8 @@ enum TaskFormat {
 
     /// Interval schedules say "Every 24 h" so they are not confused with "Daily at HH:MM".
     nonisolated static func schedule(_ schedule: TaskSchedule) -> String {
-        if case .interval(let minutes) = schedule, schedule.isValid, minutes % 1440 == 0 {
-            return minutes == 1440 ? "Every 24 h" : "Every \(minutes / 1440) days"
+        if case .interval(let minutes, let aligned) = schedule, schedule.isValid, minutes % 1440 == 0 {
+            return (minutes == 1440 ? "Every 24 h" : "Every \(minutes / 1440) days") + (aligned ? TaskSchedule.onTheClockSuffix : "")
         }
         return schedule.summary
     }
@@ -373,7 +382,8 @@ final class TaskCell: HoverCell {
             .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
             .foregroundColor: task.enabled ? NSColor.labelColor : NSColor.secondaryLabelColor])
         var detail = ""
-        if let next = model.nextRun { detail += " · next " + TaskFormat.when(next, in: model.dateContext) }
+        if let retry = model.soonerRetry { detail += " · retry at " + TaskFormat.when(retry.at, in: model.dateContext) }
+        else if let next = model.nextRun { detail += " · next " + TaskFormat.when(next, in: model.dateContext) }
         detail += " · " + TaskFormat.schedule(task.schedule)
         text.append(NSAttributedString(string: detail, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
                                                                     .foregroundColor: NSColor.secondaryLabelColor]))
@@ -477,8 +487,13 @@ final class TaskDetailsCell: NSTableCellView {
         func plain(_ title: String, _ value: String) -> Field { Field(title: title, value: value, mono: false, toolTip: value) }
         values.append(plain("Schedule", TaskFormat.schedule(task.schedule) + (task.needsNetwork ? " · needs network" : "")
             + (task.keepAwake ? " · keeps awake" : "") + (task.onlyOnACPower ? " · AC only" : "") + " · timeout \(task.timeoutMinutes) min"
-            + (task.catchUpLimitHours.map { " · catch up within \($0) h" } ?? "")))
-        values.append(plain("Next run", model.nextRun.map { TaskFormat.when($0, in: model.dateContext) } ?? (task.enabled ? "—" : "Disabled")))
+            + (task.catchUpLimitHours.map { " · catch up within \($0) h" } ?? "") + (task.retry.map { " · " + $0.summary } ?? "")))
+        let next = model.nextRun.map { TaskFormat.when($0, in: model.dateContext) }
+        if let retry = model.soonerRetry {
+            values.append(plain("Next run", "\(retry.attempt.label) at \(TaskFormat.when(retry.at, in: model.dateContext))" + (next.map { " · then " + $0 } ?? "")))
+        } else {
+            values.append(plain("Next run", next ?? (task.enabled ? "—" : "Disabled")))
+        }
         if let last = model.lastAttempt {
             values.append(plain("Last run", "\(TaskFormat.when(last.startedAt, in: model.dateContext)) · \(TaskFormat.duration(last.duration)) · \(last.resultLabel)"
                 + (last.summary.map { " · " + $0 } ?? "")))
@@ -688,7 +703,12 @@ final class TaskHistoryRow: NSView {
         let started = TaskFormat.when(record.startedAt, in: dates)
         let duration = record.status == .skipped ? "—" : TaskFormat.duration(record.duration)
         let code = record.exitCode.map { "exit \($0)" } ?? record.signal.map { "signal \($0)" } ?? "—"
-        let trigger = record.trigger == .catchUp ? "catch-up" : record.trigger == .manual ? "manual" : ""
+        let trigger = switch record.trigger {
+        case .catchUp: "catch-up"
+        case .manual: "manual"
+        case .retry: record.retry?.label ?? "retry"
+        case .scheduled: ""
+        }
         let values = [record.resultLabel, started, duration, code, trigger]
         labels = values.map { value in
             let label = NSTextField(labelWithString: value)
