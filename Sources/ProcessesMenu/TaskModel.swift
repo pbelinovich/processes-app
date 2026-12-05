@@ -11,29 +11,39 @@ enum TaskCommandMode: String, Codable, Sendable, CaseIterable {
 }
 
 enum TaskSchedule: Codable, Equatable, Sendable {
-    /// Fixed absolute interval measured from the task's anchor; unaffected by DST.
-    case interval(minutes: Int)
+    /// Fixed absolute interval measured from the task's anchor; unaffected by DST. With `alignToClock`,
+    /// slots fall on local wall-clock multiples of the interval counted from midnight (see `nextClockSlot`).
+    case interval(minutes: Int, alignToClock: Bool = false)
     /// Local wall-clock time every day.
     case daily(hour: Int, minute: Int)
     /// Local wall-clock time on the given weekdays (1 = Sunday … 7 = Saturday, as in Calendar).
     case weekly(weekdays: [Int], hour: Int, minute: Int)
 
     static let maxIntervalMinutes = 60 * 24 * 31
+    static let onTheClockSuffix = " (on the clock)"
+    static let alignmentProblem = "“On the clock” needs an interval that divides 24 hours evenly "
+        + "(such as 5, 10, 15, 20 or 30 minutes, or 1, 2, 3, 4, 6, 8 or 12 hours)."
+
+    /// Clock alignment needs the same set of wall times every day.
+    static func canAlign(minutes: Int) -> Bool { (1...1440).contains(minutes) && 1440 % minutes == 0 }
 
     var isValid: Bool {
         switch self {
-        case .interval(let minutes): (1...Self.maxIntervalMinutes).contains(minutes)
+        case .interval(let minutes, let aligned):
+            (1...Self.maxIntervalMinutes).contains(minutes) && (!aligned || Self.canAlign(minutes: minutes))
         case .daily(let hour, let minute): (0..<24).contains(hour) && (0..<60).contains(minute)
         case .weekly(let days, let hour, let minute):
             !days.isEmpty && days.allSatisfy { (1...7).contains($0) } && (0..<24).contains(hour) && (0..<60).contains(minute)
         }
     }
 
-    /// First slot strictly after `date`. Interval slots are anchor + k·interval, k ≥ 1.
+    /// First slot strictly after `date`. Interval slots are anchor + k·interval, k ≥ 1; aligned ones lie after the anchor.
     func nextSlot(after date: Date, anchor: Date, calendar: Calendar) -> Date? {
         guard isValid, date.isTaskTimestamp, anchor.isTaskTimestamp else { return nil }
         switch self {
-        case .interval(let minutes):
+        case .interval(let minutes, true):
+            return Self.nextClockSlot(after: max(date, anchor), minutes: minutes, calendar: calendar).flatMap { $0.isTaskTimestamp ? $0 : nil }
+        case .interval(let minutes, false):
             let step = Double(minutes) * 60
             let k = max(1, floor(date.timeIntervalSince(anchor) / step) + 1)
             let slot = anchor.addingTimeInterval(k * step)
@@ -62,12 +72,82 @@ enum TaskSchedule: Codable, Equatable, Sendable {
         return first > date ? first : next(after: candidate)
     }
 
+    /// A local day without offset changes: each wall time is the day's start plus its seconds.
+    private static func isPlainDay(_ start: Date, calendar: Calendar) -> Bool {
+        guard let end = calendar.date(byAdding: .day, value: 1, to: start).map(calendar.startOfDay(for:)),
+              end.timeIntervalSince(start) == 86_400 else { return false }
+        let zone = calendar.timeZone
+        if let transition = zone.nextDaylightSavingTimeTransition(after: start.addingTimeInterval(-1)), transition < end { return false }
+        return zone.secondsFromGMT(for: start) == zone.secondsFromGMT(for: end.addingTimeInterval(-1))
+    }
+
+    /// The first occurrence of the wall time `seconds` after midnight on `day`, resolved like a daily slot:
+    /// a time skipped by DST moves to the next valid time, a repeated one counts once.
+    private static func wallClockSlot(on day: Date, seconds: Int, calendar: Calendar) -> Date? {
+        if let slot = calendar.nextDate(after: day.addingTimeInterval(-1),
+                                        matching: DateComponents(hour: seconds / 3600, minute: seconds % 3600 / 60, second: 0),
+                                        matchingPolicy: .nextTime, repeatedTimePolicy: .first, direction: .forward),
+           calendar.isDate(slot, inSameDayAs: day) {
+            return slot
+        }
+        // Inside a half-hour gap (Lord Howe 02:00 → 02:30) Calendar jumps to the next day: run when the gap ends.
+        guard let transition = calendar.timeZone.nextDaylightSavingTimeTransition(after: day.addingTimeInterval(-1)),
+              calendar.isDate(transition, inSameDayAs: day) else { return nil }
+        return transition
+    }
+
+    /// Clock-aligned slots: wall times k·interval after local midnight, each resolved like a daily time.
+    /// Inside a repeated hour the wall clock reads earlier than slots already passed, so on DST days
+    /// the scan starts at the current wall slot and moves forward until a slot lies after `date`.
+    static func nextClockSlot(after date: Date, minutes: Int, calendar: Calendar) -> Date? {
+        guard canAlign(minutes: minutes) else { return nil }
+        let step = minutes * 60
+        var day = calendar.startOfDay(for: date)
+        let parts = calendar.dateComponents([.hour, .minute, .second], from: date)
+        guard let hour = parts.hour, let minute = parts.minute, let second = parts.second else { return nil }
+        var wall = (hour * 3600 + minute * 60 + second) / step * step
+        for _ in 0..<4 {
+            if isPlainDay(day, calendar: calendar) {
+                let elapsed = date.timeIntervalSince(day)
+                let next = elapsed < 0 ? 0 : (Int(floor(elapsed / Double(step))) + 1) * step
+                if next < 86_400 { return day.addingTimeInterval(Double(next)) }
+            } else {
+                while wall < 86_400 {
+                    if let slot = wallClockSlot(on: day, seconds: wall, calendar: calendar), slot > date { return slot }
+                    wall += step
+                }
+            }
+            guard let following = calendar.date(byAdding: .day, value: 1, to: day).map(calendar.startOfDay(for:)),
+                  following > day else { return nil }
+            day = following
+            wall = 0
+        }
+        return nil
+    }
+
     /// The most recent slot `s` with `after < s <= now`, or nil. Several missed slots collapse into this one,
     /// which is what makes catch-up run exactly once.
     func latestSlot(after: Date, upTo now: Date, anchor: Date, calendar: Calendar) -> Date? {
         guard isValid, now > after, now.isTaskTimestamp, after.isTaskTimestamp, anchor.isTaskTimestamp else { return nil }
         switch self {
-        case .interval(let minutes):
+        case .interval(let minutes, true):
+            let lower = max(after, anchor)
+            guard now > lower else { return nil }
+            let day = calendar.startOfDay(for: now)
+            let step = Double(minutes * 60)
+            if Self.isPlainDay(day, calendar: calendar) {
+                // Midnight is a slot, so the latest one is today's.
+                let slot = day.addingTimeInterval(floor(now.timeIntervalSince(day) / step) * step)
+                return slot > lower ? slot : nil
+            }
+            // A DST day: walk forward from shortly before now, widening once for a zone that skipped a whole day.
+            for window in [step + 3 * 3600, step + 50 * 3600] {
+                let start = max(lower, now.addingTimeInterval(-window))
+                if let latest = walk(from: start, upTo: now, anchor: anchor, calendar: calendar) { return latest }
+                if start == lower { return nil }
+            }
+            return nil
+        case .interval(let minutes, false):
             let step = Double(minutes) * 60
             let k = floor(now.timeIntervalSince(anchor) / step)
             guard k >= 1 else { return nil }
@@ -76,24 +156,29 @@ enum TaskSchedule: Codable, Equatable, Sendable {
         case .daily, .weekly:
             // Walk forward with the same policy as nextSlot so DST gaps and repeats resolve identically.
             // Bound the walk: anything older than ~400 days still collapses to the latest slot.
-            var cursor = max(after, now.addingTimeInterval(-400 * 86_400))
-            var latest: Date?
-            for _ in 0..<1_000 {
-                guard let slot = nextSlot(after: cursor, anchor: anchor, calendar: calendar), slot <= now else { break }
-                latest = slot
-                cursor = slot
-            }
-            return latest.flatMap { $0 > after ? $0 : nil }
+            return walk(from: max(after, now.addingTimeInterval(-400 * 86_400)), upTo: now, anchor: anchor, calendar: calendar)
         }
+    }
+
+    private func walk(from start: Date, upTo now: Date, anchor: Date, calendar: Calendar) -> Date? {
+        var cursor = start
+        var latest: Date?
+        for _ in 0..<1_000 {
+            guard let slot = nextSlot(after: cursor, anchor: anchor, calendar: calendar), slot <= now else { break }
+            latest = slot
+            cursor = slot
+        }
+        return latest.flatMap { $0 > start ? $0 : nil }
     }
 
     var summary: String {
         guard isValid else { return "Invalid schedule" }
         switch self {
-        case .interval(let minutes):
-            if minutes % 1440 == 0 { return minutes == 1440 ? "Every day" : "Every \(minutes / 1440) days" }
-            if minutes % 60 == 0 { return minutes == 60 ? "Every hour" : "Every \(minutes / 60) h" }
-            return "Every \(minutes) min"
+        case .interval(let minutes, let aligned):
+            let suffix = aligned ? Self.onTheClockSuffix : ""
+            if minutes % 1440 == 0 { return (minutes == 1440 ? "Every day" : "Every \(minutes / 1440) days") + suffix }
+            if minutes % 60 == 0 { return (minutes == 60 ? "Every hour" : "Every \(minutes / 60) h") + suffix }
+            return "Every \(minutes) min" + suffix
         case .daily(let hour, let minute):
             return String(format: "Daily at %02d:%02d", hour, minute)
         case .weekly(let days, let hour, let minute):
@@ -103,6 +188,49 @@ enum TaskSchedule: Codable, Equatable, Sendable {
             let list = ordered.count == 5 && Set(ordered) == [2, 3, 4, 5, 6] ? "Weekdays"
                 : ordered.map { names[$0 - 1] }.joined(separator: ", ")
             return String(format: "%@ at %02d:%02d", list, hour, minute)
+        }
+    }
+
+    // The synthesized shape ({"interval": {"minutes": 60}}); `alignToClock` is written only when set,
+    // so files without it decode unchanged and unaligned schedules encode exactly as before.
+    private enum CaseKeys: String, CodingKey { case interval, daily, weekly }
+    private enum FieldKeys: String, CodingKey { case minutes, alignToClock, weekdays, hour, minute }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CaseKeys.self)
+        guard container.allKeys.count == 1, let key = container.allKeys.first else {
+            throw DecodingError.typeMismatch(TaskSchedule.self, DecodingError.Context(
+                codingPath: container.codingPath, debugDescription: "Invalid number of keys found, expected one."))
+        }
+        let fields = try container.nestedContainer(keyedBy: FieldKeys.self, forKey: key)
+        switch key {
+        case .interval:
+            self = .interval(minutes: try fields.decode(Int.self, forKey: .minutes),
+                             alignToClock: try fields.decodeIfPresent(Bool.self, forKey: .alignToClock) ?? false)
+        case .daily:
+            self = .daily(hour: try fields.decode(Int.self, forKey: .hour), minute: try fields.decode(Int.self, forKey: .minute))
+        case .weekly:
+            self = .weekly(weekdays: try fields.decode([Int].self, forKey: .weekdays), hour: try fields.decode(Int.self, forKey: .hour),
+                           minute: try fields.decode(Int.self, forKey: .minute))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CaseKeys.self)
+        switch self {
+        case .interval(let minutes, let aligned):
+            var fields = container.nestedContainer(keyedBy: FieldKeys.self, forKey: .interval)
+            try fields.encode(minutes, forKey: .minutes)
+            if aligned { try fields.encode(true, forKey: .alignToClock) }
+        case .daily(let hour, let minute):
+            var fields = container.nestedContainer(keyedBy: FieldKeys.self, forKey: .daily)
+            try fields.encode(hour, forKey: .hour)
+            try fields.encode(minute, forKey: .minute)
+        case .weekly(let days, let hour, let minute):
+            var fields = container.nestedContainer(keyedBy: FieldKeys.self, forKey: .weekly)
+            try fields.encode(days, forKey: .weekdays)
+            try fields.encode(hour, forKey: .hour)
+            try fields.encode(minute, forKey: .minute)
         }
     }
 }
@@ -205,7 +333,12 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
                   !FileManager.default.fileExists(atPath: workingFolder, isDirectory: &isDirectory) || !isDirectory.boolValue {
             errors.append("The working folder does not exist.")
         }
-        if !schedule.isValid { errors.append("Check the schedule.") }
+        if case .interval(let minutes, true) = schedule, (1...TaskSchedule.maxIntervalMinutes).contains(minutes),
+           !TaskSchedule.canAlign(minutes: minutes) {
+            errors.append(TaskSchedule.alignmentProblem)
+        } else if !schedule.isValid {
+            errors.append("Check the schedule.")
+        }
         if !(1...24 * 60).contains(timeoutMinutes) { errors.append("Timeout must be 1–1440 minutes.") }
         if let limit = catchUpLimitHours, limit < 1 { errors.append("The catch-up limit must be at least 1 hour.") }
         for (key, value) in environment.sorted(by: { $0.key < $1.key }) {

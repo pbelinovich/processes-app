@@ -115,7 +115,7 @@ func checkRandomSchedules() {
         let start = anchor.addingTimeInterval(Double.random(in: 0...(10 * 86_400), using: &random))
         let end = start.addingTimeInterval(Double.random(in: 1...(40 * 86_400), using: &random))
         let limitedEnd: Date
-        if case .interval(let minutes) = schedule, minutes < 60 { limitedEnd = min(end, start.addingTimeInterval(2 * 86_400)) }
+        if case .interval(let minutes, _) = schedule, minutes < 60 { limitedEnd = min(end, start.addingTimeInterval(2 * 86_400)) }
         else { limitedEnd = end }
         var walked: Date?
         var cursor = start
@@ -138,6 +138,128 @@ func checkRandomSchedules() {
         cases += 1
     }
     print("PASS: \(cases) random schedules: latestSlot matches iterated nextSlot across DST zones")
+}
+
+/// TASK-R7-7: clock-aligned intervals fall on wall-clock multiples from local midnight and follow the daily DST rules.
+func checkClockAlignedSchedules() {
+    let berlin = "Europe/Berlin"
+    let cal = calendar(berlin)
+    let quarter = TaskSchedule.interval(minutes: 15, alignToClock: true)
+    let anchor = date("2026-12-01 10:07", berlin)
+    expect(local(quarter.nextSlot(after: anchor, anchor: anchor, calendar: cal), berlin) == "2026-12-01 10:15", "every 15 min on the clock: :15 after 10:07")
+    expect(local(quarter.nextSlot(after: date("2026-12-01 23:50", berlin), anchor: anchor, calendar: cal), berlin) == "2026-12-02 00:00",
+           "the last slot of a day is followed by midnight")
+    let dayBefore = anchor.addingTimeInterval(-86_400)
+    let twoHours = TaskSchedule.interval(minutes: 120, alignToClock: true)
+    expect(local(twoHours.nextSlot(after: date("2026-12-01 01:30", berlin), anchor: dayBefore, calendar: cal), berlin)
+           == "2026-12-01 02:00", "every 2 h on the clock: 00:00, 02:00 …")
+    expect(local(twoHours.nextSlot(after: date("2026-12-01 02:00", berlin), anchor: dayBefore, calendar: cal), berlin)
+           == "2026-12-01 04:00", "a slot exactly at the cursor is not returned again")
+    expect(twoHours.nextSlot(after: dayBefore, anchor: anchor, calendar: cal) == date("2026-12-01 12:00", berlin),
+           "no aligned slot at or before the anchor")
+    // Spring forward (29 Mar, 02:00 → 03:00): 02:00–02:45 do not exist and collapse into one 03:00 slot.
+    var walked: [String] = []
+    var cursor = date("2026-03-29 01:40", berlin)
+    for _ in 0..<4 {
+        cursor = quarter.nextSlot(after: cursor, anchor: date("2026-03-28 00:00", berlin), calendar: cal)!
+        walked.append(local(cursor, berlin))
+    }
+    expect(walked == ["2026-03-29 01:45", "2026-03-29 03:00", "2026-03-29 03:15", "2026-03-29 03:30"], "spring-forward gap collapses: \(walked)")
+    expect(quarter.latestSlot(after: date("2026-03-29 01:45", berlin), upTo: date("2026-03-29 03:10", berlin),
+                              anchor: date("2026-03-28 00:00", berlin), calendar: cal) == date("2026-03-29 03:00", berlin),
+           "slots in the gap are due once at 03:00")
+    // Lord Howe moves 02:00 → 02:30: the skipped 02:00 slot runs when the gap ends, the same day.
+    let lordHowe = "Australia/Lord_Howe"
+    let hourlyHowe = TaskSchedule.interval(minutes: 60, alignToClock: true)
+    let howeGap = hourlyHowe.nextSlot(after: date("2027-10-03 01:00", lordHowe), anchor: date("2027-10-01 00:00", lordHowe), calendar: calendar(lordHowe))
+    expect(local(howeGap, lordHowe) == "2027-10-03 02:30", "a slot in a half-hour gap runs at its end: \(local(howeGap, lordHowe))")
+    // Fall back (25 Oct, 03:00 → 02:00): the repeated 02:00–02:45 run only in the first pass.
+    let foldAnchor = date("2026-10-24 00:00", berlin)
+    let firstPass = date("2026-10-25 00:45", "UTC") // 02:45 CEST
+    let afterFold = quarter.nextSlot(after: firstPass, anchor: foldAnchor, calendar: cal)!
+    expect(afterFold == date("2026-10-25 02:00", "UTC"), "after 02:45 CEST the next slot is 03:00 CET, not the repeated 02:00: \(afterFold)")
+    let insideFold = date("2026-10-25 01:20", "UTC") // 02:20 CET, second pass
+    expect(quarter.nextSlot(after: insideFold, anchor: foldAnchor, calendar: cal) == afterFold,
+           "queried inside the repeated hour, the next slot is still 03:00")
+    expect(quarter.latestSlot(after: firstPass, upTo: insideFold, anchor: foldAnchor, calendar: cal) == nil,
+           "no second-pass slot is ever due")
+    // Catch-up after sleep: one run for the latest aligned slot, then the normal grid.
+    let task = TaskDefinition(name: "q", executable: "/bin/echo", workingDirectory: "/tmp", schedule: quarter)
+    let state = TaskRuntimeState(anchor: anchor, lastDueAt: date("2026-12-01 10:15", berlin))
+    let wake = date("2026-12-01 13:37", berlin)
+    expect(ScheduleRules.decide(task, state: state, now: wake, calendar: cal) == .run(slot: date("2026-12-01 13:30", berlin), catchUp: true),
+           "missed aligned slots run once as catch-up")
+    expect(ScheduleRules.nextRun(task, state: TaskRuntimeState(anchor: anchor, lastDueAt: date("2026-12-01 13:30", berlin)), now: wake, calendar: cal)
+           == date("2026-12-01 13:45", berlin), "then the next aligned slot")
+    var running = state
+    running.current = CurrentRun(runID: "r", slot: nil, trigger: .manual, claimedAt: wake)
+    if case .skip = ScheduleRules.decide(task, state: running, now: wake, calendar: cal) {} else { expect(false, "aligned slots skip while running") }
+    // Time zone change: wall-clock alignment follows the new zone (Kathmandu is UTC+5:45).
+    let kathmandu = calendar("Asia/Kathmandu")
+    let hourly = TaskSchedule.interval(minutes: 60, alignToClock: true)
+    expect(local(hourly.nextSlot(after: anchor, anchor: anchor, calendar: kathmandu), "Asia/Kathmandu").hasSuffix(":00"),
+           "aligned slots use the current zone's wall clock")
+    // Validation and summaries.
+    let uneven = TaskSchedule.interval(minutes: 7, alignToClock: true)
+    expect(!uneven.isValid && uneven.nextSlot(after: anchor, anchor: anchor, calendar: cal) == nil, "7 min cannot be aligned to the clock")
+    let unevenTask = TaskDefinition(name: "u", executable: "/bin/echo", workingDirectory: "/tmp", schedule: uneven)
+    expect(unevenTask.validationErrors == [TaskSchedule.alignmentProblem], "a specific error: \(unevenTask.validationErrors)")
+    for minutes in [2880, 1441, 25 * 60] {
+        expect(!TaskSchedule.interval(minutes: minutes, alignToClock: true).isValid, "\(minutes) min does not divide a day")
+    }
+    expect(TaskSchedule.canAlign(minutes: 90) && TaskSchedule.canAlign(minutes: 1440) && !TaskSchedule.canAlign(minutes: 0), "divisors of 1440")
+    expect(quarter.summary == "Every 15 min (on the clock)" && twoHours.summary == "Every 2 h (on the clock)"
+           && hourly.summary == "Every hour (on the clock)" && TaskSchedule.interval(minutes: 15).summary == "Every 15 min", "aligned summaries")
+    print("PASS: clock-aligned intervals (grid from midnight, DST gap and fold, catch-up once, overlap, zone change, validation, summaries)")
+}
+
+/// TASK-R7-7: aligned latestSlot agrees with walking nextSlot, and each slot is the earliest daily slot among its wall times.
+func checkAlignedRandomSchedules() {
+    let seed: UInt64 = 0xA11_6E3D_2026
+    var random = SplitMix64(state: seed)
+    let zones = ["Europe/Berlin", "America/New_York", "Australia/Lord_Howe", "America/Santiago", "Asia/Kathmandu", "UTC", "America/Havana"]
+    let steps = [1, 5, 15, 30, 60, 90, 120, 180, 360, 720, 1440]
+    var cases = 0
+    for index in 0..<300 {
+        let zone = zones[Int.random(in: 0..<zones.count, using: &random)]
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: zone)!
+        let minutes = steps.randomElement(using: &random)!
+        let schedule = TaskSchedule.interval(minutes: minutes, alignToClock: true)
+        // Mostly within two days of a DST transition, so gaps and folds are crossed.
+        let base = Date(timeIntervalSince1970: Double.random(in: 1_735_689_600...1_830_297_600, using: &random).rounded(.down))
+        let transition = cal.timeZone.nextDaylightSavingTimeTransition(after: base) ?? base
+        let near = index % 4 == 0 ? base : transition
+        let anchor = near.addingTimeInterval(-Double.random(in: 0...(2 * 86_400), using: &random).rounded(.down))
+        let start = anchor.addingTimeInterval(Double.random(in: 0...86_400, using: &random))
+        let span = Double.random(in: 1...((minutes < 60 ? 2 : 10) * 86_400), using: &random)
+        let end = start.addingTimeInterval(span)
+        var walked: Date?
+        var cursor = start
+        var count = 0
+        while let slot = schedule.nextSlot(after: cursor, anchor: anchor, calendar: cal), slot <= end {
+            expect(slot > cursor && slot > anchor, "aligned nextSlot moves forward past the anchor (seed \(seed), case \(index), \(zone), \(minutes))")
+            walked = slot
+            cursor = slot
+            count += 1
+            expect(count < 5_000, "the walk terminates")
+        }
+        let latest = schedule.latestSlot(after: start, upTo: end, anchor: anchor, calendar: cal)
+        expect(latest == walked, "aligned latestSlot agrees with nextSlot (seed \(seed), case \(index), \(zone), \(minutes) min, "
+               + "anchor \(anchor.timeIntervalSince1970), start \(start.timeIntervalSince1970), end \(end.timeIntervalSince1970)): "
+               + "\(String(describing: latest)) vs \(String(describing: walked))")
+        // The same slot as the earliest daily schedule at any of the aligned wall times. Not in Lord Howe:
+        // there Calendar moves a daily time inside the 30-minute gap to the next day, an aligned slot to the gap's end.
+        if minutes >= 30, zone != "Australia/Lord_Howe" {
+            let daily = stride(from: 0, to: 1440, by: minutes).compactMap {
+                TaskSchedule.daily(hour: $0 / 60, minute: $0 % 60).nextSlot(after: max(start, anchor), anchor: anchor, calendar: cal)
+            }.min()
+            expect(schedule.nextSlot(after: start, anchor: anchor, calendar: cal) == daily,
+                   "aligned slot matches the daily rules (seed \(seed), case \(index), \(zone), \(minutes) min, start \(start.timeIntervalSince1970))")
+        }
+        cases += 1
+    }
+    print("PASS: \(cases) random aligned schedules: latestSlot matches iterated nextSlot and the daily DST rules")
 }
 
 @main
@@ -280,5 +402,7 @@ enum TaskScheduleChecks {
         print("PASS: schedule math (daily, weekly, interval, DST gap/repeat, time zone change, catch-up once/limit, overlap, validation)")
         checkDefinitionFieldCoverage()
         checkRandomSchedules()
+        checkClockAlignedSchedules()
+        checkAlignedRandomSchedules()
     }
 }

@@ -349,6 +349,8 @@ enum TaskCLI {
     Rules:
       - With Processes closed, "running" is true only for a verified surviving process.
       - Runs as the current user. sudo/doas are refused. Do not put passwords or tokens in arguments or environment
+      {"interval": {"minutes": 15, "alignToClock": true}}         on the clock: :00, :15, :30, :45 from local midnight
+                                                                  (the interval must divide 24 h: 5, 10, 15, 30 min, 1, 2, 6 h …)
         (names ending in TOKEN, PASSWORD, API_KEY, SECRET … and arguments like --token=… are refused; names ending in
         _FILE, _DIR or _PATH are fine). Use "keychainEnvironment" for secrets: only the Keychain service/account is
         stored; the value is read when the run starts and passed to the command only. The user creates the item:

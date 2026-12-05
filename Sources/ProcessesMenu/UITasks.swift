@@ -253,8 +253,8 @@ enum TaskFormat {
 
     /// Interval schedules say "Every 24 h" so they are not confused with "Daily at HH:MM".
     nonisolated static func schedule(_ schedule: TaskSchedule) -> String {
-        if case .interval(let minutes) = schedule, schedule.isValid, minutes % 1440 == 0 {
-            return minutes == 1440 ? "Every 24 h" : "Every \(minutes / 1440) days"
+        if case .interval(let minutes, let aligned) = schedule, schedule.isValid, minutes % 1440 == 0 {
+            return (minutes == 1440 ? "Every 24 h" : "Every \(minutes / 1440) days") + (aligned ? TaskSchedule.onTheClockSuffix : "")
         }
         return schedule.summary
     }

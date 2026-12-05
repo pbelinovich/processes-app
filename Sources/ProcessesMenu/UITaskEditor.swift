@@ -82,6 +82,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     let timeout = NSTextField()
     let limitEnabled = NSButton(checkboxWithTitle: "Don't catch up if overdue by more than", target: nil, action: nil)
     let limit = NSTextField()
+    let onClock = NSButton(checkboxWithTitle: "On the clock", target: nil, action: nil)
     let path = NSTextField()
     let environment = TaskEditorController.textView()
     // Power and Keychain options.
@@ -202,7 +203,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             button.tag = day
             return button
         }
-        for button in [network, limitEnabled, keepAwake, acOnly] { button.target = self; button.action = #selector(changed) }
+        for button in [network, limitEnabled, keepAwake, acOnly, onClock] { button.target = self; button.action = #selector(changed) }
         every.widthAnchor.constraint(equalToConstant: 60).isActive = true
         timeout.widthAnchor.constraint(equalToConstant: 60).isActive = true
         limit.widthAnchor.constraint(equalToConstant: 60).isActive = true
@@ -220,7 +221,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         errors.maximumNumberOfLines = 4
         errors.lineBreakMode = .byTruncatingTail
 
-        let intervalStack = NSStackView(views: [every, unit])
+        let intervalStack = NSStackView(views: [every, unit, onClock])
         let timeoutStack = NSStackView(views: [timeout, note("minutes")])
         let limitStack = NSStackView(views: [limitEnabled, limit, note("hours")])
         let weekdayStack = NSStackView(views: weekdays)
@@ -372,9 +373,11 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         script.string = task.script
         folder.stringValue = task.workingDirectory
         var hour = 12, minute = 0
+        onClock.state = .off
         switch task.schedule {
-        case .interval(let minutes):
+        case .interval(let minutes, let aligned):
             kind.selectItem(at: 0)
+            onClock.state = aligned ? .on : .off
             if minutes % 60 == 0 { every.stringValue = String(minutes / 60); unit.selectItem(at: 1) }
             else { every.stringValue = String(minutes); unit.selectItem(at: 0) }
         case .daily(let h, let m):
@@ -424,10 +427,9 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         let hour = components.hour ?? 12, minute = components.minute ?? 0
         switch kind.indexOfSelectedItem {
         case 0:
-            let multiplier = unit.indexOfSelectedItem == 1 ? 60 : 1
-            let count = Int(every.stringValue) ?? 0
-            let valid = (1...(TaskSchedule.maxIntervalMinutes / multiplier)).contains(count)
-            result.schedule = .interval(minutes: valid ? count * multiplier : 0)
+            let minutes = enteredIntervalMinutes
+            // A checked box that cannot apply is shown disabled and ignored.
+            result.schedule = .interval(minutes: minutes, alignToClock: onClock.state == .on && TaskSchedule.canAlign(minutes: minutes))
         case 1: result.schedule = .daily(hour: hour, minute: minute)
         default: result.schedule = .weekly(weekdays: weekdays.filter { $0.state == .on }.map(\.tag).sorted(), hour: hour, minute: minute)
         }
@@ -450,6 +452,25 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             result.keychainEnvironment = TaskKeychain.parseEditorLines(keychain.string)
         }
         return result
+    }
+
+    /// The interval in the Every… fields, or 0 when it is out of range.
+    private var enteredIntervalMinutes: Int {
+        let multiplier = unit.indexOfSelectedItem == 1 ? 60 : 1
+        let count = Int(every.stringValue) ?? 0
+        return (1...(TaskSchedule.maxIntervalMinutes / multiplier)).contains(count) ? count * multiplier : 0
+    }
+
+    /// Controls whose availability depends on other fields.
+    private func updateDependentControls() {
+        limit.isEnabled = !saveInFlight && limitEnabled.state == .on
+        let minutes = enteredIntervalMinutes
+        let alignable = TaskSchedule.canAlign(minutes: minutes)
+        onClock.isEnabled = !saveInFlight && alignable
+        let tip = alignable
+            ? "Run at multiples of the interval counted from midnight, e.g. every 15 min at :00, :15, :30 and :45."
+            : TaskSchedule.alignmentProblem
+        if onClock.toolTip != tip { onClock.toolTip = tip }
     }
 
     private struct PreviewContent: Equatable {
@@ -517,7 +538,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         intervalRow.isHidden = schedule != 0
         timeRow.isHidden = schedule == 0
         weekdayRow.isHidden = schedule != 2
-        limit.isEnabled = limitEnabled.state == .on
+        updateDependentControls()
         let value = current()
         updateTildeWarning(value, shell: shell)
         let lines = max(1, TaskEditorText.normalizedLines(environment.string).split(separator: "\n", omittingEmptySubsequences: false).count)
@@ -594,7 +615,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         expandTilde.isEnabled = !saving
         for button in weekdays + pickerButtons { button.isEnabled = !saving }
         for field in [arguments, script, environment, keychain] { field.isEditable = !saving }
-        limit.isEnabled = !saving && limitEnabled.state == .on
+        updateDependentControls()
         view.window?.standardWindowButton(.closeButton)?.isEnabled = !saving
         saveButton.title = saving ? "Saving…" : isNew ? "Add Task" : "Save"
         saveButton.isEnabled = !saving && previewContent?.isResolving != true
