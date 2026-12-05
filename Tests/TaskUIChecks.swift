@@ -464,6 +464,60 @@ enum TaskUIChecks {
         print("PASS: a visible Tasks tab refreshes relative dates at rollover and on Refresh")
     }
 
+    /// TASK-R7-7/8: "On the clock" and retries in the editor, row title, details and history.
+    @MainActor
+    private static func checkClockAndRetry(in directory: URL) async throws {
+        precondition(TaskFormat.schedule(.interval(minutes: 15, alignToClock: true)) == "Every 15 min (on the clock)"
+                     && TaskFormat.schedule(.interval(minutes: 1440, alignToClock: true)) == "Every 24 h (on the clock)",
+                     "aligned intervals say so, consistent with the Every 24 h override")
+        let editor = TaskEditorController(task: TaskDefinition(name: "Aligned", executable: "/bin/echo", workingDirectory: "/tmp",
+                                                                schedule: .interval(minutes: 15, alignToClock: true)))
+        _ = editor.view
+        precondition(editor.onClock.state == .on && editor.onClock.isEnabled && editor.current().schedule == .interval(minutes: 15, alignToClock: true),
+                     "the editor loads an aligned interval")
+        editor.every.stringValue = "7"
+        editor.changed()
+        precondition(!editor.onClock.isEnabled && editor.onClock.toolTip == TaskSchedule.alignmentProblem
+                     && editor.current().schedule == .interval(minutes: 7), "an interval that does not divide 24 h disables the checkbox and explains why")
+        editor.every.stringValue = "2"
+        editor.unit.selectItem(at: 1)
+        editor.changed()
+        precondition(editor.onClock.isEnabled && editor.current().schedule == .interval(minutes: 120, alignToClock: true), "2 h can be aligned")
+        precondition(editor.current().retry == nil && !editor.retryCount.isEnabled, "no retry by default; its fields are disabled")
+        editor.retryEnabled.state = .on
+        editor.changed()
+        precondition(editor.retryCount.isEnabled && editor.current().retry == TaskRetryPolicy(count: 3, delayMinutes: 5), "retry defaults: 3 × 5 min")
+        editor.retryCount.stringValue = "9"
+        editor.changed()
+        precondition(editor.current().validationErrors(checkWorkingDirectory: false) == [TaskRetryPolicy.rangeProblem], "retry count is limited")
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        // The fixture launcher always fails to start, which earns a retry.
+        let scheduler = TaskScheduler(store: TaskStore(directory: directory), launcher: RecordingRunLauncher(), network: FixtureNetwork(), now: { now })
+        await scheduler.start()
+        var task = TaskDefinition(name: "Retrying", executable: "/bin/echo", workingDirectory: directory.path,
+                                  schedule: .interval(minutes: 60, alignToClock: true))
+        task.retry = TaskRetryPolicy(count: 2, delayMinutes: 5)
+        try await scheduler.add(task)
+        try await scheduler.runNow(task.id)
+        await scheduler.waitUntilIdle()
+        let context = TaskRowModel.DateContext(now: now)
+        let model = TaskRowModel(scheduler.tasks[0], scheduler: scheduler, expanded: true, dateContext: context)
+        let retryTime = TaskFormat.when(now.addingTimeInterval(300), in: context)
+        precondition(model.soonerRetry?.attempt == RetryAttempt(number: 1, total: 2), "the row knows the pending retry")
+        precondition(TaskCell.title(model).string.contains(" · retry at \(retryTime)"), "the row shows the retry time: \(TaskCell.title(model).string)")
+        let fields = TaskDetailsCell.fieldValues(model)
+        precondition(fields.contains { $0.title == "Schedule" && $0.value.contains("Every hour (on the clock)") && $0.value.contains("retry 2× / 5 min") },
+                     "the Schedule line mentions on the clock and the retry policy")
+        precondition(fields.contains { $0.title == "Next run" && $0.value.hasPrefix("retry 1/2 at \(retryTime) · then ") }, "Next run shows the retry first")
+        var record = scheduler.runtime(task.id)!.history.last!
+        record.trigger = .retry
+        record.retry = RetryAttempt(number: 1, total: 2)
+        precondition(TaskHistoryRow(record, dates: context).labels[4].stringValue == "retry 1/2", "history shows retry n/N")
+        print("PASS: On the clock and retry controls in the editor; retry time in the row, details and history")
+    }
+
     @MainActor
     static func main() async throws {
         let app = NSApplication.shared
@@ -478,6 +532,7 @@ enum TaskUIChecks {
         defer { try? FileManager.default.removeItem(at: root) }
         try await checkLogRecovery(in: root.appendingPathComponent("log-recovery"))
         try await checkRunButtonExpectation(in: root.appendingPathComponent("clicked-run"))
+        try await checkClockAndRetry(in: root.appendingPathComponent("clock-retry"))
         checkCLIRunFeedback()
         try await checkSaveAndRun(in: root.appendingPathComponent("save-and-run"))
         try await checkTaskDateRefresh(in: root.appendingPathComponent("date-refresh"))

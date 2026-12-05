@@ -234,10 +234,11 @@ struct TaskStore: Sendable {
         let history: [RunRecord]
         let scheduleRevisionID: UUID?
         let creationID: UUID?
+        let pendingRetry: PendingRetry?
         let needsSafeAnchor: Bool
 
         private enum CodingKeys: String, CodingKey {
-            case anchor, lastDueAt, lastStartedAt, current, history, scheduleRevisionID, creationID
+            case anchor, lastDueAt, lastStartedAt, current, history, scheduleRevisionID, creationID, pendingRetry
         }
 
         init(from decoder: Decoder) throws {
@@ -263,13 +264,16 @@ struct TaskStore: Sendable {
             history = (records ?? []).compactMap(\.value).filter(\.hasValidValues)
             scheduleRevisionID = try? container.decode(UUID.self, forKey: .scheduleRevisionID)
             creationID = try? container.decode(UUID.self, forKey: .creationID)
+            // A damaged retry is dropped: it never stands for a consumed slot.
+            pendingRetry = (try? container.decode(PendingRetry.self, forKey: .pendingRetry)).flatMap { $0.isValid ? $0 : nil }
             needsSafeAnchor = anchor == nil || (hasValue(.scheduleRevisionID) && scheduleRevisionID == nil) ||
                 (hasValue(.creationID) && creationID == nil)
         }
 
         func runtime(fallbackAnchor: Date) -> TaskRuntimeState {
             TaskRuntimeState(anchor: anchor ?? fallbackAnchor, lastDueAt: lastDueAt, lastStartedAt: lastStartedAt,
-                             current: current, history: history, scheduleRevisionID: scheduleRevisionID, creationID: creationID)
+                             current: current, history: history, scheduleRevisionID: scheduleRevisionID, creationID: creationID,
+                             pendingRetry: pendingRetry)
         }
     }
 

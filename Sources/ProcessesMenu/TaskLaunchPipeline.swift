@@ -46,10 +46,13 @@ extension TaskEngine {
         let handle: any RunningTask
     }
 
-    func claim(_ task: TaskDefinition, slot: Date?, trigger: RunTrigger, runPreview: TaskRunPreview? = nil) -> ReadyLaunch? {
+    func claim(_ task: TaskDefinition, slot: Date?, trigger: RunTrigger, runPreview: TaskRunPreview? = nil,
+               retry: RetryAttempt? = nil) -> ReadyLaunch? {
         guard var taskState = state.tasks[task.id], taskState.current == nil, pending[task.id] == nil else { return nil }
         let runID = shortID()
-        taskState.current = CurrentRun(runID: runID, slot: slot, trigger: trigger, claimedAt: now())
+        taskState.current = CurrentRun(runID: runID, slot: slot, trigger: trigger, claimedAt: now(), retry: retry)
+        // Any new attempt (a due slot, Run now or the retry itself) replaces a pending retry.
+        taskState.pendingRetry = nil
         if let slot { taskState.lastDueAt = slot }
         state.tasks[task.id] = taskState
         pending[task.id] = PendingLaunch(runPreview: runPreview)
@@ -381,9 +384,11 @@ extension TaskEngine {
         }
     }
 
-    func recordLaunchFailure(_ id: String, in snapshot: TaskRuntimeState, at date: Date, message: String, logPath: String? = nil) {
+    func recordLaunchFailure(_ id: String, in snapshot: TaskRuntimeState, at date: Date, message: String, logPath: String? = nil,
+                             allowRetry: Bool = true) {
         var taskState = snapshot
-        guard taskState.finishCurrent({ $0.record(.launchFailed, startedAt: date, summary: message, logPath: logPath) }) else { return }
+        let task = allowRetry && configError == nil ? config.tasks.first(where: { $0.id == id }) : nil
+        guard taskState.finishAttempt(of: task, { $0.record(.launchFailed, startedAt: date, summary: message, logPath: logPath) }) else { return }
         state.tasks[id] = taskState
     }
 }

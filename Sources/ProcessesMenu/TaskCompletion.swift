@@ -82,11 +82,11 @@ extension TaskEngine {
         running[id] = nil
         let startedAt = current.startedAt ?? current.claimedAt
         let endedAt = outcome.endedAt ?? now()
-        if configError == nil, let task = config.tasks.first(where: { $0.id == id }),
-           case .skip(let slot, let reason) = ScheduleRules.decide(task, state: taskState, now: endedAt, calendar: calendar()) {
+        let task = configError == nil ? config.tasks.first(where: { $0.id == id }) : nil
+        if let task, case .skip(let slot, let reason) = ScheduleRules.decide(task, state: taskState, now: endedAt, calendar: calendar()) {
             recordSkip(in: &taskState, slot: slot, at: endedAt, reason: reason)
         }
-        taskState.finishCurrent {
+        taskState.finishAttempt(of: task) {
             $0.record(outcome.status, startedAt: startedAt, duration: endedAt.timeIntervalSince(startedAt),
                       exitCode: outcome.exitCode, signal: outcome.signal, summary: outcome.summary, logPath: $0.logPath)
         }

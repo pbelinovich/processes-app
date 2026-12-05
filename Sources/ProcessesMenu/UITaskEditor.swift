@@ -83,6 +83,9 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     let limitEnabled = NSButton(checkboxWithTitle: "Don't catch up if overdue by more than", target: nil, action: nil)
     let limit = NSTextField()
     let onClock = NSButton(checkboxWithTitle: "On the clock", target: nil, action: nil)
+    let retryEnabled = NSButton(checkboxWithTitle: "Retry on failure:", target: nil, action: nil)
+    let retryCount = NSTextField()
+    let retryDelay = NSTextField()
     let path = NSTextField()
     let environment = TaskEditorController.textView()
     // Power and Keychain options.
@@ -174,7 +177,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     }
 
     override func loadView() {
-        for field in [name, executable, folder, every, timeout, limit, path] {
+        for field in [name, executable, folder, every, timeout, limit, path, retryCount, retryDelay] {
             field.delegate = self
             field.font = .systemFont(ofSize: 12)
         }
@@ -203,7 +206,11 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             button.tag = day
             return button
         }
-        for button in [network, limitEnabled, keepAwake, acOnly, onClock] { button.target = self; button.action = #selector(changed) }
+        for button in [network, limitEnabled, keepAwake, acOnly, onClock, retryEnabled] { button.target = self; button.action = #selector(changed) }
+        retryCount.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        retryDelay.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        retryEnabled.toolTip = "After a run ends Failed or Could not start, try again (1–5 times, 1–60 minutes apart). "
+            + "A regular run, Run now, disabling the task or editing its command cancels the remaining retries."
         every.widthAnchor.constraint(equalToConstant: 60).isActive = true
         timeout.widthAnchor.constraint(equalToConstant: 60).isActive = true
         limit.widthAnchor.constraint(equalToConstant: 60).isActive = true
@@ -222,6 +229,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         errors.lineBreakMode = .byTruncatingTail
 
         let intervalStack = NSStackView(views: [every, unit, onClock])
+        let retryStack = NSStackView(views: [retryEnabled, retryCount, note("times,"), retryDelay, note("min apart")])
         let timeoutStack = NSStackView(views: [timeout, note("minutes")])
         let limitStack = NSStackView(views: [limitEnabled, limit, note("hours")])
         let weekdayStack = NSStackView(views: weekdays)
@@ -268,6 +276,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             [label("Every"), intervalStack],
             [label("At"), time],
             [label("Days"), weekdayStack],
+            [NSGridCell.emptyContentView, retryStack],
             [label("Options"), network],
             [NSGridCell.emptyContentView, limitStack],
             [NSGridCell.emptyContentView, keepAwake],
@@ -396,6 +405,9 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         timeout.stringValue = String(task.timeoutMinutes)
         limitEnabled.state = task.catchUpLimitHours == nil ? .off : .on
         limit.stringValue = String(task.catchUpLimitHours ?? 12)
+        retryEnabled.state = task.retry == nil ? .off : .on
+        retryCount.stringValue = String(task.retry?.count ?? 3)
+        retryDelay.stringValue = String(task.retry?.delayMinutes ?? 5)
         path.stringValue = task.path ?? ""
         environment.string = task.environment.sorted { $0.key < $1.key }
             .map { "\($0.key)=\(TaskEditorText.escape($0.value))" }.joined(separator: "\n")
@@ -436,6 +448,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
         result.needsNetwork = network.state == .on
         result.timeoutMinutes = Int(timeout.stringValue) ?? 0
         result.catchUpLimitHours = limitEnabled.state == .on ? (Int(limit.stringValue) ?? 0) : nil
+        result.retry = retryEnabled.state == .on
+            ? TaskRetryPolicy(count: Int(retryCount.stringValue) ?? 0, delayMinutes: Int(retryDelay.stringValue) ?? 0) : nil
         let pathValue = path.stringValue.trimmingCharacters(in: .whitespaces)
         result.path = pathValue.isEmpty ? nil : pathValue
         if !environment.string.hasSameUTF8(as: initialEnvironment) {
@@ -464,6 +478,8 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     /// Controls whose availability depends on other fields.
     private func updateDependentControls() {
         limit.isEnabled = !saveInFlight && limitEnabled.state == .on
+        retryCount.isEnabled = !saveInFlight && retryEnabled.state == .on
+        retryDelay.isEnabled = retryCount.isEnabled
         let minutes = enteredIntervalMinutes
         let alignable = TaskSchedule.canAlign(minutes: minutes)
         onClock.isEnabled = !saveInFlight && alignable
@@ -608,7 +624,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     private func setSaveInFlight(_ saving: Bool) {
         saveInFlight = saving
         let controls: [NSControl] = [
-            name, mode, executable, folder, kind, every, unit, time, network, timeout, limitEnabled, path, cancelButton,
+            name, mode, executable, folder, kind, every, unit, time, network, timeout, limitEnabled, retryEnabled, path, cancelButton,
             keepAwake, acOnly
         ]
         for control in controls { control.isEnabled = !saving }

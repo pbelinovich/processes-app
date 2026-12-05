@@ -251,6 +251,8 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     var timeoutMinutes: Int = 15
     /// nil: always catch up once after a miss; otherwise skip a slot that is older than this.
     var catchUpLimitHours: Int? = nil
+    /// nil: no retries. Otherwise a Failed or Could not start attempt is retried (see TaskRetry.swift).
+    var retry: TaskRetryPolicy? = nil
     /// nil: the default PATH below.
     var path: String? = nil
     var environment: [String: String] = [:]
@@ -341,6 +343,7 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         }
         if !(1...24 * 60).contains(timeoutMinutes) { errors.append("Timeout must be 1–1440 minutes.") }
         if let limit = catchUpLimitHours, limit < 1 { errors.append("The catch-up limit must be at least 1 hour.") }
+        if let retry, !retry.isValid { errors.append(TaskRetryPolicy.rangeProblem) }
         for (key, value) in environment.sorted(by: { $0.key < $1.key }) {
             if key.isEmpty || key.contains("=") || key.contains(where: \.isWhitespace) { errors.append("Invalid variable name: \(key)") }
             if Self.looksSecret(key, value: value) {
@@ -378,7 +381,8 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
             lhs.environment.hasSameUTF8(as: rhs.environment) && lhs.schedule == rhs.schedule && lhs.enabled == rhs.enabled &&
             lhs.needsNetwork == rhs.needsNetwork && lhs.timeoutMinutes == rhs.timeoutMinutes &&
             lhs.catchUpLimitHours == rhs.catchUpLimitHours && lhs.scheduleRevision == rhs.scheduleRevision && lhs.creationID == rhs.creationID &&
-            lhs.hasSamePowerAndSecrets(as: rhs)
+            lhs.hasSamePowerAndSecrets(as: rhs) &&
+            lhs.retry == rhs.retry
     }
 
     func hasSameExecutionContext(as other: Self) -> Bool {
@@ -409,6 +413,7 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         copy(\.needsNetwork, equal: ==)
         copy(\.timeoutMinutes, equal: ==)
         copy(\.catchUpLimitHours, equal: ==)
+        copy(\.retry, equal: ==)
         copy(\.path, equal: Self.samePath)
         copy(\.environment) { $0.hasSameUTF8(as: $1) }
         copy(\.keepAwake, equal: ==)
@@ -513,6 +518,7 @@ extension TaskDefinition {
         case id, name, mode, executable, arguments, script, workingDirectory, schedule, enabled, needsNetwork
         case timeoutMinutes, catchUpLimitHours, path, environment, scheduleRevision, creationID
         case keepAwake, onlyOnACPower, keychainEnvironment
+        case retry
     }
 
     /// Only name, workingDirectory and schedule are required; everything else has the documented default.
@@ -530,6 +536,7 @@ extension TaskDefinition {
         needsNetwork = try values.decodeIfPresent(Bool.self, forKey: .needsNetwork) ?? false
         timeoutMinutes = try values.decodeIfPresent(Int.self, forKey: .timeoutMinutes) ?? 15
         catchUpLimitHours = try values.decodeIfPresent(Int.self, forKey: .catchUpLimitHours)
+        retry = try values.decodeIfPresent(TaskRetryPolicy.self, forKey: .retry)
         path = try values.decodeIfPresent(String.self, forKey: .path)
         environment = try values.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
         scheduleRevision = try values.decodeIfPresent(TaskScheduleRevision.self, forKey: .scheduleRevision)
@@ -556,7 +563,7 @@ enum RunStatus: String, Codable, Sendable {
     var isFailure: Bool { self == .failed || self == .timedOut || self == .launchFailed || self == .interrupted }
 }
 
-enum RunTrigger: String, Codable, Sendable { case scheduled, catchUp, manual }
+enum RunTrigger: String, Codable, Sendable { case scheduled, catchUp, manual, retry }
 
 struct RunRecord: Codable, Equatable, Sendable, Identifiable {
     static let maxDuration: TimeInterval = 366 * 86_400
@@ -568,7 +575,7 @@ struct RunRecord: Codable, Equatable, Sendable, Identifiable {
 
     var hasValidValues: Bool {
         startedAt.isTaskTimestamp && slot?.isTaskTimestamp != false && Self.displaySeconds(duration) != nil &&
-            skippedCount.map { $0 >= 1 } != false
+            skippedCount.map { $0 >= 1 } != false && retry?.isValid != false
     }
     var id: String
     var slot: Date?
@@ -584,6 +591,8 @@ struct RunRecord: Codable, Equatable, Sendable, Identifiable {
     /// Set only on a Skipped record for slots that passed while a run was in progress: consecutive
     /// overlap skips share one record (its `slot` and `startedAt` are the latest). nil in older state files.
     var skippedCount: Int? = nil
+    /// Set on runs with the `.retry` trigger.
+    var retry: RetryAttempt? = nil
 
     static let overlapReason = "The previous run was still in progress."
 
@@ -618,6 +627,8 @@ struct CurrentRun: Codable, Equatable, Sendable {
     var logPath: String? = nil
     /// The limit supplied to the launcher, saved with the PID before resume.
     var launchTimeoutMinutes: Int? = nil
+    /// Set on claims with the `.retry` trigger.
+    var retry: RetryAttempt? = nil
 
     var hasValidTimestamps: Bool {
         claimedAt.isTaskTimestamp && slot?.isTaskTimestamp != false && startedAt?.isTaskTimestamp != false
@@ -630,13 +641,13 @@ extension CurrentRun {
                 summary: String?, logPath: String?) -> RunRecord {
         RunRecord(id: runID, slot: slot, trigger: trigger, startedAt: startedAt,
                   duration: min(RunRecord.maxDuration, max(0, duration)), status: status,
-                  exitCode: exitCode, signal: signal, summary: summary, logPath: logPath)
+                  exitCode: exitCode, signal: signal, summary: summary, logPath: logPath, retry: retry)
     }
 }
 
 extension CurrentRun {
     private enum CodingKeys: String, CodingKey {
-        case runID, slot, trigger, claimedAt, startedAt, pid, pidStartSeconds, pidStartMicroseconds, logPath, launchTimeoutMinutes
+        case runID, slot, trigger, claimedAt, startedAt, pid, pidStartSeconds, pidStartMicroseconds, logPath, launchTimeoutMinutes, retry
     }
 
     init(from decoder: Decoder) throws {
@@ -654,6 +665,7 @@ extension CurrentRun {
         if let timeout = try? fields.decode(Int.self, forKey: .launchTimeoutMinutes), (1...1440).contains(timeout) {
             launchTimeoutMinutes = timeout
         }
+        retry = try? fields.decode(RetryAttempt.self, forKey: .retry)
     }
 }
 
@@ -669,12 +681,14 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
     var history: [RunRecord] = []
     var scheduleRevisionID: UUID? = nil
     var creationID: UUID? = nil
+    /// A retry after a failed attempt, waiting for its time. Never set while a run is claimed.
+    var pendingRetry: PendingRetry? = nil
 
     static let historyLimit = 50
 
     var hasValidValues: Bool {
         anchor.isTaskTimestamp && lastDueAt?.isTaskTimestamp != false && lastStartedAt?.isTaskTimestamp != false &&
-            current?.hasValidTimestamps != false && history.allSatisfy(\.hasValidValues)
+            current?.hasValidTimestamps != false && history.allSatisfy(\.hasValidValues) && pendingRetry?.isValid != false
     }
 
     mutating func append(_ record: RunRecord) {

@@ -189,6 +189,12 @@ final class TaskScheduler {
         return ScheduleRules.nextRun(task, state: taskState, now: now(), calendar: calendar())
     }
 
+    /// A retry the scheduler will start after a failed attempt (it may be overdue while the timer catches up).
+    func pendingRetry(_ id: String) -> PendingRetry? {
+        guard let task = config.tasks.first(where: { $0.id == id }), let taskState = state.tasks[id] else { return nil }
+        return ScheduleRules.pendingRetry(task, state: taskState)
+    }
+
     func status(_ id: String) -> TaskDisplayStatus {
         guard let task = config.tasks.first(where: { $0.id == id }) else { return .disabled }
         if snapshot.waitingForNetwork.contains(id) { return .waitingForNetwork }

@@ -221,14 +221,31 @@ extension TaskEngine {
                 state.tasks[task.id] = taskState
                 dirty = true
             }
+            if let retry = taskState.pendingRetry, retry.at > future {
+                taskState.pendingRetry?.at = wholeSecond(date)
+                state.tasks[task.id] = taskState
+                dirty = true
+            }
             switch ScheduleRules.decide(task, state: taskState, now: date, calendar: calendar) {
-            case .none: break
+            case .none:
+                // An AC-only task drops a retry that falls due on battery, as it skips a slot.
+                if retryIsDue(task, at: date), skipsOnBattery(task, cache: &onBattery) {
+                    taskState.pendingRetry = nil
+                    state.tasks[task.id] = taskState
+                    dirty = true
+                } else if let claim = claimDueRetry(task, at: date) {
+                    claims.append(claim)
+                    dirty = true
+                }
             case .skip(let slot, let reason):
                 recordSkip(in: &taskState, slot: slot, at: date, reason: reason)
+                // A regular slot that comes due supersedes a pending retry, even when it is skipped.
+                taskState.pendingRetry = nil
                 state.tasks[task.id] = taskState
                 dirty = true
             case .run(let slot, _) where skipsOnBattery(task, cache: &onBattery):
                 taskState.recordBatterySkip(id: shortID(), slot: slot, at: date)
+                taskState.pendingRetry = nil
                 state.tasks[task.id] = taskState
                 dirty = true
             case .run(let slot, let catchUp):
@@ -239,8 +256,10 @@ extension TaskEngine {
             }
         }
         if dirty { commitClaims(claims) }
-        let wake = config.tasks.compactMap { task in
-            state.tasks[task.id].flatMap { ScheduleRules.nextRun(task, state: $0, now: date, calendar: calendar) }
+        // One timer for the nearest event: a schedule slot or a pending retry.
+        let wake = config.tasks.flatMap { task in
+            [state.tasks[task.id].flatMap { ScheduleRules.nextRun(task, state: $0, now: date, calendar: calendar) }, retryWake(task)]
+                .compactMap { $0 }
         }.filter { $0 > date }.min()
         nextWake = wake
         notify()

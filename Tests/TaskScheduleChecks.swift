@@ -44,6 +44,7 @@ func checkDefinitionFieldCoverage() {
         "creationID": { $0.creationID = UUID() },
         "keepAwake": { $0.keepAwake.toggle() }, "onlyOnACPower": { $0.onlyOnACPower.toggle() },
         "keychainEnvironment": { $0.keychainEnvironment = ["GH_TOKEN": KeychainRef(service: "github", account: "me")] },
+        "retry": { $0.retry = TaskRetryPolicy(count: 2, delayMinutes: 5) },
     ]
     let nulMutations: [String: (inout TaskDefinition) -> Void] = [
         "id": { $0.id += "\0" }, "name": { $0.name += "\0" }, "executable": { $0.executable += "\0" },
@@ -262,6 +263,40 @@ func checkAlignedRandomSchedules() {
     print("PASS: \(cases) random aligned schedules: latestSlot matches iterated nextSlot and the daily DST rules")
 }
 
+/// TASK-R7-7/8: old tasks.json schedules decode unchanged; the new keys are written only when set.
+func checkScheduleEncoding() {
+    func json(_ value: some Encodable) -> String { String(decoding: try! TaskStore.encoder.encode(value), as: UTF8.self) }
+    func decode<T: Decodable>(_ type: T.Type, _ text: String) -> T { try! TaskStore.decoder.decode(type, from: Data(text.utf8)) }
+    expect(decode(TaskSchedule.self, #"{"interval":{"minutes":60}}"#) == .interval(minutes: 60), "a legacy interval decodes unaligned")
+    expect(decode(TaskSchedule.self, #"{"interval":{"minutes":15,"alignToClock":true}}"#) == .interval(minutes: 15, alignToClock: true),
+           "alignToClock decodes")
+    expect(decode(TaskSchedule.self, #"{"daily":{"hour":9,"minute":30}}"#) == .daily(hour: 9, minute: 30)
+           && decode(TaskSchedule.self, #"{"weekly":{"weekdays":[2,6],"hour":9,"minute":30}}"#) == .weekly(weekdays: [2, 6], hour: 9, minute: 30),
+           "daily and weekly decode as before")
+    expect(!json(TaskSchedule.interval(minutes: 60)).contains("alignToClock") && json(TaskSchedule.interval(minutes: 60, alignToClock: true)).contains("alignToClock"),
+           "alignToClock is written only when set")
+    for schedule in [TaskSchedule.interval(minutes: 60), .interval(minutes: 30, alignToClock: true), .daily(hour: 1, minute: 2),
+                     .weekly(weekdays: [1, 7], hour: 3, minute: 4)] {
+        expect(decode(TaskSchedule.self, json(schedule)) == schedule, "\(schedule) round-trips")
+    }
+    for broken in [#"{}"#, #"{"interval":{"minutes":5},"daily":{"hour":1,"minute":0}}"#, #"{"interval":{}}"#] {
+        expect((try? TaskStore.decoder.decode(TaskSchedule.self, from: Data(broken.utf8))) == nil, "\(broken) is rejected")
+    }
+    let legacy = decode(TaskDefinition.self, #"{"name":"Old","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"interval":{"minutes":90}}}"#)
+    expect(legacy.retry == nil && legacy.schedule == .interval(minutes: 90), "a legacy task has no retry and an unaligned interval")
+    expect(!json(legacy).contains("retry"), "no retry key is written for a task without retries")
+    let withRetry = decode(TaskDefinition.self, #"{"name":"New","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"daily":{"hour":1,"minute":0}},"retry":{"count":3,"delayMinutes":5}}"#)
+    expect(withRetry.retry == TaskRetryPolicy(count: 3, delayMinutes: 5) && withRetry.validationErrors.isEmpty, "retry decodes and validates")
+    for (count, delay) in [(0, 5), (6, 5), (3, 0), (3, 61)] {
+        var invalid = withRetry
+        invalid.retry = TaskRetryPolicy(count: count, delayMinutes: delay)
+        expect(invalid.validationErrors == [TaskRetryPolicy.rangeProblem], "retry \(count)×\(delay) is refused")
+    }
+    let legacyState = decode(TaskRuntimeState.self, #"{"anchor":1800000000,"history":[{"id":"a","trigger":"scheduled","startedAt":1800000000,"duration":1,"status":"failed"}]}"#)
+    expect(legacyState.pendingRetry == nil && legacyState.history.first?.retry == nil, "legacy runtime state has no retry fields")
+    print("PASS: schedule and retry encoding is backward compatible (legacy JSON decodes unchanged, new keys only when set)")
+}
+
 @main
 enum TaskScheduleChecks {
     static func main() {
@@ -404,5 +439,6 @@ enum TaskScheduleChecks {
         checkRandomSchedules()
         checkClockAlignedSchedules()
         checkAlignedRandomSchedules()
+        checkScheduleEncoding()
     }
 }

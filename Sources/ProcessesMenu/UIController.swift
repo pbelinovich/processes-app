@@ -69,7 +69,7 @@ enum ProcessRow {
                 Self.sameEntries(lhs.tree, rhs.tree, descriptions: true)
         case (.task(let lhs, let lhsExpanded), .task(let rhs, let rhsExpanded)):
             lhsExpanded == rhsExpanded && lhs.task == rhs.task && lhs.status == rhs.status &&
-                lhs.nextRun == rhs.nextRun && lhs.lastAttempt?.summary == rhs.lastAttempt?.summary &&
+                lhs.nextRun == rhs.nextRun && lhs.pendingRetry == rhs.pendingRetry && lhs.lastAttempt?.summary == rhs.lastAttempt?.summary &&
                 lhs.dateContext == rhs.dateContext
         case (.taskDetails(let lhs, let lhsFull), .taskDetails(let rhs, let rhsFull)):
             lhsFull == rhsFull && lhs == rhs

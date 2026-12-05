@@ -239,6 +239,7 @@ enum TaskCLI {
                                      "argv": task.argv(), "workingDirectory": task.expandedWorkingDirectory]
         let problems = task.configurationProblems
         if !problems.isEmpty { result["problems"] = problems }
+        if let retry = task.retry { result["retry"] = ["count": retry.count, "delayMinutes": retry.delayMinutes] }
         guard let snapshot else { return result }
         var state = snapshot.file.tasks[task.id]
         if state?.creationID != task.creationID { state = nil }
@@ -252,11 +253,15 @@ enum TaskCLI {
         if let state, let next = ScheduleRules.nextRun(task, state: state, now: environment.now(), calendar: environment.calendar) {
             result["nextRun"] = localISO.string(from: next)
         }
+        if let state, let retry = ScheduleRules.pendingRetry(task, state: state) {
+            result["pendingRetry"] = ["at": localISO.string(from: retry.at), "attempt": retry.attempt.number, "of": retry.attempt.total]
+        }
         if let last = state?.history.last {
             var run: [String: Any] = ["status": last.status.rawValue, "startedAt": localISO.string(from: last.startedAt),
                                       "durationSeconds": RunRecord.displaySeconds(last.duration) ?? 0]
             if let code = last.exitCode { run["exitCode"] = Int(code) }
             if let summary = last.summary { run["summary"] = summary }
+            if let retry = last.retry { run["retry"] = retry.label }
             if let log = last.logPath { run["log"] = log }
             result["lastRun"] = run
         }
@@ -308,6 +313,7 @@ enum TaskCLI {
 
       --tasks-help                 this text
       --list-tasks                 JSON: id, name, enabled, schedule, argv, folder, nextRun, lastRun, running,
+                                   retry, pendingRetry (time and number of a retry after a failure),
                                    problems (a task with problems is never run; fix it with --update-task)
       --add-task <file.json|->     add one task from a JSON object (- reads stdin); prints the saved task
       --update-task <file.json|->  change a task: give "id" plus only the fields to change
@@ -331,6 +337,7 @@ enum TaskCLI {
         "needsNetwork": true,                    // optional, default false: waits up to 60 s for a network
         "timeoutMinutes": 15,                    // optional, default 15 (1–1440)
         "catchUpLimitHours": 6,                  // optional: skip a missed run older than this; default always catch up once
+        "retry": {"count": 3, "delayMinutes": 5}, // optional: after Failed or Could not start, retry 1–5 times, 1–60 min apart
         "enabled": true,                         // optional, default true
         "environment": {"MODE": "fast"},         // optional; never secrets
         "keychainEnvironment": {"GH_TOKEN": {"service": "github", "account": "me"}},
@@ -342,6 +349,8 @@ enum TaskCLI {
       }
     Schedules (local time):
       {"interval": {"minutes": 90}}                               every N minutes (use 60·N for hours)
+      {"interval": {"minutes": 15, "alignToClock": true}}         on the clock: :00, :15, :30, :45 from local midnight
+                                                                  (the interval must divide 24 h: 5, 10, 15, 30 min, 1, 2, 6 h …)
       {"daily": {"hour": 12, "minute": 0}}                        every day
       {"weekly": {"weekdays": [2, 4, 6], "hour": 9, "minute": 30}}  1 = Sunday, 2 = Monday … 7 = Saturday
     Shell only when needed: "mode": "shell", "script": "cd sub && make report" (runs /bin/zsh -c <script>).
@@ -349,8 +358,6 @@ enum TaskCLI {
     Rules:
       - With Processes closed, "running" is true only for a verified surviving process.
       - Runs as the current user. sudo/doas are refused. Do not put passwords or tokens in arguments or environment
-      {"interval": {"minutes": 15, "alignToClock": true}}         on the clock: :00, :15, :30, :45 from local midnight
-                                                                  (the interval must divide 24 h: 5, 10, 15, 30 min, 1, 2, 6 h …)
         (names ending in TOKEN, PASSWORD, API_KEY, SECRET … and arguments like --token=… are refused; names ending in
         _FILE, _DIR or _PATH are fine). Use "keychainEnvironment" for secrets: only the Keychain service/account is
         stored; the value is read when the run starts and passed to the command only. The user creates the item:
@@ -358,6 +365,8 @@ enum TaskCLI {
         A missing or denied item makes the run "Could not start" (launchFailed). macOS may ask the user once to allow
         Processes to read the item. A name must not be in both "environment" and "keychainEnvironment".
       - A missed run (sleep, shutdown, app closed) runs once when the app is back; overlapping runs are skipped.
+      - Retries (with "retry") follow Failed and Could not start only, never Timed out, Stopped or Interrupted. They do
+        not use up a scheduled run; a regular run that comes due, Run now, disabling or editing the command cancels them.
       - Exit code 0 = success. The last stdout line "STATUS: <text>" (or, without one, the last such stderr line)
         is shown as the run's summary.
       - Logs: ~/Library/Application Support/Processes/Logs/ (a separate directory per task, one file per run, 5 MB cap, newest 50 kept).
