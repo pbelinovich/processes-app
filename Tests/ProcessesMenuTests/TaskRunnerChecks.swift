@@ -125,6 +125,23 @@ struct TaskRunnerChecks {
         streamLog.close()
     }
 
+    /// Task runner: the exit time is taken when the child exits, not when the suspended spawn is reported
+    @Test func durationCountsFromResumeToExit() async throws {
+        let h = try RunnerHarness()
+        let sleeper = h.request(["/bin/sleep", "1"])
+        let run = try h.launcher.launch(sleeper)
+        // Give the exit waiter time to observe the suspended child before it resumes.
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let resumed = Date()
+        run.resume()
+        let outcome = await run.waitForExit()
+        let measured = outcome.endedAt.map { $0.timeIntervalSince(resumed) } ?? -1
+        expect(outcome.status == .succeeded && measured >= 0.9 && measured < 5,
+               "a 1 s child ends about 1 s after resume, not before it ran (measured \(measured) s)")
+        let footer = h.log(sleeper).split(separator: "\n").last.map(String.init) ?? ""
+        expect(!footer.contains("after 0.0 s") && footer.contains("succeeded"), "the log footer reports the real duration: \(footer)")
+    }
+
     /// Task runner: non-zero exit, arguments are not interpreted by a shell, embedded NUL is rejected
     @Test func failureArgumentsAndEmbeddedNUL() async throws {
         let h = try RunnerHarness()

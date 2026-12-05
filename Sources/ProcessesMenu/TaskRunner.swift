@@ -414,10 +414,25 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
             // Never block while holding the lock: resume() and stop() need it.
             var info = siginfo_t()
             var waitFailed: Int32 = 0
-            while waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) != 0 {
-                if errno == EINTR { continue }
-                waitFailed = errno
-                break
+            // macOS reports the suspended spawn (and later continue) through waitid even when only
+            // WEXITED is requested. Consume those notifications and keep waiting for a real exit,
+            // otherwise the exit time would be taken before the child ever ran.
+            var consumedNotifications = 0
+            while true {
+                if waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) != 0 {
+                    if errno == EINTR { continue }
+                    waitFailed = errno
+                    break
+                }
+                if info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED { break }
+                var consumed = siginfo_t()
+                _ = waitid(P_PID, id_t(pid), &consumed, WSTOPPED | WCONTINUED | WNOHANG)
+                consumedNotifications += 1
+                if consumedNotifications > 1000 {
+                    waitFailed = EAGAIN
+                    break
+                }
+                usleep(1000)
             }
             let observedExit = waitFailed == 0 ? Date() : nil
             if waitFailed != 0 { log.note("waitid failed (\(String(cString: strerror(waitFailed)))); polling for exit") }
