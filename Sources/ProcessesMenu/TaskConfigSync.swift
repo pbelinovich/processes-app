@@ -116,8 +116,16 @@ extension TaskEngine {
                 runtime.anchor = anchor
                 runtime.lastDueAt = nil
             }
-            if let retry = runtime.pendingRetry, !ScheduleRules.keepsPendingRetry(retry, task: task, previous: previous) {
-                runtime.pendingRetry = nil
+            if let retry = runtime.pendingRetry {
+                if ScheduleRules.keepsPendingRetry(retry, task: task, previous: previous), let policy = task.retry {
+                    // A changed count changes the total: retry 1/3 becomes 1/2.
+                    runtime.pendingRetry?.attempt.total = policy.count
+                } else {
+                    runtime.pendingRetry = nil
+                }
+            }
+            if let attempt = runtime.current?.retry, let policy = task.retry, attempt.number <= policy.count {
+                runtime.current?.retry?.total = policy.count
             }
             state.tasks[task.id] = runtime
             guard let launch = pending[task.id], let current = runtime.current else { continue }
@@ -132,7 +140,14 @@ extension TaskEngine {
                     cancelPending(task.id, reason: "Disabled before it started.")
                     continue
                 }
-                if previous?.scheduleRevision?.id != task.scheduleRevision?.id || previous?.schedule != task.schedule {
+                // A claimed retry, like a pending one, belongs to no schedule slot: a schedule edit keeps it,
+                // but it goes with the command, environment or policy that earned it.
+                if current.trigger == .retry {
+                    if let attempt = current.retry, !ScheduleRules.keepsRetry(attempt, task: task, previous: previous) {
+                        cancelPending(task.id, reason: "The task changed before the retry started.")
+                        continue
+                    }
+                } else if previous?.scheduleRevision?.id != task.scheduleRevision?.id || previous?.schedule != task.schedule {
                     cancelPending(task.id, reason: "The schedule changed before the run started.")
                     continue
                 }

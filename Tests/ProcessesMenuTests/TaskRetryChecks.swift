@@ -105,6 +105,70 @@ private final class SwitchablePower: TaskPowerControl, @unchecked Sendable {
 
 private let failed = RunOutcome(status: .failed, exitCode: 2)
 
+/// Keeps running until stopped, then ends Failed: a non-zero exit that races the person's Stop.
+private final class RacingStopRun: RunningTask, @unchecked Sendable {
+    let pid: pid_t = 42_001
+    let pidStartSeconds: UInt64 = 1_000
+    let pidStartMicroseconds: UInt64 = 7
+    private let lock = NSLock()
+    private var outcome: RunOutcome?
+    private var waiters: [CheckedContinuation<RunOutcome, Never>] = []
+
+    func tail(_ count: Int) -> [String] { [] }
+    func resume() {}
+    func abortBeforeResume() { finish(RunOutcome(status: .launchFailed)) }
+    func stop() { finish(RunOutcome(status: .failed, exitCode: 1)) }
+    private func finish(_ value: RunOutcome) {
+        let ready = lock.withLock { () -> [CheckedContinuation<RunOutcome, Never>] in
+            guard outcome == nil else { return [] }
+            outcome = value
+            defer { waiters.removeAll() }
+            return waiters
+        }
+        ready.forEach { $0.resume(returning: value) }
+    }
+    func waitForExit() async -> RunOutcome {
+        await withCheckedContinuation { continuation in
+            let done = lock.withLock {
+                if outcome == nil { waiters.append(continuation) }
+                return outcome
+            }
+            if let done { continuation.resume(returning: done) }
+        }
+    }
+}
+
+private final class RacingStopLauncher: TaskLauncher, @unchecked Sendable {
+    func launch(_ request: LaunchRequest) throws -> any RunningTask { RacingStopRun() }
+    func adopt(pid: pid_t, seconds: UInt64, microseconds: UInt64, timeout: TimeInterval, logURL: URL?, marker: String?) -> (any RunningTask)? { nil }
+}
+
+/// Online while open; while closed, a network wait lasts until the gate opens.
+private final class GatedNetwork: NetworkWaiter, @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = true
+    private var waiters: [CheckedContinuation<Bool, Never>] = []
+
+    func close() { lock.withLock { isOpen = false } }
+    func open() {
+        let ready = lock.withLock { () -> [CheckedContinuation<Bool, Never>] in
+            isOpen = true
+            defer { waiters.removeAll() }
+            return waiters
+        }
+        ready.forEach { $0.resume(returning: true) }
+    }
+    func waitForNetwork(timeout: TimeInterval) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let open = lock.withLock {
+                if !isOpen { waiters.append(continuation) }
+                return isOpen
+            }
+            if open { continuation.resume(returning: true) }
+        }
+    }
+}
+
 @MainActor
 private func makeScheduler(_ store: TaskStore, _ launcher: PlannedLauncher, _ clock: Clock, online: Bool = true) async -> TaskScheduler {
     let scheduler = TaskScheduler(store: store, launcher: launcher, network: FixedNetwork(online: online),
@@ -358,5 +422,89 @@ final class TaskRetryChecks {
         await step(scheduler, clock, to: at("2026-12-01 12:06"))
         let requests = launcher.requests
         expect(requests.count == 2 && requests[1].notes.contains { $0.contains("no network") }, "a retry waits for the network like any run")
+    }
+
+    /// TASK-R8-4: changing the Keychain references drops a pending retry, like a command or environment edit.
+    @Test func keychainChangeDropsPendingRetry() async throws {
+        let store = freshStore(), launcher = PlannedLauncher(), clock = Clock(at("2026-12-01 09:00"))
+        let scheduler = await makeScheduler(store, launcher, clock)
+        var job = task("Secrets", .daily(hour: 12, minute: 0))
+        job.keychainEnvironment = ["API_TOKEN": KeychainRef(service: "svc", account: "me")]
+        try await scheduler.add(job)
+        launcher.then(nil)
+        await step(scheduler, clock, to: at("2026-12-01 12:00:01"))
+        expect(scheduler.pendingRetry(job.id) != nil, "a failed attempt planned a retry")
+        var edited = try #require(scheduler.tasks.first { $0.id == job.id })
+        edited.keychainEnvironment = ["API_TOKEN": KeychainRef(service: "svc", account: "other")]
+        try await scheduler.update(edited, original: try #require(scheduler.tasks.first { $0.id == job.id }))
+        expect(scheduler.runtime(job.id)?.pendingRetry == nil, "a changed Keychain account drops the retry")
+    }
+
+    /// TASK-R8-4: a lower retry count recomputes the total of a pending retry; one it no longer covers is dropped.
+    @Test func retryCountChangeRecomputesPendingTotal() async throws {
+        let store = freshStore(), launcher = PlannedLauncher(), clock = Clock(at("2026-12-01 09:00"))
+        let scheduler = await makeScheduler(store, launcher, clock)
+        let job = task("Count", .daily(hour: 12, minute: 0))
+        try await scheduler.add(job)
+        launcher.then(failed, failed)
+        await step(scheduler, clock, to: at("2026-12-01 12:00:01"))
+        expect(scheduler.pendingRetry(job.id)?.attempt.label == "retry 1/3", "retry 1/3 pending")
+        var fewer = try #require(scheduler.tasks.first { $0.id == job.id })
+        fewer.retry = TaskRetryPolicy(count: 2, delayMinutes: 5)
+        try await scheduler.update(fewer, original: try #require(scheduler.tasks.first { $0.id == job.id }))
+        expect(scheduler.pendingRetry(job.id)?.attempt.label == "retry 1/2" && scheduler.runtime(job.id)?.pendingRetry?.attempt.total == 2,
+               "3 → 2 retries: the pending retry becomes 1/2: \(String(describing: scheduler.runtime(job.id)?.pendingRetry))")
+        await step(scheduler, clock, to: at("2026-12-01 12:05:02"))
+        expect(history(scheduler, job.id).last?.retry?.label == "retry 1/2" && scheduler.pendingRetry(job.id)?.attempt.label == "retry 2/2",
+               "the retry runs as 1/2 and plans 2/2")
+        var one = try #require(scheduler.tasks.first { $0.id == job.id })
+        one.retry = TaskRetryPolicy(count: 1, delayMinutes: 5)
+        try await scheduler.update(one, original: try #require(scheduler.tasks.first { $0.id == job.id }))
+        expect(scheduler.runtime(job.id)?.pendingRetry == nil, "2 → 1 retries: retry 2 is no longer covered and is dropped")
+    }
+
+    /// TASK-R8-4: a retry claimed and waiting for the network survives a schedule edit, as a not-yet-due retry does.
+    @Test func claimedRetrySurvivesScheduleEdit() async throws {
+        let store = freshStore(), launcher = PlannedLauncher(), clock = Clock(at("2026-12-01 09:00")), network = GatedNetwork()
+        let scheduler = TaskScheduler(store: store, launcher: launcher, network: network, now: { clock.now }, calendar: { clock.calendar })
+        await scheduler.start()
+        var job = task("Claimed", .daily(hour: 12, minute: 0))
+        job.needsNetwork = true
+        try await scheduler.add(job)
+        launcher.then(failed)
+        await step(scheduler, clock, to: at("2026-12-01 12:00:01"))
+        expect(scheduler.pendingRetry(job.id) != nil, "retry pending")
+        network.close()
+        clock.now = at("2026-12-01 12:05:02")
+        await scheduler.evaluate()
+        expect(scheduler.runtime(job.id)?.current?.trigger == .retry, "the retry is claimed and waits for the network")
+        var moved = try #require(scheduler.tasks.first { $0.id == job.id })
+        moved.schedule = .daily(hour: 13, minute: 0)
+        try await scheduler.update(moved, original: try #require(scheduler.tasks.first { $0.id == job.id }))
+        expect(scheduler.runtime(job.id)?.current?.trigger == .retry, "a schedule edit keeps the claimed retry")
+        network.open()
+        await scheduler.waitUntilIdle()
+        let last = history(scheduler, job.id).last
+        expect(launcher.requests.count == 2 && last?.trigger == .retry && last?.status == .succeeded,
+               "the claimed retry ran after the edit: \(String(describing: last))")
+    }
+
+    /// TASK-R8-4: a Stop that races a non-zero exit ends Failed but plans no retry.
+    @Test func userStopRacingFailureEarnsNoRetry() async throws {
+        let store = freshStore(), clock = Clock(at("2026-12-01 09:00"))
+        let scheduler = TaskScheduler(store: store, launcher: RacingStopLauncher(), network: FixedNetwork(online: true),
+                                      now: { clock.now }, calendar: { clock.calendar })
+        await scheduler.start()
+        let job = task("Raced", .daily(hour: 12, minute: 0))
+        try await scheduler.add(job)
+        try await scheduler.runNow(job.id)
+        for _ in 0..<500 where scheduler.tail(job.id) == nil {
+            await scheduler.evaluate()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await scheduler.stop(job.id)
+        await scheduler.waitUntilIdle()
+        expect(history(scheduler, job.id).last?.status == .failed, "the exit raced the stop and the run ended Failed")
+        expect(scheduler.runtime(job.id)?.pendingRetry == nil, "a run the person stopped is never retried")
     }
 }

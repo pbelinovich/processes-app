@@ -87,6 +87,8 @@ final class TaskEngine: @unchecked Sendable {
     var preparationSlots: Set<String> = []
     var prepared: [PreparedLaunch] = []
     var completions: [Completion] = []
+    /// Running runs the person asked to stop: whatever their outcome (a non-zero exit can race the signal), they earn no retry.
+    var stopRequests: Set<String> = []
     var started = false
     var configWatcher: DispatchSourceFileSystemObject?
     var configStamp: TaskStore.ConfigStamp?
@@ -392,7 +394,11 @@ extension TaskEngine {
         guard let current = config.tasks.first(where: { $0.id == id }) else { throw EditError.unknownTask }
         guard current.creationID == task.creationID else { throw EditError.staleTask }
         guard let runID, state.tasks[id]?.current?.runID == runID else { throw EditError.runChanged }
-        if let handle = running[id] { handle.stop(); return }
+        if let handle = running[id] {
+            stopRequests.insert(runID)
+            handle.stop()
+            return
+        }
         if pending[id] != nil {
             cancelPending(id, reason: "Stopped before the run started.")
             persist()

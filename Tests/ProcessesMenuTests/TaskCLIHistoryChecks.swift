@@ -98,7 +98,7 @@ struct TaskCLIHistoryChecks {
         expect(lines[0] == "Backup photos (backup): 5 runs, newest first", "history heading: \(lines[0])")
         expect(lines[1].hasPrefix("0. Running · ") && lines[1].hasSuffix("· scheduled · run ddd444"), "run in progress first: \(lines[1])")
         expect(lines[3].hasPrefix("1. Failed: signal 9 · "), "newest finished run is index 1: \(lines[3])")
-        expect(text.output.contains("2. Skipped ×2 · ") && text.output.contains("catchUp · run ccc333"), "skips keep their count and trigger")
+        expect(text.output.contains("2. Skipped ×2 · ") && text.output.contains("catch-up · run ccc333"), "skips keep their count and trigger, labelled as in the app")
         expect(text.output.contains("3. Failed: exit 1 · ") && text.output.contains("· 1 min 15 s · manual · run bbb222\n   disk full\n   log: \(f.failedLog)"),
                "failed run shows duration, trigger, summary and log: \(text.output)")
         expect(lines.last?.hasPrefix("   log: \(f.firstLog)") == true, "oldest run last")
@@ -107,7 +107,8 @@ struct TaskCLIHistoryChecks {
         expect(limited.code == 0, "json history succeeds: \(limited)")
         let runs = try #require(try JSONSerialization.jsonObject(with: Data(limited.output.utf8)) as? [[String: Any]])
         try #require(runs.count == 2, "limit counts the run in progress")
-        expect(runs.count == 2 && runs[0]["status"] as? String == "running" && runs[0]["index"] as? Int == 0, "limit counts the run in progress")
+        expect(runs.count == 2 && runs[0]["status"] as? String == "running" && runs[0]["index"] as? Int == 0
+               && runs[0]["phase"] as? String == "running", "limit counts the run in progress")
         expect(runs[1]["status"] as? String == "failed" && runs[1]["signal"] as? Int == 9 && runs[1]["result"] as? String == "Failed: signal 9" &&
                runs[1]["durationSeconds"] as? Int == 1 && runs[1]["trigger"] as? String == "scheduled", "json fields: \(runs[1])")
         expect(f.cli("--json", "--history", "backup").code == 2, "the command comes first")
@@ -115,6 +116,8 @@ struct TaskCLIHistoryChecks {
         try #require(full.count == 5, "full json history: \(full)")
         expect(full.count == 5 && full[3]["exitCode"] as? Int == 1 && full[3]["summary"] as? String == "disk full" &&
                full[3]["log"] as? String == f.failedLog && full[2]["skippedCount"] as? Int == 2, "full json history: \(full)")
+        expect(full[2]["trigger"] as? String == "catchUp" && full[2]["triggerLabel"] as? String == "catch-up" && full[1]["phase"] == nil,
+               "json keeps the stable trigger value and adds the display label: \(full[2])")
     }
 
     private func checkLog(_ f: HistoryFixture) {
@@ -161,6 +164,40 @@ struct TaskCLIHistoryChecks {
     }
 
     /// --log prints the selected run's log tail.
+    /// TASK-R8-4: index 0 is labelled by phase (waiting for network, starting, running); triggers use the app's labels.
+    @Test func claimPhaseAndTriggerLabels() throws {
+        let f = try HistoryFixture()
+        var network = f.backup
+        network.needsNetwork = true
+        func first(_ task: TaskDefinition, _ current: CurrentRun) throws -> (String, [String: Any], String) {
+            try f.store.save(TaskConfig(tasks: [task, f.fresh]))
+            var runtime = TaskRuntimeState(for: task, fallbackAnchor: f.base)
+            runtime.append(RunRecord(id: "r1", trigger: .retry, startedAt: f.base, duration: 1, status: .failed, exitCode: 1,
+                                     retry: RetryAttempt(number: 1, total: 3)))
+            runtime.current = current
+            try f.store.save(TaskStateFile(tasks: [task.id: runtime]))
+            let text = f.cli("--history", "backup").output
+            let json = try #require(try JSONSerialization.jsonObject(with: Data(f.cli("--history", "backup", "--json").output.utf8)) as? [[String: Any]])
+            return (text.components(separatedBy: "\n")[1], json[0], text)
+        }
+        let claimedAt = f.base.addingTimeInterval(600)
+        let waiting = try first(network, CurrentRun(runID: "c1", trigger: .retry, claimedAt: claimedAt, retry: RetryAttempt(number: 2, total: 3)))
+        expect(waiting.0.hasPrefix("0. Waiting for network · ") && waiting.0.contains("· retry 2/3 · run c1")
+               && waiting.1["phase"] as? String == "waitingForNetwork" && waiting.1["triggerLabel"] as? String == "retry 2/3",
+               "a claim without a process of a network task waits for the network: \(waiting)")
+        let starting = try first(network, CurrentRun(runID: "c2", trigger: .catchUp, claimedAt: claimedAt, pid: 4242,
+                                                     pidStartSeconds: 1, pidStartMicroseconds: 1))
+        expect(starting.0.hasPrefix("0. Starting · ") && starting.0.contains("· catch-up · run c2") && starting.1["phase"] as? String == "starting",
+               "a durable PID not yet resumed is starting: \(starting)")
+        let running = try first(network, CurrentRun(runID: "c3", trigger: .manual, claimedAt: claimedAt, startedAt: claimedAt))
+        expect(running.0.hasPrefix("0. Running · ") && running.0.contains("· manual · run c3") && running.1["phase"] as? String == "running",
+               "a started run is running: \(running)")
+        let preparing = try first(f.backup, CurrentRun(runID: "c4", trigger: .scheduled, claimedAt: claimedAt))
+        expect(preparing.0.hasPrefix("0. Starting · ") && preparing.0.contains("· scheduled · run c4"),
+               "a claim of a task that needs no network is being prepared: \(preparing)")
+        expect(preparing.2.contains("1. Failed: exit 1 · ") && preparing.2.contains("· retry 1/3 · run r1"), "retry records show retry n/N: \(preparing.2)")
+    }
+
     @Test func logPrintsSelectedRunTail() throws {
         checkLog(try HistoryFixture())
     }

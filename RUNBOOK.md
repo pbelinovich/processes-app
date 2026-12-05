@@ -38,15 +38,16 @@ The three December 2 review rounds and their corrective passes are complete on i
 - UI-R6, UI-R7-9. Task rows truncate on one line with the next run first; status symbols; durations as "1 min 05 s"; columnar history; literal `~` warning with "Expand ~"; "Save and Run"; overlay scrollers on the main list.
 - TASK-R7. Failure and recovery notifications (right-click menu setting); CLI `--history` and `--log`; per-task `keepAwake`, `onlyOnACPower`, `keychainEnvironment`; clock-aligned intervals; retry on failure (also after a failed manual run).
 - TEST-R8. The checks run under Swift Testing (`./scripts/test.sh --filter …`).
+- TASK-R8-4. Only the final failure of a retry chain is notified ("after N retries"); "back to normal" follows only an announced failure. Keychain edits drop a pending retry, a claimed retry survives schedule edits, a Stop that races a failing exit earns no retry, and a lower retry count recomputes the pending total. Details show Environment and Keychain rows; the row status follows the last attempt. `--list-tasks` adds power, network and Keychain settings and `lastAttempt`; `--history` labels claims by phase and triggers as the app does.
 
 Not verified on real hardware: notification display and click-through, the Keychain access prompt for an ad hoc-signed build (likely asked again after each rebuild), real IOKit sleep assertions and battery detection. Known limit: daily and weekly times inside Lord Howe's 30-minute DST gap skip that day.
 
 ## Verification
 
-Run `./scripts/test.sh` (Swift Testing; `--filter <Suite or test>` runs one) and `swift build --build-system native -c release`. When launching a development build for measurements, point `PROCESSES_SUPPORT_DIR` at an empty temporary directory.
+Run `./scripts/test.sh` (Swift Testing; `--filter <Suite or test>` runs one) and `swift build --build-system native -c release`. Both compile in the Swift 6 language mode of the package; the release build also checks the release configuration, which leaves out the debug-only fixtures. The test output can be piped or redirected to a file: the file size limit check sends the test process's own output through a pipe while the limit is set. When launching a development build for measurements, point `PROCESSES_SUPPORT_DIR` at an empty temporary directory.
 
-On `74208d9` the offscreen suite printed 79 PASS results. macOS omitted the environment of `/bin/sleep` for one conditional probe; the fixture executable covered marker parsing. The strict release build passed. With the popover closed, the release process used 0.17 seconds of CPU over 120 seconds (0.14% of one core). A CLI run of `/usr/bin/true` in a temporary store completed with exit code 0 and a populated next run.
+On `74208d9` the offscreen suite printed 79 PASS results. macOS omitted the environment of `/bin/sleep` for one conditional probe; the fixture executable covered marker parsing. The release build passed. With the popover closed, the release process used 0.17 seconds of CPU over 120 seconds (0.14% of one core). A CLI run of `/usr/bin/true` in a temporary store completed with exit code 0 and a populated next run.
 
 With the installed app's All Processes popover open, `./scripts/measure-open-cpu.py` measured 2.15 seconds of CPU over 120.0 seconds (1.79% of one core). No further CPU optimization is planned based on these results. Recheck idle CPU after changes to the UI or timers.
 
-On `66737b6` the Swift Testing suite passed 170 tests in 19 suites (about 39 s) on repeated runs, the strict release build passed, and the closed-popover release process used 0.12 seconds of CPU over 120 seconds (0.10% of one core).
+On `66737b6` the Swift Testing suite passed 170 tests in 19 suites (about 39 s) on repeated runs, the release build passed, and the closed-popover release process used 0.12 seconds of CPU over 120 seconds (0.10% of one core).

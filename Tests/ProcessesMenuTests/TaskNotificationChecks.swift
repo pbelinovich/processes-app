@@ -33,11 +33,14 @@ private final class Harness {
     }
 
     @discardableResult
-    func finish(_ id: String, _ status: RunStatus, exit: Int32? = nil, summary: String? = nil, trigger: RunTrigger = .scheduled) -> String {
+    func finish(_ id: String, _ status: RunStatus, exit: Int32? = nil, summary: String? = nil, trigger: RunTrigger = .scheduled,
+                retry: RetryAttempt? = nil, retryAhead: RetryAttempt? = nil) -> String {
         counter += 1
         let runID = "run\(counter)"
-        state.tasks[id]!.append(RunRecord(id: runID, trigger: trigger, startedAt: Date(timeIntervalSince1970: 1_800_000_000 + Double(counter)),
-                                          duration: 1, status: status, exitCode: exit, summary: summary))
+        let date = Date(timeIntervalSince1970: 1_800_000_000 + Double(counter))
+        state.tasks[id]!.append(RunRecord(id: runID, trigger: retry == nil ? trigger : .retry, startedAt: date,
+                                          duration: 1, status: status, exitCode: exit, summary: summary, retry: retry))
+        state.tasks[id]!.pendingRetry = retryAhead.map { PendingRetry(at: date.addingTimeInterval(300), attempt: $0) }
         return runID
     }
 
@@ -241,5 +244,69 @@ struct TaskNotificationChecks {
         expect(TaskNotificationSetting.isEnabled(defaults), "notifications default to on")
         expect(!SystemTaskNotifier.isAvailable && SystemTaskNotifier(onOpen: { _ in }) == nil,
                "outside an app bundle the system notifier is unavailable instead of crashing")
+    }
+
+    /// TASK-R8-4: failures followed by a retry are held back; only the last failure of the chain is announced.
+    @Test func onlyFinalFailureOfRetryChainNotifies() {
+        let h = Harness()
+        let id = h.addTask("Upload")
+        h.publish()
+        h.finish(id, .failed, exit: 1, retryAhead: RetryAttempt(number: 1, total: 2))
+        h.publish()
+        expect(h.flushes.isEmpty, "a failure with a retry pending is not announced")
+        h.finish(id, .launchFailed, retry: RetryAttempt(number: 1, total: 2), retryAhead: RetryAttempt(number: 2, total: 2))
+        h.publish()
+        expect(h.flushes.isEmpty, "a failed retry with another retry pending is not announced")
+        h.finish(id, .failed, exit: 7, summary: "remote busy", retry: RetryAttempt(number: 2, total: 2))
+        h.publish()
+        let sent = h.flush()
+        expect(sent.count == 1 && sent[0].body == "Failed: exit 7 after 2 retries\nremote busy",
+               "the final failure of the chain is announced once, with the retry count: \(sent)")
+        h.finish(id, .succeeded)
+        h.publish()
+        let back = h.flush()
+        expect(back.count == 1 && back[0].body == "Upload is back to normal.", "success after the announced failure: \(back)")
+    }
+
+    /// TASK-R8-4: a task that recovers within its retry chain sends nothing: no failure, no “back to normal”.
+    @Test func recoveryWithinRetryChainIsQuiet() {
+        let h = Harness()
+        let id = h.addTask("Fetch")
+        h.publish()
+        h.finish(id, .failed, exit: 1, retryAhead: RetryAttempt(number: 1, total: 3))
+        h.publish()
+        h.state.tasks[id]!.pendingRetry = nil
+        h.state.tasks[id]!.current = CurrentRun(runID: "claimed", trigger: .retry, claimedAt: Date(timeIntervalSince1970: 1_800_000_200),
+                                                retry: RetryAttempt(number: 1, total: 3))
+        h.publish()
+        expect(h.flushes.isEmpty, "a claimed retry (waiting for network, preparing, running) still holds the failure")
+        h.state.tasks[id]!.current = nil
+        h.finish(id, .succeeded, retry: RetryAttempt(number: 1, total: 3))
+        h.publish()
+        expect(h.flushes.isEmpty && h.monitor.pending.isEmpty, "a successful retry after an unannounced failure is quiet")
+        h.finish(id, .succeeded)
+        h.publish()
+        expect(h.flushes.isEmpty, "later successes are quiet too")
+    }
+
+    /// TASK-R8-4: a held failure is announced when its retry is dropped without running; a newer attempt speaks for itself.
+    @Test func droppedRetryAnnouncesHeldFailure() {
+        let h = Harness()
+        let id = h.addTask("Sync")
+        h.publish()
+        h.finish(id, .failed, exit: 4, retryAhead: RetryAttempt(number: 1, total: 3))
+        h.publish()
+        expect(h.flushes.isEmpty, "held while the retry is pending")
+        h.state.tasks[id]!.pendingRetry = nil
+        h.publish()
+        let sent = h.flush()
+        expect(sent.count == 1 && sent[0].body == "Failed: exit 4", "an edit, disable or battery drop of the retry announces the failure: \(sent)")
+        h.publish()
+        expect(h.flushes.isEmpty, "announced once")
+        h.finish(id, .failed, exit: 5, retryAhead: RetryAttempt(number: 1, total: 3))
+        h.publish()
+        h.finish(id, .succeeded, trigger: .manual)
+        h.publish()
+        expect(h.flushes.isEmpty, "Run now superseding the retry: the held failure stays unannounced and success is quiet")
     }
 }

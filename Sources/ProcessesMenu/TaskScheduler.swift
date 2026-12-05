@@ -200,7 +200,9 @@ final class TaskScheduler {
         if snapshot.waitingForNetwork.contains(id) { return .waitingForNetwork }
         if let current = state.tasks[id]?.current, isActive(id) { return .running(since: current.startedAt ?? current.claimedAt) }
         if !task.enabled { return .disabled }
-        return state.tasks[id]?.history.last.map(TaskDisplayStatus.finished) ?? .waiting
+        // The last attempt, like “Last run” and the failure dot: a later skip does not hide a failure.
+        guard let runtime = state.tasks[id] else { return .waiting }
+        return (runtime.lastAttempt ?? runtime.history.last).map(TaskDisplayStatus.finished) ?? .waiting
     }
 
     var failedTaskNames: [String] {
