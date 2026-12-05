@@ -212,6 +212,12 @@ struct TaskRowModel: Equatable {
         tail = liveTail ?? log?.lines ?? []
     }
 
+    /// A skip recorded after the last attempt, which the row status (the last attempt) does not show.
+    var laterSkip: RunRecord? {
+        guard let last = history.last, last.status == .skipped, let lastAttempt, last.id != lastAttempt.id else { return nil }
+        return last
+    }
+
     /// The pending retry when it comes before the next regular run ("retry at 14:05").
     var soonerRetry: PendingRetry? {
         guard let pendingRetry else { return nil }
@@ -424,7 +430,9 @@ final class TaskCell: HoverCell {
     private func setStatusText(_ text: String, for model: TaskRowModel) {
         statusLabel.stringValue = text
         let summary = model.lastAttempt?.summary.map { "\n" + $0 } ?? ""
-        toolTip = titleLabel.stringValue + "\n" + text + summary + "\nClick to " + (expanded ? "collapse" : "show details")
+        let skip = model.laterSkip.map { "\nThen \($0.resultLabel.lowercased()) · \(TaskFormat.when($0.startedAt, in: model.dateContext))"
+            + ($0.summary.map { ": " + $0 } ?? "") } ?? ""
+        toolTip = titleLabel.stringValue + "\n" + text + summary + skip + "\nClick to " + (expanded ? "collapse" : "show details")
         setAccessibilityLabel(model.task.name + ", " + text + (expanded ? ", expanded" : ", collapsed"))
     }
 
@@ -484,6 +492,16 @@ final class TaskDetailsCell: NSTableCellView {
             Field(title: "PATH", value: defaultPath ? "default (/opt/homebrew/bin:…)" : path, mono: true,
                   toolTip: (defaultPath ? "Default PATH:\n" : "") + path.split(separator: ":", omittingEmptySubsequences: false).joined(separator: "\n")),
         ]
+        // What Run now re-approval compares besides the command, so a CLI change is visible here.
+        // Plain values are not secrets (validation refuses secret-looking names); Keychain items show references only.
+        if !task.environment.isEmpty {
+            let lines = task.environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
+            values.append(Field(title: "Environment", value: lines, mono: true, toolTip: lines))
+        }
+        if !task.keychainEnvironment.isEmpty {
+            let lines = TaskKeychain.previewLines(task.keychainEnvironment).joined(separator: "\n")
+            values.append(Field(title: "Keychain", value: lines, mono: true, toolTip: lines))
+        }
         func plain(_ title: String, _ value: String) -> Field { Field(title: title, value: value, mono: false, toolTip: value) }
         values.append(plain("Schedule", TaskFormat.schedule(task.schedule) + (task.needsNetwork ? " · needs network" : "")
             + (task.keepAwake ? " · keeps awake" : "") + (task.onlyOnACPower ? " · AC only" : "") + " · timeout \(task.timeoutMinutes) min"
