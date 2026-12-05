@@ -10,6 +10,60 @@ private func mode(_ path: String) -> Int {
     return stat(path, &info) == 0 ? Int(info.st_mode & 0o777) : -1
 }
 
+/// Points fd 1 and 2 at a pipe (RLIMIT_FSIZE does not apply to pipes) until `restore`, which copies
+/// what was written to the original destinations. Keeps a file size limit away from redirected test output.
+private final class StandardOutputDetour: @unchecked Sendable {
+    private let saved: (out: Int32, err: Int32)
+    private let readEnd: Int32
+    private let drained = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var captured = Data()
+    private var restored = false
+
+    init() throws {
+        fflush(nil)
+        var fds: [Int32] = [0, 0]
+        guard pipe(&fds) == 0 else { throw POSIXError(.EIO) }
+        _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC)
+        saved = (dup(STDOUT_FILENO), dup(STDERR_FILENO))
+        readEnd = fds[0]
+        dup2(fds[1], STDOUT_FILENO)
+        dup2(fds[1], STDERR_FILENO)
+        close(fds[1])
+        Thread.detachNewThread { [self] in
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = read(readEnd, &buffer, buffer.count)
+                if count > 0 { lock.withLock { captured.append(contentsOf: buffer[..<count]) } }
+                else if count == 0 || errno != EINTR { break }
+            }
+            drained.signal()
+        }
+    }
+
+    func restore() {
+        guard !restored else { return }
+        restored = true
+        fflush(nil)
+        dup2(saved.out, STDOUT_FILENO)
+        dup2(saved.err, STDERR_FILENO)
+        close(saved.out)
+        close(saved.err)
+        _ = drained.wait(timeout: .now() + 5)
+        close(readEnd)
+        let output = lock.withLock { captured }
+        output.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let written = write(STDOUT_FILENO, bytes.baseAddress! + offset, bytes.count - offset)
+                if written <= 0 { break }
+                offset += written
+            }
+        }
+    }
+}
+
 private func alive(_ pid: pid_t) -> Bool {
     guard let info = ProcessService.details(pid) else { return false }
     return info.pbi_status != UInt32(SZOMB)
@@ -201,14 +255,21 @@ struct TaskRunnerChecks {
         let h = try RunnerHarness()
         var original = rlimit()
         expect(getrlimit(RLIMIT_FSIZE, &original) == 0, "read the test process file size limit")
+        // stdout/stderr may be a file already past the limit (`./scripts/test.sh > file`): while the limit is
+        // set, the test process writes its own output into a pipe and copies it out once the limit is gone.
+        let detour = try StandardOutputDetour()
         let handler = signal(SIGXFSZ, SIG_IGN)
         defer {
             _ = setrlimit(RLIMIT_FSIZE, &original)
             _ = signal(SIGXFSZ, handler)
+            detour.restore()
         }
         var limited = original
         limited.rlim_cur = 1024
         expect(setrlimit(RLIMIT_FSIZE, &limited) == 0, "impose a file size limit")
+        let note = "logWriteFailureUnderFileSizeLimit: test output kept writable under a 1 KiB file size limit\n"
+        expect(note.withCString { write(STDOUT_FILENO, $0, strlen($0)) } == note.utf8.count,
+               "test output stays writable while the limit is set, even when redirected to a large file")
         let limitedRun = try h.start(h.request(["/bin/sh", "-c",
             "i=0; while [ $i -lt 200 ]; do echo 'output for log failure testing'; i=$((i+1)); done; echo 'STATUS: complete'"]))
         let outcome = await limitedRun.waitForExit()
