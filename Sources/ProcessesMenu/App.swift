@@ -322,6 +322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         scheduler.stopWatchingConfig()
+        scheduler.releasePowerAssertions()
         if let powerSourceNotification { CFRunLoopSourceInvalidate(powerSourceNotification) }
         if let localEventMonitor { NSEvent.removeMonitor(localEventMonitor) }
         if let globalEventMonitor { NSEvent.removeMonitor(globalEventMonitor) }

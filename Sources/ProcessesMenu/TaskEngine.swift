@@ -51,6 +51,10 @@ final class TaskEngine: @unchecked Sendable {
     let store: TaskStore
     let launcher: any TaskLauncher
     let network: any NetworkWaiter
+    let power: any TaskPowerControl
+    let secrets: any TaskSecretStore
+    /// Keep-awake assertions of running runs, keyed by run ID.
+    let awake: TaskAwakeAssertions
     let now: @Sendable () -> Date
     let calendar: @Sendable () -> Calendar
     let networkTimeout: TimeInterval = 60
@@ -87,8 +91,12 @@ final class TaskEngine: @unchecked Sendable {
 
     init(store: TaskStore, launcher: any TaskLauncher, network: any NetworkWaiter,
          now: @escaping @Sendable () -> Date, calendar: @escaping @Sendable () -> Calendar,
-         saveState: @escaping @Sendable (TaskStore, TaskStateFile) throws -> Void) {
+         saveState: @escaping @Sendable (TaskStore, TaskStateFile) throws -> Void,
+         power: any TaskPowerControl = LiveTaskPowerControl(), secrets: any TaskSecretStore = LiveKeychainSecrets()) {
         self.store = store
+        self.power = power
+        self.secrets = secrets
+        awake = TaskAwakeAssertions(power: power)
         self.launcher = launcher
         self.network = network
         self.now = now
@@ -197,6 +205,7 @@ extension TaskEngine {
         let calendar = calendar()
         var dirty = stateChanged
         var claims: [ReadyLaunch] = []
+        var onBattery: Bool?
         for task in config.tasks {
             guard var taskState = state.tasks[task.id] else { continue }
             // Completion accounts for overlaps through the leader's exit time.
@@ -213,6 +222,10 @@ extension TaskEngine {
             case .none: break
             case .skip(let slot, let reason):
                 recordSkip(in: &taskState, slot: slot, at: date, reason: reason)
+                state.tasks[task.id] = taskState
+                dirty = true
+            case .run(let slot, _) where skipsOnBattery(task, cache: &onBattery):
+                taskState.recordBatterySkip(id: shortID(), slot: slot, at: date)
                 state.tasks[task.id] = taskState
                 dirty = true
             case .run(let slot, let catchUp):
@@ -347,6 +360,7 @@ extension TaskEngine {
         }
         guard state.tasks[id]?.current == nil, pending[id] == nil, running[id] == nil else { throw EditError.runAlreadyActive }
         guard let claim = claim(task, slot: nil, trigger: .manual, runPreview: runPreview) else { throw EditError.unavailable }
+        pending[id]?.notes = manualRunPowerNotes(task)
         commitClaims([claim])
         notify()
     }

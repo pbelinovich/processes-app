@@ -130,6 +130,12 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     var scheduleRevision: TaskScheduleRevision? = nil
     /// Stable across edits to a task. Legacy definitions and their runtime have no creation ID.
     var creationID: UUID? = nil
+    /// Holds an idle-sleep power assertion while a run's process is running.
+    var keepAwake: Bool = false
+    /// Scheduled and catch-up slots that fall due on battery power are recorded as Skipped; Run now still runs.
+    var onlyOnACPower: Bool = false
+    /// Child-only variables read from generic-password Keychain items at launch. Only the references are stored.
+    var keychainEnvironment: [String: KeychainRef] = [:]
 
     static let defaultPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     var effectivePath: String { (path?.isEmpty == false ? path : nil) ?? Self.defaultPath }
@@ -137,7 +143,8 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
     var hasEmbeddedNUL: Bool {
         [id, name, executable, script, workingDirectory, path ?? ""].contains(where: \.containsNUL) ||
             arguments.contains(where: \.containsNUL) ||
-            environment.contains { $0.key.containsNUL || $0.value.containsNUL }
+            environment.contains { $0.key.containsNUL || $0.value.containsNUL } ||
+            keychainEnvironment.contains { $0.key.containsNUL || $0.value.containsNUL }
     }
 
     /// The exact argv that will run, resolved against PATH when possible.
@@ -213,6 +220,7 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
                 errors.append("The argument \(shown) passes a secret on the command line. Let the command read it from Keychain or a protected file instead.")
             }
         }
+        errors += TaskKeychain.validationErrors(keychainEnvironment, environment: environment)
         return errors
     }
 
@@ -236,7 +244,8 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
             lhs.workingDirectory.hasSameUTF8(as: rhs.workingDirectory) && samePath(lhs.path, rhs.path) &&
             lhs.environment.hasSameUTF8(as: rhs.environment) && lhs.schedule == rhs.schedule && lhs.enabled == rhs.enabled &&
             lhs.needsNetwork == rhs.needsNetwork && lhs.timeoutMinutes == rhs.timeoutMinutes &&
-            lhs.catchUpLimitHours == rhs.catchUpLimitHours && lhs.scheduleRevision == rhs.scheduleRevision && lhs.creationID == rhs.creationID
+            lhs.catchUpLimitHours == rhs.catchUpLimitHours && lhs.scheduleRevision == rhs.scheduleRevision && lhs.creationID == rhs.creationID &&
+            lhs.hasSamePowerAndSecrets(as: rhs)
     }
 
     func hasSameExecutionContext(as other: Self) -> Bool {
@@ -269,6 +278,9 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         copy(\.catchUpLimitHours, equal: ==)
         copy(\.path, equal: Self.samePath)
         copy(\.environment) { $0.hasSameUTF8(as: $1) }
+        copy(\.keepAwake, equal: ==)
+        copy(\.onlyOnACPower, equal: ==)
+        copy(\.keychainEnvironment) { $0.hasSameUTF8(as: $1) }
         return result
     }
 
@@ -367,6 +379,7 @@ extension TaskDefinition {
     enum CodingKeys: String, CodingKey {
         case id, name, mode, executable, arguments, script, workingDirectory, schedule, enabled, needsNetwork
         case timeoutMinutes, catchUpLimitHours, path, environment, scheduleRevision, creationID
+        case keepAwake, onlyOnACPower, keychainEnvironment
     }
 
     /// Only name, workingDirectory and schedule are required; everything else has the documented default.
@@ -388,6 +401,9 @@ extension TaskDefinition {
         environment = try values.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
         scheduleRevision = try values.decodeIfPresent(TaskScheduleRevision.self, forKey: .scheduleRevision)
         creationID = try values.decodeIfPresent(UUID.self, forKey: .creationID)
+        keepAwake = try values.decodeIfPresent(Bool.self, forKey: .keepAwake) ?? false
+        onlyOnACPower = try values.decodeIfPresent(Bool.self, forKey: .onlyOnACPower) ?? false
+        keychainEnvironment = try values.decodeIfPresent([String: KeychainRef].self, forKey: .keychainEnvironment) ?? [:]
     }
 }
 
@@ -549,7 +565,8 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
     /// extend a directly preceding overlap record instead of flushing real runs from the history.
     mutating func recordSkip(id: String, slot: Date, at date: Date, reason: String, overlap: Bool) {
         lastDueAt = slot
-        if overlap, var last = history.last, last.status == .skipped, let count = last.skippedCount {
+        if overlap, var last = history.last, last.status == .skipped, let count = last.skippedCount,
+           last.summary == RunRecord.overlapSummary(count: count) {
             last.skippedCount = count + 1
             last.slot = slot
             last.startedAt = date

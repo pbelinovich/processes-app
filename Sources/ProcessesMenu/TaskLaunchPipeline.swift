@@ -19,6 +19,8 @@ extension TaskEngine {
 
     struct PendingLaunch {
         let runPreview: TaskRunPreview?
+        /// Extra log header lines for this claim, e.g. a manual run on battery.
+        var notes: [String] = []
         let cancellation = TaskWorkCancellation()
         var phase = LaunchPhase.claimed
         var networkWait: Task<Void, Never>?
@@ -147,9 +149,10 @@ extension TaskEngine {
                      "a run holds at most one preparation slot")
         pending[launch.id]?.phase = .preparing
         let approvedArgv = pending[launch.id]?.runPreview?.argv
-        launchQueue.async { [weak self, store, launcher, now, networkTimeout] in
-            let item = Self.prepareLaunch(launch, task: task, approvedArgv: approvedArgv, cancellation: cancellation, store: store,
-                                          launcher: launcher, now: now, networkTimeout: networkTimeout)
+        let notes = pending[launch.id]?.notes ?? []
+        launchQueue.async { [weak self, store, launcher, secrets, now, networkTimeout] in
+            let item = Self.prepareLaunch(launch, task: task, approvedArgv: approvedArgv, notes: notes, cancellation: cancellation,
+                                          store: store, launcher: launcher, secrets: secrets, now: now, networkTimeout: networkTimeout)
             if let self {
                 self.enqueue { $0.receivePreparation(item, for: launch) }
             } else if let item {
@@ -158,20 +161,31 @@ extension TaskEngine {
         }
     }
 
-    static func prepareLaunch(_ launch: ReadyLaunch, task: TaskDefinition, approvedArgv: [String]?,
+    static func prepareLaunch(_ launch: ReadyLaunch, task: TaskDefinition, approvedArgv: [String]?, notes: [String] = [],
                                       cancellation: TaskWorkCancellation, store: TaskStore,
-                                      launcher: any TaskLauncher, now: @Sendable () -> Date,
+                                      launcher: any TaskLauncher, secrets: any TaskSecretStore, now: @Sendable () -> Date,
                                       networkTimeout: TimeInterval) -> PreparedLaunch? {
         guard !cancellation.isCancelled else { return nil }
         let preparedAt = now()
         let logURL = store.runLogURL(taskID: task.id, creationID: task.creationID, runID: launch.runID, startedAt: preparedAt)
+        // Keychain values exist only in this request's environment. A failure message names the item, not a value.
+        let secretValues: [String: String]
+        do { secretValues = try TaskKeychain.resolve(task.keychainEnvironment, from: secrets) } catch {
+            guard !cancellation.isCancelled else { return nil }
+            return PreparedLaunch(ready: launch, task: task, preparedAt: preparedAt, logURL: logURL, failureLogPath: nil,
+                                  result: .failure(error))
+        }
         // PATH resolution may have changed on disk since the click. For that run use the argv actually shown.
         var request = LaunchRequest(taskID: task.id, runID: launch.runID, name: task.name, argv: approvedArgv ?? task.argv(),
                                     workingDirectory: task.expandedWorkingDirectory,
-                                    environment: LaunchRequest.environment(for: task, runID: launch.runID),
+                                    environment: LaunchRequest.environment(for: task, runID: launch.runID, secrets: secretValues),
                                     timeout: Double(task.timeoutMinutes) * 60, logURL: logURL)
+        request.notes = notes
         if task.needsNetwork, launch.networkAvailable == false {
-            request.notes = ["no network after \(Int(networkTimeout)) s; starting anyway"]
+            request.notes.append("no network after \(Int(networkTimeout)) s; starting anyway")
+        }
+        if !secretValues.isEmpty {
+            request.notes.append("from Keychain: " + secretValues.keys.sorted().joined(separator: ", "))
         }
         guard !cancellation.isCancelled else { return nil }
         let result = Result { try launcher.launch(request) }
@@ -322,6 +336,7 @@ extension TaskEngine {
                 state.tasks[id]?.current?.startedAt = startedAt
                 clearPending(id)
                 running[id] = launch.handle
+                keepAwakeIfNeeded(item.task, runID: item.ready.runID)
                 watch(id, runID: item.ready.runID, handle: launch.handle)
                 releaseSlot(item.ready.runID)
                 released.append(item)
