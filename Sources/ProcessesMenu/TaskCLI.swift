@@ -44,7 +44,7 @@ enum TaskCLI {
     }
 
     static let commands: Set<String> = ["--tasks-help", "--list-tasks", "--add-task", "--update-task", "--remove-task",
-                                        "--enable-task", "--disable-task", "--run-task"]
+                                        "--enable-task", "--disable-task", "--run-task", "--history", "--log"]
 
     struct Environment {
         var store: TaskStore
@@ -79,6 +79,7 @@ enum TaskCLI {
         guard let command = options.first, commands.contains(command) else {
             return Result(output: "Unknown task option. See --tasks-help.\n\n" + guide, code: 2)
         }
+        if readCommands.contains(command) { return runReadCommand(command, Array(options.dropFirst()), environment: environment) }
         let needsValue = command != "--tasks-help" && command != "--list-tasks"
         guard options.count <= (needsValue ? 2 : 1) else {
             return Result(output: "Unexpected arguments for \(command). See --tasks-help.", code: 2)
@@ -271,13 +272,13 @@ enum TaskCLI {
     }
 
     /// Local time with offset, e.g. 2026-12-02T03:00:00+03:00.
-    private static var localISO: ISO8601DateFormatter {
+    static var localISO: ISO8601DateFormatter {
         let formatter = ISO8601DateFormatter()
         formatter.timeZone = .current
         return formatter
     }
 
-    private static func json(_ value: Any) throws -> String {
+    static func json(_ value: Any) throws -> String {
         String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
     }
 
@@ -312,6 +313,12 @@ enum TaskCLI {
       --update-task <file.json|->  change a task: give "id" plus only the fields to change
       --enable-task <id>           --disable-task <id>           --remove-task <id> (also deletes its logs)
       --run-task <id>              run now (the app must be running)
+      --history <id> [--limit N] [--json]
+                                   runs, newest first: result, start, duration, exit code or signal, trigger,
+                                   STATUS summary, log path; index 0 is a run in progress, 1 the newest finished run
+      --log <id> [--run <run id or index>] [--tail N]
+                                   print a run's log (default: the latest run with a log, last 50 lines;
+                                   --tail 0 prints the whole log, at most its last 5 MB)
 
     Task JSON (required: name, workingDirectory, schedule, and executable or script; the // notes below are
     explanations only and must not appear in real input):
@@ -346,6 +353,8 @@ enum TaskCLI {
       - Logs: ~/Library/Application Support/Processes/Logs/ (a separate directory per task, one file per run, 5 MB cap, newest 50 kept).
       - Before adding, show the user the exact argv and folder from the command's output, and ask before enabling
         anything destructive. After --add-task, check `--list-tasks` for nextRun.
+      - --list-tasks, --history and --log only read: they never write files or wait for the app.
+        They exit 1 with a message for an unknown id, a task without runs or a missing log.
 
     Example:
       echo '{"name":"Hello","executable":"/bin/echo","arguments":["hi"],"workingDirectory":"/tmp",
