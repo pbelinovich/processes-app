@@ -326,6 +326,10 @@ enum TaskCLI {
         "catchUpLimitHours": 6,                  // optional: skip a missed run older than this; default always catch up once
         "enabled": true,                         // optional, default true
         "environment": {"MODE": "fast"},         // optional; never secrets
+        "keychainEnvironment": {"GH_TOKEN": {"service": "github", "account": "me"}},
+                                                 // optional: variables read from login Keychain generic passwords at launch
+        "keepAwake": true,                       // optional, default false: keep the Mac from idle sleep while it runs
+        "onlyOnACPower": true,                   // optional, default false: scheduled runs on battery are Skipped
         "path": "/opt/homebrew/bin:/usr/bin:/bin", // optional; default /opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
         "id": "daily-report"                     // optional; a UUID is generated otherwise
       }
@@ -339,7 +343,11 @@ enum TaskCLI {
       - With Processes closed, "running" is true only for a verified surviving process.
       - Runs as the current user. sudo/doas are refused. Do not put passwords or tokens in arguments or environment
         (names ending in TOKEN, PASSWORD, API_KEY, SECRET … and arguments like --token=… are refused; names ending in
-        _FILE, _DIR or _PATH are fine); let the command read secrets from Keychain or a protected file.
+        _FILE, _DIR or _PATH are fine). Use "keychainEnvironment" for secrets: only the Keychain service/account is
+        stored; the value is read when the run starts and passed to the command only. The user creates the item:
+          security add-generic-password -s <service> -a <account> -w     (prompts for the value)
+        A missing or denied item makes the run "Could not start" (launchFailed). macOS may ask the user once to allow
+        Processes to read the item. A name must not be in both "environment" and "keychainEnvironment".
       - A missed run (sleep, shutdown, app closed) runs once when the app is back; overlapping runs are skipped.
       - Exit code 0 = success. The last stdout line "STATUS: <text>" (or, without one, the last such stderr line)
         is shown as the run's summary.
