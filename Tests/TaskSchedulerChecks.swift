@@ -391,7 +391,9 @@ enum TaskSchedulerChecks {
                 await scheduler.evaluate()
             }
             expect(launcher.requests.count == 1, "no concurrent second run")
-            expect(history(scheduler, every10.id).filter { $0.status == .skipped }.count == 2, "two slots skipped while running")
+            let overlapSkips = history(scheduler, every10.id).filter { $0.status == .skipped }
+            expect(overlapSkips.count == 1 && overlapSkips[0].skippedCount == 2 && overlapSkips[0].slot == at("2026-12-01 10:30")
+                   && overlapSkips[0].resultLabel == "Skipped ×2", "two slots skipped while running share one record")
             if case .running = scheduler.status(every10.id) {} else { expect(false, "shown as running") }
             clock.now = at("2026-12-01 10:35")
             launcher.runs[0].finish(RunOutcome(status: .succeeded, exitCode: 0)); await scheduler.waitUntilIdle()
@@ -399,6 +401,49 @@ enum TaskSchedulerChecks {
             clock.now = at("2026-12-01 10:40:01")
             await scheduler.evaluate(); try await waitForStart(scheduler, every10.id)
             expect(launcher.requests.count == 2, "schedule resumes at the next slot")
+        }
+
+        // TASK-R6-3: a long run coalesces its overlap skips, so earlier failures stay in history and keep the failure dot.
+        do {
+            let store = freshStore(), launcher = FakeLauncher(), clock = Clock(at("2026-12-01 10:00"))
+            launcher.auto = RunOutcome(status: .failed, exitCode: 3)
+            let scheduler = await makeScheduler(store, launcher, clock)
+            let job = task("Long runner", .interval(minutes: 1))
+            try await scheduler.add(job)
+            clock.now += 61
+            await scheduler.evaluate(); await scheduler.waitUntilIdle()
+            expect(history(scheduler, job.id).last?.status == .failed, "the first run failed")
+            launcher.auto = nil
+            clock.now = at("2026-12-01 10:02:01")
+            await scheduler.evaluate(); try await waitForStart(scheduler, job.id)
+            for minute in 3...(3 + TaskRuntimeState.historyLimit + 20) {
+                clock.now = at("2026-12-01 10:00").addingTimeInterval(Double(minute) * 60 + 1)
+                await scheduler.evaluate()
+            }
+            let records = history(scheduler, job.id)
+            let skipCount = TaskRuntimeState.historyLimit + 21
+            expect(records.map(\.status) == [.failed, .skipped] && records[1].skippedCount == skipCount
+                   && records[1].summary == "Skipped \(skipCount) slots while the previous run was in progress.",
+                   "overlap skips coalesce into one record: \(records.map(\.status))")
+            expect(scheduler.runtime(job.id)?.lastAttempt?.status == .failed && scheduler.failedTaskNames == [job.name],
+                   "the failure dot survives a long overlap")
+            let disk = try store.loadState().file.tasks[job.id]?.history
+            expect(disk?.last?.skippedCount == skipCount, "the count is persisted")
+            launcher.runs.last!.finish(RunOutcome(status: .succeeded, exitCode: 0, endedAt: clock.now))
+            await scheduler.waitUntilIdle()
+            expect(history(scheduler, job.id).map(\.status) == [.failed, .skipped, .succeeded], "the finished run follows the skips")
+
+            // Legacy records without the field still decode; only consecutive overlap skips coalesce.
+            let legacy = #"{"id":"a","trigger":"scheduled","startedAt":1800000000,"duration":0,"status":"skipped","summary":"x"}"#
+            let decoded = try TaskStore.decoder.decode(RunRecord.self, from: Data(legacy.utf8))
+            expect(decoded.skippedCount == nil && decoded.hasValidValues && decoded.resultLabel == "Skipped", "legacy skip decodes")
+            var runtime = TaskRuntimeState(anchor: clock.now, history: [decoded])
+            runtime.recordSkip(id: "b", slot: clock.now, at: clock.now, reason: RunRecord.overlapReason, overlap: true)
+            runtime.recordSkip(id: "c", slot: clock.now + 60, at: clock.now + 60, reason: RunRecord.overlapReason, overlap: true)
+            runtime.recordSkip(id: "d", slot: clock.now + 120, at: clock.now + 120, reason: "Overdue", overlap: false)
+            expect(runtime.history.map(\.skippedCount) == [nil, 2, nil] && runtime.lastDueAt == clock.now + 120,
+                   "only consecutive overlap skips coalesce")
+            print("PASS: overlap skips coalesce with a persisted count and never flush the last failure")
         }
 
         // 7. Crash during a run (process gone): recorded as interrupted, never repeated.

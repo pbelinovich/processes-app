@@ -413,7 +413,8 @@ struct RunRecord: Codable, Equatable, Sendable, Identifiable {
     }
 
     var hasValidValues: Bool {
-        startedAt.isTaskTimestamp && slot?.isTaskTimestamp != false && Self.displaySeconds(duration) != nil
+        startedAt.isTaskTimestamp && slot?.isTaskTimestamp != false && Self.displaySeconds(duration) != nil &&
+            skippedCount.map { $0 >= 1 } != false
     }
     var id: String
     var slot: Date?
@@ -426,6 +427,15 @@ struct RunRecord: Codable, Equatable, Sendable, Identifiable {
     /// Text after a final `STATUS:` line, or an explanation for skipped/failed launches.
     var summary: String? = nil
     var logPath: String? = nil
+    /// Set only on a Skipped record for slots that passed while a run was in progress: consecutive
+    /// overlap skips share one record (its `slot` and `startedAt` are the latest). nil in older state files.
+    var skippedCount: Int? = nil
+
+    static let overlapReason = "The previous run was still in progress."
+
+    static func overlapSummary(count: Int) -> String {
+        count == 1 ? overlapReason : "Skipped \(count) slots while the previous run was in progress."
+    }
 
     var resultLabel: String {
         switch status {
@@ -433,7 +443,7 @@ struct RunRecord: Codable, Equatable, Sendable, Identifiable {
         case .failed: signal.map { "Failed: signal \($0)" } ?? "Failed: exit \(exitCode.map(String.init) ?? "?")"
         case .timedOut: "Timed out"
         case .stopped: "Stopped by you"
-        case .skipped: "Skipped"
+        case .skipped: (skippedCount ?? 1) > 1 ? "Skipped ×\(skippedCount!)" : "Skipped"
         case .interrupted: "Interrupted"
         case .launchFailed: "Could not start"
         }
@@ -511,6 +521,22 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
     /// The last attempt that actually tried to run (skips do not hide an earlier failure).
     var lastAttempt: RunRecord? { history.last { $0.status != .skipped } }
 
+    /// Accounts for a slot that will not run. Slots passing while a run is in progress (`overlap`)
+    /// extend a directly preceding overlap record instead of flushing real runs from the history.
+    mutating func recordSkip(id: String, slot: Date, at date: Date, reason: String, overlap: Bool) {
+        lastDueAt = slot
+        if overlap, var last = history.last, last.status == .skipped, let count = last.skippedCount {
+            last.skippedCount = count + 1
+            last.slot = slot
+            last.startedAt = date
+            last.summary = RunRecord.overlapSummary(count: count + 1)
+            history[history.count - 1] = last
+            return
+        }
+        append(RunRecord(id: id, slot: slot, trigger: .scheduled, startedAt: date, duration: 0, status: .skipped,
+                         summary: overlap ? RunRecord.overlapSummary(count: 1) : reason, skippedCount: overlap ? 1 : nil))
+    }
+
     @discardableResult
     mutating func applyScheduleRevision(of task: TaskDefinition) -> Bool {
         guard let revision = task.scheduleRevision, scheduleRevisionID != revision.id else { return false }
@@ -546,7 +572,7 @@ enum ScheduleRules {
         guard task.enabled else { return .none }
         let after = max(state.anchor, state.lastDueAt ?? state.anchor)
         guard let slot = task.schedule.latestSlot(after: after, upTo: now, anchor: state.anchor, calendar: calendar) else { return .none }
-        if state.current != nil { return .skip(slot: slot, reason: "The previous run was still in progress.") }
+        if state.current != nil { return .skip(slot: slot, reason: RunRecord.overlapReason) }
         let late = now.timeIntervalSince(slot)
         if let limit = task.catchUpLimitHours, late > Double(limit) * 3600 {
             return .skip(slot: slot, reason: "Overdue by \(ProcessEntry.durationLabel(seconds: Int(late))), more than the \(limit) h catch-up limit.")

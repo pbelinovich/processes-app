@@ -556,9 +556,7 @@ private final class TaskEngine: @unchecked Sendable {
     }
 
     private func recordSkip(in taskState: inout TaskRuntimeState, slot: Date, at date: Date, reason: String) {
-        taskState.lastDueAt = slot
-        taskState.append(RunRecord(id: shortID(), slot: slot, trigger: .scheduled, startedAt: date, duration: 0,
-                                   status: .skipped, summary: reason))
+        taskState.recordSkip(id: shortID(), slot: slot, at: date, reason: reason, overlap: taskState.current != nil)
     }
 
     private struct PendingLaunch {
