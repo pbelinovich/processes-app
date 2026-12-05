@@ -48,6 +48,21 @@ private func waitForFixture(_ condition: () -> Bool) async throws {
     throw LaunchFailure(message: "Fixture did not reach the expected state.")
 }
 
+func checkWallClockTimeouts() {
+    let target = Date().addingTimeInterval(0.3)
+    let fired = DispatchSemaphore(value: 0)
+    TaskTimeout.schedule(at: target) { fired.signal() }
+    expect(fired.wait(timeout: .now() + 0.15) == .timedOut, "a wall-clock timeout does not fire early")
+    expect(fired.wait(timeout: .now() + 2) == .success && Date() >= target.addingTimeInterval(-0.01), "it fires at its wall time")
+    // A deadline that passed while the Mac slept fires at once on wake.
+    TaskTimeout.schedule(at: Date().addingTimeInterval(-600)) { fired.signal() }
+    expect(fired.wait(timeout: .now() + 1) == .success, "an overdue wall-clock deadline fires immediately")
+    let reference = Date(timeIntervalSince1970: 1_800_000_000.25)
+    let fromWall = DispatchWallTime(timespec: timespec(tv_sec: 1_800_000_000, tv_nsec: 250_000_000))
+    expect(TaskTimeout.wallDeadline(reference) == fromWall, "Date converts to the same wall time")
+    print("PASS: run timeouts use wall-clock deadlines that elapse during sleep")
+}
+
 @main
 enum TaskRunnerChecks {
     static func main() async throws {
@@ -186,6 +201,9 @@ enum TaskRunnerChecks {
             expect(writer.tail(1) == ["later output"] && !log(writerRequest).contains("later output"),
                    "the failed sink stays disabled while the in-memory tail grows")
         }
+
+        // TASK-R6-5: timeouts are wall-clock deadlines (they elapse during sleep) for live and adopted runs.
+        checkWallClockTimeouts()
 
         // Timeout.
         let started = Date()

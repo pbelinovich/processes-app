@@ -67,6 +67,22 @@ extension RunningTask {
     var endedAt: Date? { nil }
 }
 
+/// Run timeouts count wall-clock time from resume, for live and adopted runs alike: a run that
+/// crossed sleep and exceeded its limit is stopped right after wake. (Monotonic dispatch time
+/// pauses during sleep and would extend the limit by the time asleep.)
+enum TaskTimeout {
+    static func wallDeadline(_ date: Date) -> DispatchWallTime {
+        let seconds = date.timeIntervalSince1970.rounded(.down)
+        let nanoseconds = Int((date.timeIntervalSince1970 - seconds) * 1e9)
+        return DispatchWallTime(timespec: timespec(tv_sec: Int(seconds), tv_nsec: min(max(0, nanoseconds), 999_999_999)))
+    }
+
+    /// Calls `fire` once the wall clock reaches `date` (immediately if it already passed).
+    static func schedule(at date: Date, _ fire: @escaping @Sendable () -> Void) {
+        DispatchQueue.global().asyncAfter(wallDeadline: wallDeadline(date), execute: fire)
+    }
+}
+
 struct LaunchFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -507,9 +523,10 @@ final class LiveTaskProcess: RunningTask, @unchecked Sendable {
     func resume() {
         lock.lock(); defer { lock.unlock() }
         guard !reaped, resumedAt == nil else { return }
-        resumedAt = Date()
+        let resumed = Date()
+        resumedAt = resumed
         kill(pid, SIGCONT)
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+        TaskTimeout.schedule(at: resumed.addingTimeInterval(timeout)) { [weak self] in
             self?.terminate(reason: .timedOut)
         }
     }
@@ -615,7 +632,8 @@ final class AdoptedTaskProcess: RunningTask, @unchecked Sendable {
         // Either handler may complete the run, so both sources must already be published.
         timer.resume()
         source.resume()
-        DispatchQueue.global().asyncAfter(deadline: .now() + max(0, timeout)) { [weak self] in self?.terminate(.timedOut) }
+        // The scheduler passes the wall-clock time left since the recorded resume.
+        TaskTimeout.schedule(at: Date().addingTimeInterval(max(0, timeout))) { [weak self] in self?.terminate(.timedOut) }
     }
 
     private var leader: proc_bsdinfo? {
