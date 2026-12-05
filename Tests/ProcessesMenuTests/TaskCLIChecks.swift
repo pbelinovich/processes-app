@@ -643,4 +643,46 @@ final class TaskCLIChecks {
         try store.write(repaired, to: store.configURL)
         try refuseReset(firstBackup, bytes: repaired)
     }
+
+    /// TASK-R8-4: --list-tasks and --add-task show power, network and Keychain settings (references only);
+    /// lastRun carries skippedCount and lastAttempt is the newest record that was not skipped.
+    @Test func listShowsExecutionSettingsAndLastAttempt() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("processes-cli-list-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TaskStore(directory: directory)
+        try store.prepareDirectory(directory)
+        var task = TaskDefinition(id: "release", name: "Release", executable: "/usr/bin/true", workingDirectory: "/tmp",
+                                  schedule: .interval(minutes: 60), creationID: UUID())
+        task.keepAwake = true
+        task.onlyOnACPower = true
+        task.needsNetwork = true
+        task.keychainEnvironment = ["GH_TOKEN": KeychainRef(service: "github", account: "me")]
+        try store.save(TaskConfig(tasks: [task]))
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        var runtime = TaskRuntimeState(for: task, fallbackAnchor: base)
+        runtime.append(RunRecord(id: "f1", trigger: .scheduled, startedAt: base, duration: 4, status: .failed, exitCode: 3, summary: "no tag"))
+        runtime.append(RunRecord(id: "s1", trigger: .scheduled, startedAt: base.addingTimeInterval(3600), duration: 0, status: .skipped,
+                                 summary: RunRecord.overlapSummary(count: 2), skippedCount: 2))
+        try store.save(TaskStateFile(tasks: [task.id: runtime]))
+        let harness = CLIHarness(store: store)
+        harness.running = false
+        let listed = harness.cli("--list-tasks")
+        let entry = try #require((try JSONSerialization.jsonObject(with: Data(listed.output.utf8)) as? [[String: Any]])?.first, "\(listed)")
+        expect(entry["keepAwake"] as? Bool == true && entry["onlyOnACPower"] as? Bool == true && entry["needsNetwork"] as? Bool == true,
+               "power and network settings are listed: \(listed.output)")
+        expect((entry["keychainEnvironment"] as? [String: [String: String]]) == ["GH_TOKEN": ["service": "github", "account": "me"]],
+               "Keychain references are listed: \(listed.output)")
+        let lastRun = entry["lastRun"] as? [String: Any]
+        let lastAttempt = entry["lastAttempt"] as? [String: Any]
+        expect(lastRun?["status"] as? String == "skipped" && lastRun?["skippedCount"] as? Int == 2, "lastRun is the newest record with its count: \(String(describing: lastRun))")
+        expect(lastAttempt?["status"] as? String == "failed" && lastAttempt?["exitCode"] as? Int == 3 && lastAttempt?["summary"] as? String == "no tag",
+               "lastAttempt skips the skip: \(String(describing: lastAttempt))")
+
+        let added = harness.cli("--add-task", "-", stdin: #"{"id":"plain","name":"Plain","executable":"/bin/echo","workingDirectory":"/tmp","schedule":{"interval":{"minutes":60}},"keychainEnvironment":{"API_TOKEN":{"service":"svc","account":"bot"}},"keepAwake":true}"#)
+        expect(added.code == 0 && added.output.contains(#""keepAwake" : true"#) && added.output.contains(#""onlyOnACPower" : false"#)
+               && added.output.contains(#""service" : "svc""#) && added.output.contains(#""account" : "bot""#),
+               "--add-task prints the saved settings, Keychain as references: \(added.output)")
+        expect(TaskCLI.guide.contains("lastAttempt") && TaskCLI.guide.contains("keychainEnvironment (service/account references"),
+               "--tasks-help documents the new fields")
+    }
 }

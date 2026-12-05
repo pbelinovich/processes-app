@@ -563,7 +563,19 @@ enum RunStatus: String, Codable, Sendable {
     var isFailure: Bool { self == .failed || self == .timedOut || self == .launchFailed || self == .interrupted }
 }
 
-enum RunTrigger: String, Codable, Sendable { case scheduled, catchUp, manual, retry }
+enum RunTrigger: String, Codable, Sendable {
+    case scheduled, catchUp, manual, retry
+
+    /// "scheduled", "catch-up", "manual" or "retry 1/3", as the task history shows it.
+    func label(retry attempt: RetryAttempt?) -> String {
+        switch self {
+        case .scheduled: "scheduled"
+        case .catchUp: "catch-up"
+        case .manual: "manual"
+        case .retry: attempt?.label ?? "retry"
+        }
+    }
+}
 
 struct RunRecord: Codable, Equatable, Sendable, Identifiable {
     static let maxDuration: TimeInterval = 366 * 86_400

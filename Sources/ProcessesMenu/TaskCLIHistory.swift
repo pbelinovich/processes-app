@@ -26,6 +26,8 @@ extension TaskCLI {
         var logPath: String?
         var skippedCount: Int?
         var retry: RetryAttempt? = nil
+        /// For index 0: waitingForNetwork, starting or running.
+        var phase: String? = nil
     }
 
     static func runReadCommand(_ command: String, _ options: [String], environment: Environment) -> Result {
@@ -91,9 +93,9 @@ extension TaskCLI {
         guard let state = snapshot.file.tasks[id], state.creationID == task.creationID else { return (task, []) }
         var entries: [HistoryEntry] = []
         if let current = state.current {
-            entries.append(HistoryEntry(index: 0, runID: current.runID, status: "running", result: "Running",
+            entries.append(HistoryEntry(index: 0, runID: current.runID, status: "running", result: claimPhase(current, task: task).label,
                                         startedAt: current.startedAt ?? current.claimedAt, trigger: current.trigger,
-                                        logPath: current.logPath, retry: current.retry))
+                                        logPath: current.logPath, retry: current.retry, phase: claimPhase(current, task: task).key))
         }
         for (offset, record) in state.history.reversed().enumerated() {
             entries.append(HistoryEntry(index: offset + 1, runID: record.id, status: record.status.rawValue, result: record.resultLabel,
@@ -104,6 +106,15 @@ extension TaskCLI {
         return (task, entries)
     }
 
+    /// Where a claim is, from what state.json records: a run has started once its PID is resumed (`startedAt`);
+    /// a durable PID before that is a start in progress; without one, a task that needs the network is waiting
+    /// for it (preparation then takes moments), any other task is being prepared.
+    static func claimPhase(_ current: CurrentRun, task: TaskDefinition) -> (key: String, label: String) {
+        if current.startedAt != nil { return ("running", "Running") }
+        if current.pid == nil && task.needsNetwork { return ("waitingForNetwork", "Waiting for network") }
+        return ("starting", "Starting")
+    }
+
     static func history(_ id: String, limit: Int?, json asJSON: Bool, environment: Environment) throws -> Result {
         let (task, all) = try historyEntries(id, environment: environment)
         guard !all.isEmpty else { throw Failure.usage("Task “\(task.name)” (\(id)) has no runs yet.") }
@@ -111,7 +122,9 @@ extension TaskCLI {
         if asJSON {
             return Result(output: try json(entries.map { entry -> [String: Any] in
                 var run: [String: Any] = ["index": entry.index, "runID": entry.runID, "status": entry.status, "result": entry.result,
-                                          "startedAt": localISO.string(from: entry.startedAt), "trigger": entry.trigger.rawValue]
+                                          "startedAt": localISO.string(from: entry.startedAt), "trigger": entry.trigger.rawValue,
+                                          "triggerLabel": entry.trigger.label(retry: entry.retry)]
+                if entry.index == 0 { run["phase"] = entry.phase }
                 if let duration = entry.duration { run["durationSeconds"] = RunRecord.displaySeconds(duration) ?? 0 }
                 if let code = entry.exitCode { run["exitCode"] = Int(code) }
                 if let signal = entry.signal { run["signal"] = Int(signal) }
@@ -128,7 +141,7 @@ extension TaskCLI {
             if let duration = entry.duration, entry.status != RunStatus.skipped.rawValue {
                 fields.append(RunRecord.displaySeconds(duration).map { durationText($0) } ?? "?")
             }
-            fields.append(entry.retry?.label ?? entry.trigger.rawValue)
+            fields.append(entry.trigger.label(retry: entry.retry))
             fields.append("run \(entry.runID)")
             lines.append("\(entry.index). " + fields.joined(separator: " · "))
             if let summary = entry.summary {

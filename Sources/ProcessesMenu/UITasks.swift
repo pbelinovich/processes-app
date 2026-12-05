@@ -721,12 +721,7 @@ final class TaskHistoryRow: NSView {
         let started = TaskFormat.when(record.startedAt, in: dates)
         let duration = record.status == .skipped ? "—" : TaskFormat.duration(record.duration)
         let code = record.exitCode.map { "exit \($0)" } ?? record.signal.map { "signal \($0)" } ?? "—"
-        let trigger = switch record.trigger {
-        case .catchUp: "catch-up"
-        case .manual: "manual"
-        case .retry: record.retry?.label ?? "retry"
-        case .scheduled: ""
-        }
+        let trigger = record.trigger == .scheduled ? "" : record.trigger.label(retry: record.retry)
         let values = [record.resultLabel, started, duration, code, trigger]
         labels = values.map { value in
             let label = NSTextField(labelWithString: value)

@@ -240,6 +240,13 @@ enum TaskCLI {
         let problems = task.configurationProblems
         if !problems.isEmpty { result["problems"] = problems }
         if let retry = task.retry { result["retry"] = ["count": retry.count, "delayMinutes": retry.delayMinutes] }
+        result["needsNetwork"] = task.needsNetwork
+        result["keepAwake"] = task.keepAwake
+        result["onlyOnACPower"] = task.onlyOnACPower
+        // References only: the values stay in the Keychain.
+        if !task.keychainEnvironment.isEmpty {
+            result["keychainEnvironment"] = task.keychainEnvironment.mapValues { ["service": $0.service, "account": $0.account] }
+        }
         guard let snapshot else { return result }
         var state = snapshot.file.tasks[task.id]
         if state?.creationID != task.creationID { state = nil }
@@ -256,17 +263,24 @@ enum TaskCLI {
         if let state, let retry = ScheduleRules.pendingRetry(task, state: state) {
             result["pendingRetry"] = ["at": localISO.string(from: retry.at), "attempt": retry.attempt.number, "of": retry.attempt.total]
         }
-        if let last = state?.history.last {
-            var run: [String: Any] = ["status": last.status.rawValue, "startedAt": localISO.string(from: last.startedAt),
-                                      "durationSeconds": RunRecord.displaySeconds(last.duration) ?? 0]
-            if let code = last.exitCode { run["exitCode"] = Int(code) }
-            if let summary = last.summary { run["summary"] = summary }
-            if let retry = last.retry { run["retry"] = retry.label }
-            if let log = last.logPath { run["log"] = log }
-            result["lastRun"] = run
-        }
+        // lastRun is the newest record, which may be a skip; lastAttempt the newest run that actually tried to run.
+        if let last = state?.history.last { result["lastRun"] = runSummary(last) }
+        if let attempt = state?.lastAttempt { result["lastAttempt"] = runSummary(attempt) }
         result["running"] = state?.current.map { schedulerOnline || verifiedLiveProcess($0) } ?? false
         return result
+    }
+
+    private static func runSummary(_ record: RunRecord) -> [String: Any] {
+        var run: [String: Any] = ["status": record.status.rawValue, "startedAt": localISO.string(from: record.startedAt),
+                                  "durationSeconds": RunRecord.displaySeconds(record.duration) ?? 0,
+                                  "trigger": record.trigger.rawValue]
+        if let code = record.exitCode { run["exitCode"] = Int(code) }
+        if let signal = record.signal { run["signal"] = Int(signal) }
+        if let summary = record.summary { run["summary"] = summary }
+        if let retry = record.retry { run["retry"] = retry.label }
+        if let count = record.skippedCount { run["skippedCount"] = count }
+        if let log = record.logPath { run["log"] = log }
+        return run
     }
 
     private static func verifiedLiveProcess(_ run: CurrentRun) -> Bool {
@@ -312,7 +326,10 @@ enum TaskCLI {
     They validate, lock and save the file. A running app reloads the changes asynchronously.
 
       --tasks-help                 this text
-      --list-tasks                 JSON: id, name, enabled, schedule, argv, folder, nextRun, lastRun, running,
+      --list-tasks                 JSON: id, name, enabled, schedule, argv, folder, needsNetwork, keepAwake,
+                                   onlyOnACPower, keychainEnvironment (service/account references, never values),
+                                   nextRun, lastRun (newest record, may be a skip with skippedCount),
+                                   lastAttempt (newest run that was not skipped), running,
                                    retry, pendingRetry (time and number of a retry after a failure),
                                    problems (a task with problems is never run; fix it with --update-task)
       --add-task <file.json|->     add one task from a JSON object (- reads stdin); prints the saved task
@@ -320,8 +337,10 @@ enum TaskCLI {
       --enable-task <id>           --disable-task <id>           --remove-task <id> (also deletes its logs)
       --run-task <id>              run now (the app must be running)
       --history <id> [--limit N] [--json]
-                                   runs, newest first: result, start, duration, exit code or signal, trigger,
-                                   STATUS summary, log path; index 0 is a run in progress, 1 the newest finished run
+                                   runs, newest first: result, start, duration, exit code or signal, trigger
+                                   (scheduled, catch-up, manual, retry 1/3; JSON: trigger catchUp … and triggerLabel),
+                                   STATUS summary, log path; index 0 is a run in progress (Waiting for network,
+                                   Starting or Running; JSON phase), 1 the newest finished run
       --log <id> [--run <run id or index>] [--tail N]
                                    print a run's log (default: the latest run with a log, last 50 lines;
                                    --tail 0 prints the whole log, at most its last 5 MB)
@@ -365,8 +384,11 @@ enum TaskCLI {
         A missing or denied item makes the run "Could not start" (launchFailed). macOS may ask the user once to allow
         Processes to read the item. A name must not be in both "environment" and "keychainEnvironment".
       - A missed run (sleep, shutdown, app closed) runs once when the app is back; overlapping runs are skipped.
-      - Retries (with "retry") follow Failed and Could not start only, never Timed out, Stopped or Interrupted. They do
-        not use up a scheduled run; a regular run that comes due, Run now, disabling or editing the command cancels them.
+      - Retries (with "retry") follow Failed and Could not start only (also of a Run now), never Timed out, Stopped
+        or Interrupted. They do not use up a scheduled run. A pending retry is dropped by a regular run that comes due,
+        Run now, disabling, a change of the command, folder, PATH, environment or Keychain references, or a retry count
+        that no longer covers it; an "onlyOnACPower" task drops a retry that comes due on battery. Only the last
+        failure of a retry chain is notified.
       - Exit code 0 = success. The last stdout line "STATUS: <text>" (or, without one, the last such stderr line)
         is shown as the run's summary.
       - Logs: ~/Library/Application Support/Processes/Logs/ (a separate directory per task, one file per run, 5 MB cap, newest 50 kept).
