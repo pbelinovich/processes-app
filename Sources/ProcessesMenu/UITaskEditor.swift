@@ -83,7 +83,7 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
     let limitEnabled = NSButton(checkboxWithTitle: "Don't catch up if overdue by more than", target: nil, action: nil)
     let limit = NSTextField()
     let onClock = NSButton(checkboxWithTitle: "On the clock", target: nil, action: nil)
-    let retryEnabled = NSButton(checkboxWithTitle: "Retry on failure:", target: nil, action: nil)
+    let retryEnabled = NSButton(checkboxWithTitle: "On failure, retry", target: nil, action: nil)
     let retryCount = NSTextField()
     let retryDelay = NSTextField()
     let path = NSTextField()
@@ -276,15 +276,15 @@ final class TaskEditorController: NSViewController, NSTextFieldDelegate, NSTextV
             [label("Every"), intervalStack],
             [label("At"), time],
             [label("Days"), weekdayStack],
-            [NSGridCell.emptyContentView, retryStack],
             [label("Options"), network],
             [NSGridCell.emptyContentView, limitStack],
             [NSGridCell.emptyContentView, keepAwake],
             [NSGridCell.emptyContentView, acOnly],
             [label("Timeout"), timeoutStack],
+            [label("Retry"), retryStack],
             [label("PATH"), path],
             [label("Environment"), environmentScroll],
-            [NSGridCell.emptyContentView, note(#"One KEY=value per line. Escape values with \n, \r, \t, or \\. Read secrets from Keychain or a protected file."#)],
+            [NSGridCell.emptyContentView, note(#"One KEY=value per line. Escape values with \n, \r, \t, or \\. Put secrets under Secrets from Keychain below."#)],
             [label("Secrets from\nKeychain"), keychainScroll],
             [NSGridCell.emptyContentView, keychainHelp],
             [label("Will run"), previewScroll],
