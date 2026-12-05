@@ -2,7 +2,8 @@ import Foundation
 
 // Retry on failure: after an attempt ends Failed or Could not start, up to `count` more attempts run
 // `delayMinutes` apart. A pending retry lives in state.json, never consumes a schedule slot and is
-// dropped when a regular slot comes due, on Run now, on disabling the task or on editing its command.
+// dropped when a regular slot comes due, on Run now, on disabling the task, on editing its command, folder,
+// PATH, environment or Keychain references, or when the policy no longer covers it.
 
 /// tasks.json: `"retry": {"count": 3, "delayMinutes": 5}`.
 struct TaskRetryPolicy: Codable, Equatable, Sendable {
@@ -53,17 +54,25 @@ extension ScheduleRules {
     }
 
     /// The pending retry the scheduler will start, or nil when the task cannot run it.
+    /// Its total follows the current policy (the count may have changed since it was planned).
     static func pendingRetry(_ task: TaskDefinition, state: TaskRuntimeState) -> PendingRetry? {
         guard task.enabled, task.isRunnable, let policy = task.retry, policy.isValid,
-              let pending = state.pendingRetry, pending.attempt.number <= policy.count else { return nil }
+              var pending = state.pendingRetry, pending.attempt.number <= policy.count else { return nil }
+        pending.attempt.total = policy.count
         return pending
     }
 
-    /// An edit keeps a pending retry only while the task still runs the same command with a policy that covers it.
-    static func keepsPendingRetry(_ pending: PendingRetry, task: TaskDefinition, previous: TaskDefinition?) -> Bool {
-        guard task.enabled, let policy = task.retry, pending.attempt.number <= policy.count else { return false }
+    /// An edit keeps a retry (pending or claimed) only while the task still runs the same command, folder, PATH,
+    /// environment and Keychain references with a policy that covers it.
+    static func keepsRetry(_ attempt: RetryAttempt, task: TaskDefinition, previous: TaskDefinition?) -> Bool {
+        guard task.enabled, let policy = task.retry, policy.isValid, attempt.number <= policy.count else { return false }
         guard let previous else { return true }
-        return task.hasSameExecutionInputs(as: previous) && task.environment.hasSameUTF8(as: previous.environment)
+        return task.hasSameExecutionInputs(as: previous) && task.environment.hasSameUTF8(as: previous.environment) &&
+            task.keychainEnvironment.hasSameUTF8(as: previous.keychainEnvironment)
+    }
+
+    static func keepsPendingRetry(_ pending: PendingRetry, task: TaskDefinition, previous: TaskDefinition?) -> Bool {
+        keepsRetry(pending.attempt, task: task, previous: previous)
     }
 }
 
@@ -88,7 +97,8 @@ extension TaskEngine {
 
     /// A due retry starts when no regular slot is due (a due slot supersedes it, see `evaluate`).
     func claimDueRetry(_ task: TaskDefinition, at date: Date) -> ReadyLaunch? {
-        guard retryIsDue(task, at: date), let retry = state.tasks[task.id]?.pendingRetry else { return nil }
+        guard retryIsDue(task, at: date), let retry = state.tasks[task.id].flatMap({ ScheduleRules.pendingRetry(task, state: $0) })
+        else { return nil }
         return claim(task, slot: nil, trigger: .retry, retry: retry.attempt)
     }
 

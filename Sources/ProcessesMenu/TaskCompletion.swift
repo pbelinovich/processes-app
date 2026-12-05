@@ -77,6 +77,7 @@ extension TaskEngine {
         let outcome = completion.outcome
         // Exit, Stop, timeout, or a run detached by a delete: the process no longer runs.
         awake.release(runID: completion.runID)
+        let stoppedByUser = stopRequests.remove(completion.runID) != nil
         guard running[id] === completion.handle, var taskState = state.tasks[id],
               let current = taskState.current, current.runID == completion.runID else { return false }
         running[id] = nil
@@ -86,7 +87,7 @@ extension TaskEngine {
         if let task, case .skip(let slot, let reason) = ScheduleRules.decide(task, state: taskState, now: endedAt, calendar: calendar()) {
             recordSkip(in: &taskState, slot: slot, at: endedAt, reason: reason)
         }
-        taskState.finishAttempt(of: task) {
+        taskState.finishAttempt(of: stoppedByUser ? nil : task) {
             $0.record(outcome.status, startedAt: startedAt, duration: endedAt.timeIntervalSince(startedAt),
                       exitCode: outcome.exitCode, signal: outcome.signal, summary: outcome.summary, logPath: $0.logPath)
         }
