@@ -537,7 +537,7 @@ enum TaskUIChecks {
         guard case .taskDetails(let runningModel, _) = ticking.rows[runningDetails],
               case .running(let startedAt) = runningModel.status else { fatalError() }
         ticking.tickTasks(now: startedAt.addingTimeInterval(61))
-        precondition(runningCell.statusLabel.stringValue == "Running · 1:01"
+        precondition(runningCell.statusLabel.stringValue == "Running · 1 min 01 s"
                      && ticking.table.view(atColumn: 0, row: runningRow, makeIfNecessary: false) === runningCell,
                      "The elapsed label changes on the existing row")
 
@@ -596,8 +596,8 @@ enum TaskUIChecks {
         }
         guard case .taskDetails(let backupModel, _) = list.rows[backupDetail] else { fatalError() }
         let fields = TaskDetailsCell.fieldValues(backupModel)
-        precondition(fields.contains { $0.0 == "Last run" && $0.1.contains("Failed: exit 23") && $0.1.contains("not mounted") }, "last result with exit code and summary")
-        precondition(fields.contains { $0.0 == "Command" && $0.1.hasPrefix("/usr/bin/rsync -a") }, "command shows the exact argv")
+        precondition(fields.contains { $0.title == "Last run" && $0.value.contains("Failed: exit 23") && $0.value.contains("not mounted") }, "last result with exit code and summary")
+        precondition(fields.contains { $0.title == "Command" && $0.value.hasPrefix("/usr/bin/rsync -a") }, "command shows the exact argv")
         list.setQuery("rsync")
         precondition(list.rows.filter { if case .task = $0 { return true }; return false }.count == 1, "search filters tasks by command")
         list.setQuery("")

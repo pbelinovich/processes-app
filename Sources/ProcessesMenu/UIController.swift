@@ -151,7 +151,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private var taskLogPreviews: [String: CachedTaskLog] = [:]
     private var taskLogRead: (lookup: TaskLogLookup, work: Task<Void, Never>)?
     private let status = NSTextField(labelWithString: "Loading…")
-    private let scroll = NSScrollView()
+    private let scroll = OverlayScrollView()
     let systemSummary = SystemSummaryView()
     private let sampleSystem: @Sendable () async -> SystemInformation
     private var inFlightSystemSample: Task<SystemInformation, Never>?
@@ -1016,6 +1016,15 @@ extension AgentSession {
 
 func uiProcessCount(_ count: Int) -> String {
     "\(count) " + (count == 1 ? "process" : "processes")
+}
+
+/// Overlay scrollers draw over the content, so rows (switches, "Add task…") keep the same
+/// trailing inset whether or not the list scrolls, even with "Show scroll bars: Always".
+final class OverlayScrollView: NSScrollView {
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set { super.scrollerStyle = .overlay }
+    }
 }
 
 // MARK: Background tasks tab

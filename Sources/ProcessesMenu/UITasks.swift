@@ -174,6 +174,8 @@ struct TaskRowModel: Equatable {
     /// Log for the output shown in the expanded details.
     let logPath: String?
     let logAvailable: Bool
+    /// False until the log preview has been read, so a disabled log action can say why.
+    let logChecked: Bool
     let dateContext: DateContext
 
     @MainActor
@@ -199,6 +201,7 @@ struct TaskRowModel: Equatable {
         }
         logPath = path
         logAvailable = log?.available ?? false
+        logChecked = log != nil
         let preview = expanded ? command.map { TaskRunPreview(task: task, argv: $0.argv) } : nil
         runPreview = preview
         commandText = expanded ? preview.map { $0.argv.map(LiveTaskProcess.quoted).joined(separator: " ") }
@@ -207,32 +210,53 @@ struct TaskRowModel: Equatable {
     }
 }
 
+@MainActor
 enum TaskFormat {
-    static func when(_ date: Date, in context: TaskRowModel.DateContext) -> String {
+    /// DateFormatter is costly to build; rows ask for the same few shapes on every rebuild.
+    private static var formatters: [String: DateFormatter] = [:]
+
+    private static func formatter(_ context: TaskRowModel.DateContext, template: String?) -> DateFormatter {
         let calendar = context.calendar
-        let day = calendar.startOfDay(for: date)
-        let days = calendar.dateComponents([.day], from: context.day, to: day).day
+        let key = [context.locale.identifier, "\(calendar.identifier)", "\(calendar.firstWeekday)",
+                   calendar.timeZone.identifier, template ?? "short"].joined(separator: "|")
+        if let cached = formatters[key] { return cached }
         let formatter = DateFormatter()
         formatter.locale = context.locale
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
-        formatter.timeStyle = .short
-        let time = formatter.string(from: date)
+        if let template { formatter.setLocalizedDateFormatFromTemplate(template) } else { formatter.timeStyle = .short }
+        formatters[key] = formatter
+        return formatter
+    }
+
+    static func when(_ date: Date, in context: TaskRowModel.DateContext) -> String {
+        let calendar = context.calendar
+        let day = calendar.startOfDay(for: date)
+        let days = calendar.dateComponents([.day], from: context.day, to: day).day
+        let time = formatter(context, template: nil).string(from: date)
         switch days {
         case 0: return time
         case 1: return "tomorrow " + time
         case -1: return "yesterday " + time
         default:
-            formatter.setLocalizedDateFormatFromTemplate(abs(days ?? 6) < 6 ? "EEE" : "MMMd")
-            return formatter.string(from: date) + " " + time
+            return formatter(context, template: abs(days ?? 6) < 6 ? "EEE" : "MMMd").string(from: date) + " " + time
         }
     }
 
-    static func duration(_ seconds: TimeInterval) -> String {
+    /// Units keep durations from reading as clock times next to start times.
+    nonisolated static func duration(_ seconds: TimeInterval) -> String {
         guard let value = RunRecord.displaySeconds(seconds) else { return "—" }
         if value < 60 { return "\(value) s" }
-        if value < 3600 { return String(format: "%d:%02d", value / 60, value % 60) }
-        return String(format: "%d:%02d:%02d", value / 3600, value % 3600 / 60, value % 60)
+        if value < 3600 { return String(format: "%d min %02d s", value / 60, value % 60) }
+        return String(format: "%d h %02d min", value / 3600, value % 3600 / 60)
+    }
+
+    /// Interval schedules say "Every 24 h" so they are not confused with "Daily at HH:MM".
+    nonisolated static func schedule(_ schedule: TaskSchedule) -> String {
+        if case .interval(let minutes) = schedule, schedule.isValid, minutes % 1440 == 0 {
+            return minutes == 1440 ? "Every 24 h" : "Every \(minutes / 1440) days"
+        }
+        return schedule.summary
     }
 
     static func color(_ status: TaskDisplayStatus) -> NSColor {
@@ -253,6 +277,49 @@ enum TaskFormat {
         }
     }
 
+    /// A shape per state, so status never depends on color alone.
+    static func symbolName(_ status: TaskDisplayStatus) -> String {
+        switch status {
+        case .disabled: "pause.circle"
+        case .waiting: "clock"
+        case .waitingForNetwork: "wifi"
+        case .running: "arrow.triangle.2.circlepath"
+        case .finished(let record): symbolName(record.status)
+        }
+    }
+
+    static func symbolName(_ status: RunStatus) -> String {
+        switch status {
+        case .succeeded: "checkmark.circle.fill"
+        case .failed, .launchFailed: "xmark.circle.fill"
+        case .timedOut: "clock.badge.xmark"
+        case .interrupted: "exclamationmark.circle.fill"
+        case .stopped: "stop.circle"
+        case .skipped: "forward.end.circle"
+        }
+    }
+
+    static func accessibilityName(_ status: TaskDisplayStatus) -> String {
+        switch status {
+        case .disabled: "Disabled"
+        case .waiting: "Waiting"
+        case .waitingForNetwork: "Waiting for network"
+        case .running: "Running"
+        case .finished(let record): record.resultLabel
+        }
+    }
+
+    /// Shows a tinted ~10 pt status symbol in `view`. Monochrome keeps knocked-out marks (✓, ✗) readable.
+    static func show(_ name: String, color: NSColor, label: String, in view: NSImageView) {
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: label)
+            ?? NSImage(systemSymbolName: "circle.fill", accessibilityDescription: label)
+        view.image = image
+        view.symbolConfiguration = .init(pointSize: 10, weight: .medium)
+        view.contentTintColor = color
+        view.imageScaling = .scaleProportionallyDown
+        view.setAccessibilityLabel(label)
+    }
+
     static func label(_ status: TaskDisplayStatus, now: Date, dates: TaskRowModel.DateContext) -> String {
         switch status {
         case .disabled: "Disabled"
@@ -262,18 +329,16 @@ enum TaskFormat {
         case .finished(let record): record.resultLabel + " · " + when(record.startedAt, in: dates)
         }
     }
-
-
 }
 
-/// One task: disclosure, status dot, name, schedule · next run, status and an on/off switch.
+/// One task: disclosure, status symbol, name · next run · schedule, status and an on/off switch.
 @MainActor
 final class TaskCell: HoverCell {
     let chevron = NSImageView()
+    let statusIcon = NSImageView()
     let titleLabel = NSTextField(labelWithString: "")
     let statusLabel = NSTextField(labelWithString: "")
     let toggle = NSSwitch()
-    private var dotColor: NSColor = .secondaryLabelColor
     private var expanded = false
     var onToggle: ((Bool) -> Void)?
 
@@ -283,16 +348,38 @@ final class TaskCell: HoverCell {
         chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
         chevron.symbolConfiguration = .init(pointSize: 10, weight: .medium)
         chevron.contentTintColor = .secondaryLabelColor
+        statusIcon.frame = NSRect(x: 26, y: 8, width: 12, height: 12)
         titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.usesSingleLineMode = true
+        titleLabel.cell?.wraps = false
+        titleLabel.cell?.truncatesLastVisibleLine = true
         statusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         statusLabel.alignment = .right
         statusLabel.lineBreakMode = .byTruncatingHead
         toggle.controlSize = .mini
         toggle.target = self
         toggle.action = #selector(toggled)
-        for child in [chevron, titleLabel, statusLabel, toggle] { addSubview(child) }
+        for child in [chevron, statusIcon, titleLabel, statusLabel, toggle] { addSubview(child) }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// Name, then the next run (the most useful part), then the schedule, which truncates first.
+    static func title(_ model: TaskRowModel) -> NSAttributedString {
+        let task = model.task
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let text = NSMutableAttributedString(string: task.name, attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: task.enabled ? NSColor.labelColor : NSColor.secondaryLabelColor])
+        var detail = ""
+        if let next = model.nextRun { detail += " · next " + TaskFormat.when(next, in: model.dateContext) }
+        detail += " · " + TaskFormat.schedule(task.schedule)
+        text.append(NSAttributedString(string: detail, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+                                                                    .foregroundColor: NSColor.secondaryLabelColor]))
+        text.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: text.length))
+        return text
+    }
 
     func configure(_ model: TaskRowModel, expanded: Bool, now: Date = Date()) {
         if self.expanded != expanded {
@@ -300,14 +387,9 @@ final class TaskCell: HoverCell {
             chevron.frameCenterRotation = expanded ? 90 : 0
         }
         let task = model.task
-        dotColor = TaskFormat.color(model.status)
-        let text = NSMutableAttributedString(string: task.name, attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: task.enabled ? NSColor.labelColor : NSColor.secondaryLabelColor])
-        var detail = " · " + task.schedule.summary
-        if let next = model.nextRun { detail += " · next " + TaskFormat.when(next, in: model.dateContext) }
-        text.append(NSAttributedString(string: detail, attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
-        titleLabel.attributedStringValue = text
+        TaskFormat.show(TaskFormat.symbolName(model.status), color: TaskFormat.color(model.status),
+                        label: TaskFormat.accessibilityName(model.status), in: statusIcon)
+        titleLabel.attributedStringValue = Self.title(model)
         setStatusText(TaskFormat.label(model.status, now: now, dates: model.dateContext), for: model)
         statusLabel.textColor = {
             if case .finished(let record) = model.status, record.status.isFailure { return .systemRed }
@@ -318,7 +400,6 @@ final class TaskCell: HoverCell {
         toggle.toolTip = task.enabled ? "Enabled: runs on schedule. Click to disable." : "Disabled. Click to enable."
         toggle.setAccessibilityLabel("Enable \(task.name)")
         needsLayout = true
-        needsDisplay = true
     }
 
     func updateElapsedTime(_ model: TaskRowModel, now: Date) {
@@ -348,12 +429,6 @@ final class TaskCell: HoverCell {
         titleLabel.frame = NSRect(x: 42, y: 5, width: max(0, statusLabel.frame.minX - 8 - 42), height: 19)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        dotColor.setFill()
-        NSBezierPath(ovalIn: NSRect(x: 28, y: 10.5, width: 7, height: 7)).fill()
-    }
-
     @objc private func toggled() { onToggle?(toggle.state == .on) }
 }
 
@@ -372,7 +447,7 @@ final class TaskDetailsCell: NSTableCellView {
     private var tail: [String] = []
     private let historyTitle = NSTextField(labelWithString: "")
     private let historyMore = PointerButton(title: "", target: nil, action: nil)
-    private var historyRows: [NSTextField] = []
+    private var historyRows: [TaskHistoryRow] = []
     var onRun: (() -> Void)?
     var onStop: (() -> Void)?
     var onEdit: (() -> Void)?
@@ -382,27 +457,46 @@ final class TaskDetailsCell: NSTableCellView {
 
     static let mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
 
-    static func fieldValues(_ model: TaskRowModel) -> [(String, String, Bool)] {
+    struct Field {
+        let title: String
+        let value: String
+        let mono: Bool
+        let toolTip: String
+    }
+
+    static func fieldValues(_ model: TaskRowModel) -> [Field] {
         let task = model.task
-        var values: [(String, String, Bool)] = [
-            ("Command", model.commandText + (task.mode == .shell ? "   (via zsh)" : ""), true),
-            ("Folder", task.workingDirectory, false),
-            ("PATH", task.executionPath, false),
-            ("Schedule", task.schedule.summary + (task.needsNetwork ? " · needs network" : "") + " · timeout \(task.timeoutMinutes) min"
-                + (task.catchUpLimitHours.map { " · catch up within \($0) h" } ?? ""), false),
-            ("Next run", model.nextRun.map { TaskFormat.when($0, in: model.dateContext) } ?? (task.enabled ? "—" : "Disabled"), false)
+        let path = task.executionPath
+        let defaultPath = path.hasSameUTF8(as: TaskDefinition.defaultPath)
+        var values: [Field] = [
+            Field(title: task.mode == .shell ? "Shell" : "Command", value: model.commandText, mono: true, toolTip: model.commandText),
+            Field(title: "Folder", value: task.workingDirectory, mono: true, toolTip: task.expandedWorkingDirectory),
+            Field(title: "PATH", value: defaultPath ? "default (/opt/homebrew/bin:…)" : path, mono: true,
+                  toolTip: (defaultPath ? "Default PATH:\n" : "") + path.split(separator: ":", omittingEmptySubsequences: false).joined(separator: "\n")),
         ]
+        func plain(_ title: String, _ value: String) -> Field { Field(title: title, value: value, mono: false, toolTip: value) }
+        values.append(plain("Schedule", TaskFormat.schedule(task.schedule) + (task.needsNetwork ? " · needs network" : "") + " · timeout \(task.timeoutMinutes) min"
+            + (task.catchUpLimitHours.map { " · catch up within \($0) h" } ?? "")))
+        values.append(plain("Next run", model.nextRun.map { TaskFormat.when($0, in: model.dateContext) } ?? (task.enabled ? "—" : "Disabled")))
         if let last = model.lastAttempt {
-            values.append(("Last run", "\(TaskFormat.when(last.startedAt, in: model.dateContext)) · \(TaskFormat.duration(last.duration)) · \(last.resultLabel)"
-                + (last.summary.map { " · " + $0 } ?? ""), false))
+            values.append(plain("Last run", "\(TaskFormat.when(last.startedAt, in: model.dateContext)) · \(TaskFormat.duration(last.duration)) · \(last.resultLabel)"
+                + (last.summary.map { " · " + $0 } ?? "")))
         }
         return values
     }
 
+    /// Why Open log / Show in Finder are unavailable, or nil when they work.
+    static func logUnavailableReason(_ model: TaskRowModel) -> String? {
+        if model.logAvailable { return nil }
+        if model.logPath == nil { return "No log yet: the task has not finished a run with a log." }
+        if !model.logChecked { return "Checking the log…" }
+        return "The log file was removed or can’t be read."
+    }
+
     static func height(for model: TaskRowModel, fullHistory: Bool) -> CGFloat {
         var height: CGFloat = 6
-        for (_, value, mono) in fieldValues(model) {
-            height += max(16, InlineDetailsCell.textHeight(value, font: mono ? Self.mono : .systemFont(ofSize: 12))) + 4
+        for field in fieldValues(model) {
+            height += max(16, InlineDetailsCell.textHeight(field.value, font: field.mono ? Self.mono : .systemFont(ofSize: 12))) + 4
         }
         height += 4 + 24 + 8
         if !model.tail.isEmpty { height += 16 + 2 + CGFloat(model.tail.count) * 14 + 8 }
@@ -419,16 +513,16 @@ final class TaskDetailsCell: NSTableCellView {
         self.model = model
         self.fullHistory = fullHistory
         super.init(frame: .zero)
-        for (title, value, mono) in Self.fieldValues(model) {
-            let label = NSTextField(labelWithString: title)
+        for field in Self.fieldValues(model) {
+            let label = NSTextField(labelWithString: field.title)
             label.font = .systemFont(ofSize: 11)
             label.textColor = .secondaryLabelColor
-            let text = NSTextField(wrappingLabelWithString: value)
-            text.font = mono ? Self.mono : .systemFont(ofSize: 12)
+            let text = NSTextField(wrappingLabelWithString: field.value)
+            text.font = field.mono ? Self.mono : .systemFont(ofSize: 12)
             text.isSelectable = true
             text.lineBreakMode = .byWordWrapping
-            text.toolTip = value
-            let height = max(16, InlineDetailsCell.textHeight(value, font: text.font!))
+            text.toolTip = field.toolTip
+            let height = max(16, InlineDetailsCell.textHeight(field.value, font: text.font!))
             fields.append((label, text, height))
             addSubview(label)
             addSubview(text)
@@ -444,6 +538,9 @@ final class TaskDetailsCell: NSTableCellView {
         log.isEnabled = model.logAvailable
         let finder = PointerButton(title: "Show in Finder", target: self, action: #selector(revealLog))
         finder.isEnabled = log.isEnabled
+        let reason = Self.logUnavailableReason(model)
+        log.toolTip = reason ?? model.logPath
+        finder.toolTip = reason ?? model.logPath
         let edit = PointerButton(title: "Edit…", target: self, action: #selector(edit))
         buttons = [primary, edit, log, finder]
         delete.target = self
@@ -476,16 +573,7 @@ final class TaskDetailsCell: NSTableCellView {
             historyTitle.textColor = .secondaryLabelColor
             addSubview(historyTitle)
             for record in visible {
-                let row = NSTextField(labelWithString: "")
-                let text = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: TaskFormat.color(record.status), .font: NSFont.systemFont(ofSize: 9)])
-                let started = TaskFormat.when(record.startedAt, in: model.dateContext)
-                let code = record.exitCode.map { "exit \($0)" } ?? record.signal.map { "signal \($0)" } ?? "—"
-                let line = "\(record.resultLabel)  ·  \(started)  ·  \(record.status == .skipped ? "—" : TaskFormat.duration(record.duration))  ·  \(code)"
-                    + (record.trigger == .catchUp ? "  ·  catch-up" : record.trigger == .manual ? "  ·  manual" : "")
-                text.append(NSAttributedString(string: line, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular), .foregroundColor: NSColor.labelColor]))
-                row.attributedStringValue = text
-                row.lineBreakMode = .byTruncatingTail
-                row.toolTip = [line, record.summary, record.logPath].compactMap { $0 }.joined(separator: "\n")
+                let row = TaskHistoryRow(record, dates: model.dateContext)
                 historyRows.append(row)
                 addSubview(row)
             }
@@ -507,12 +595,26 @@ final class TaskDetailsCell: NSTableCellView {
         let heightChanged = tail.count != lines.count
         let visibilityChanged = tail.isEmpty != lines.isEmpty
         tail = lines
-        output.stringValue = lines.joined(separator: "\n")
+        output.attributedStringValue = Self.outputText(lines)
         if visibilityChanged {
             outputTitle.isHidden = lines.isEmpty
             output.isHidden = lines.isEmpty
         }
         if heightChanged { needsLayout = true }
+    }
+
+    /// stderr lines (marked " ! " after the time) stand out in orange, not only by the marker.
+    static func outputText(_ lines: [String]) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let text = NSMutableAttributedString()
+        for (index, line) in lines.enumerated() {
+            let isError = line.utf8.count > 11 && line.dropFirst(8).hasPrefix(" ! ")
+            text.append(NSAttributedString(string: (index > 0 ? "\n" : "") + line, attributes: [
+                .font: mono, .paragraphStyle: paragraph,
+                .foregroundColor: isError ? NSColor.systemOrange : NSColor.secondaryLabelColor]))
+        }
+        return text
     }
 
     override func layout() {
@@ -569,5 +671,54 @@ final class TaskDetailsCell: NSTableCellView {
     @objc private func revealLog() {
         guard let logPath else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: logPath)])
+    }
+}
+
+/// One history entry in fixed columns: symbol | result | started | duration | exit or signal | trigger.
+@MainActor
+final class TaskHistoryRow: NSView {
+    /// Column origins after the symbol; widths fit the longest English labels at 11 pt.
+    static let columns: [CGFloat] = [16, 120, 222, 298, 362]
+    let icon = NSImageView()
+    let labels: [NSTextField]
+    override var isFlipped: Bool { true }
+
+    init(_ record: RunRecord, dates: TaskRowModel.DateContext) {
+        let started = TaskFormat.when(record.startedAt, in: dates)
+        let duration = record.status == .skipped ? "—" : TaskFormat.duration(record.duration)
+        let code = record.exitCode.map { "exit \($0)" } ?? record.signal.map { "signal \($0)" } ?? "—"
+        let trigger = record.trigger == .catchUp ? "catch-up" : record.trigger == .manual ? "manual" : ""
+        let values = [record.resultLabel, started, duration, code, trigger]
+        labels = values.map { value in
+            let label = NSTextField(labelWithString: value)
+            label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            label.textColor = .labelColor
+            label.lineBreakMode = .byTruncatingTail
+            return label
+        }
+        super.init(frame: .zero)
+        labels[0].textColor = record.status.isFailure ? .systemRed : .labelColor
+        for index in 2...4 { labels[index].textColor = .secondaryLabelColor }
+        TaskFormat.show(TaskFormat.symbolName(record.status), color: TaskFormat.color(record.status), label: record.resultLabel, in: icon)
+        addSubview(icon)
+        for label in labels { addSubview(label) }
+        let line = values.filter { !$0.isEmpty }.joined(separator: " · ")
+        toolTip = [line, record.summary, record.logPath].compactMap { $0 }.joined(separator: "\n")
+        setAccessibilityElement(true)
+        setAccessibilityRole(.row)
+        setAccessibilityLabel(line)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    var text: String { labels.map(\.stringValue).filter { !$0.isEmpty }.joined(separator: " · ") }
+
+    override func layout() {
+        super.layout()
+        icon.frame = NSRect(x: 0, y: 2, width: 12, height: 12)
+        for (index, label) in labels.enumerated() {
+            let x = Self.columns[index]
+            let end = index + 1 < Self.columns.count ? Self.columns[index + 1] - 8 : bounds.width
+            label.frame = NSRect(x: x, y: 0, width: max(0, min(end, bounds.width) - x), height: 16)
+        }
     }
 }
