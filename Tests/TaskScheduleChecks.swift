@@ -130,6 +130,34 @@ enum TaskScheduleChecks {
         var secret = TaskDefinition(name: "s", executable: "/bin/echo", workingDirectory: "/tmp", schedule: daily)
         secret.environment = ["GITHUB_TOKEN": "x"]
         expect(secret.validationErrors.contains { $0.contains("secret") }, "secrets are rejected")
+        // TASK-R6-2: secret words match whole name segments at the end, locations are allowed.
+        for key in ["GH_TOKEN", "GITHUB_TOKEN", "API_KEY", "OPENAI_API_KEY", "DB_PASSWORD", "PASSWD", "AWS_SECRET_ACCESS_KEY",
+                    "githubToken", "apiKey", "CLIENT_SECRET", "SSH_PRIVATE_KEY", "NPM_AUTH_TOKEN", "SECRET"] {
+            secret.environment = [key: "x"]
+            expect(secret.validationErrors.contains { $0.contains("looks like a secret") }, "\(key) is refused")
+        }
+        secret.environment = ["GOOGLE_APPLICATION_CREDENTIALS": "inline-json"]
+        expect(!secret.validationErrors.isEmpty, "a credentials value that is not a path is refused")
+        for (key, value) in ["TOKENIZERS_PARALLELISM": "false", "PASSWORD_STORE_DIR": "/Users/me/.password-store",
+                             "GOOGLE_APPLICATION_CREDENTIALS": "/Users/me/key.json", "AWS_SHARED_CREDENTIALS_FILE": "~/.aws/credentials",
+                             "MAX_TOKENS": "512", "TOKEN_LIMIT": "4", "SECRETS_PATH": "/tmp/s", "MODE": "fast"] {
+            secret.environment = [key: value]
+            expect(secret.validationErrors.isEmpty, "\(key) is not a secret: \(secret.validationErrors)")
+        }
+        secret.environment = [:]
+        for argument in ["--token=abc", "--password=hunter2", "--api-key=sk-1", "-secret=x", "--github-token=ghp_1", "--apiKey=1"] {
+            secret.arguments = ["run", argument]
+            let errors = secret.validationErrors
+            expect(errors.count == 1 && errors[0].contains("passes a secret") && !errors[0].contains(argument),
+                   "\(argument) is refused without echoing its value: \(errors)")
+        }
+        for argument in ["--max-tokens=5", "--password-file=/tmp/p", "--token", "--token=", "token=abc", "--tokenizer=fast"] {
+            secret.arguments = [argument]
+            expect(secret.validationErrors.isEmpty, "\(argument) is allowed: \(secret.validationErrors)")
+        }
+        let shellToken = TaskDefinition(name: "s", mode: .shell, script: "echo --token=abc", workingDirectory: "/tmp", schedule: daily)
+        expect(shellToken.validationErrors.isEmpty, "only argv mode inspects arguments")
+        secret.arguments = []
         let sudo = TaskDefinition(name: "s", mode: .shell, script: "echo hi && sudo rm x", workingDirectory: "/tmp", schedule: daily)
         expect(sudo.validationErrors.contains { $0.contains("sudo") }, "sudo is rejected")
         for script in ["/usr/bin/sudo echo example", "'/usr/local/bin/doas' echo example", "\"sudo\" echo example"] {

@@ -196,10 +196,16 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         if !schedule.isValid { errors.append("Check the schedule.") }
         if !(1...24 * 60).contains(timeoutMinutes) { errors.append("Timeout must be 1–1440 minutes.") }
         if let limit = catchUpLimitHours, limit < 1 { errors.append("The catch-up limit must be at least 1 hour.") }
-        for key in environment.keys {
+        for (key, value) in environment.sorted(by: { $0.key < $1.key }) {
             if key.isEmpty || key.contains("=") || key.contains(where: \.isWhitespace) { errors.append("Invalid variable name: \(key)") }
-            if Self.looksSecret(key) {
+            if Self.looksSecret(key, value: value) {
                 errors.append("\(key) looks like a secret. Do not store passwords or tokens here; let the command read them from Keychain or a protected file.")
+            }
+        }
+        if mode == .direct {
+            for argument in arguments {
+                guard let shown = Self.secretArgument(argument) else { continue }
+                errors.append("The argument \(shown) passes a secret on the command line. Let the command read it from Keychain or a protected file instead.")
             }
         }
         return errors
@@ -261,9 +267,65 @@ struct TaskDefinition: Codable, Equatable, Identifiable, Sendable {
         return result
     }
 
-    static func looksSecret(_ key: String) -> Bool {
-        let upper = key.uppercased()
-        return ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "PRIVATE_KEY", "CREDENTIAL"].contains { upper.contains($0) }
+    /// Name check without a value: a credentials name is treated as secret.
+    static func looksSecret(_ key: String) -> Bool { looksSecret(key, value: nil) }
+
+    /// A name looks secret when its final word is a secret word (GH_TOKEN, DB_PASSWORD, OPENAI_API_KEY,
+    /// githubToken) or it contains SECRET/PASSWORD/PASSWD, unless it names a location (…_FILE, …_DIR, …_PATH).
+    /// Words are split at `_`, `-`, `.` and camelCase boundaries, so TOKENIZERS_PARALLELISM and MAX_TOKENS are fine.
+    /// A CREDENTIAL(S) name is accepted when its value is a path (GOOGLE_APPLICATION_CREDENTIALS=/…/key.json).
+    static func looksSecret(_ key: String, value: String?) -> Bool {
+        let words = secretNameWords(key)
+        guard let last = words.last else { return false }
+        if nonSecretEndings.contains(last) { return false }
+        if words.contains(where: { strongSecretWords.contains($0) }) { return true }
+        if secretEndings.contains(where: { last.hasSuffix($0) }) { return true }
+        if words.count >= 2, secretPairs.contains(words[words.count - 2] + "_" + last) { return true }
+        if last.hasSuffix("CREDENTIAL") || last.hasSuffix("CREDENTIALS") {
+            guard let value else { return true }
+            let trimmed = value.trimmingCharacters(in: .whitespaces)
+            return !(trimmed.hasPrefix("/") || trimmed.hasPrefix("~/"))
+        }
+        return false
+    }
+
+    /// `--token=…`, `-password=…`, `--api-key=…` with a value attached. Separate `--token VALUE` pairs
+    /// cannot be told apart from ordinary flags, so only the attached form is refused.
+    static func secretArgument(_ argument: String) -> String? {
+        guard argument.hasPrefix("-"), let equals = argument.firstIndex(of: "=") else { return nil }
+        let name = argument[..<equals].drop(while: { $0 == "-" })
+        let value = argument[argument.index(after: equals)...]
+        guard !name.isEmpty, !value.isEmpty, looksSecret(String(name), value: String(value)) else { return nil }
+        return String(argument[...equals]) + "…"
+    }
+
+    private static let nonSecretEndings: Set<String> = ["FILE", "FILES", "DIR", "DIRS", "DIRECTORY", "PATH", "PATHS", "HOME", "STORE",
+                                                     "HELPER", "COMMAND", "CMD", "PROGRAM", "LENGTH", "LIMIT"]
+    private static let strongSecretWords: Set<String> = ["SECRET", "SECRETS", "PASSWORD", "PASSWORDS", "PASSWD"]
+    private static let secretEndings = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "APIKEY", "PRIVATEKEY"]
+    private static let secretPairs: Set<String> = ["API_KEY", "PRIVATE_KEY", "SECRET_KEY", "ACCESS_KEY", "AUTH_KEY", "SIGNING_KEY",
+                                                   "ENCRYPTION_KEY", "CLIENT_SECRET", "AUTH_TOKEN"]
+
+    private static func secretNameWords(_ key: String) -> [String] {
+        var words: [String] = []
+        var current = ""
+        var previousLower = false
+        for character in key {
+            if character == "_" || character == "-" || character == "." || character.isWhitespace {
+                if !current.isEmpty { words.append(current) }
+                current = ""
+                previousLower = false
+                continue
+            }
+            if character.isUppercase && previousLower, !current.isEmpty {
+                words.append(current)
+                current = ""
+            }
+            current.append(character)
+            previousLower = character.isLowercase || character.isNumber
+        }
+        if !current.isEmpty { words.append(current) }
+        return words.map { $0.uppercased() }
     }
 }
 
