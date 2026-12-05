@@ -56,6 +56,7 @@ enum TaskCLI {
         }
         var validate: (TaskDefinition) -> [String] = { $0.validationErrors }
         var isAppRunning: () -> Bool = { false }
+        var currentDirectory: () -> String = { FileManager.default.currentDirectoryPath }
         /// Distributed notification (name, support directory, user info) to the running app.
         var post: (String, String, [String: String]?) -> Void = { _, _, _ in }
 
@@ -80,6 +81,9 @@ enum TaskCLI {
             return Result(output: "Unknown task option. See --tasks-help.\n\n" + guide, code: 2)
         }
         if readCommands.contains(command) { return runReadCommand(command, Array(options.dropFirst()), environment: environment) }
+        if command == "--add-task", TaskCLIQuickAdd.isFlagForm(Array(options.dropFirst())) {
+            return quickAdd(Array(options.dropFirst()), environment: environment)
+        }
         let needsValue = command != "--tasks-help" && command != "--list-tasks"
         guard options.count <= (needsValue ? 2 : 1) else {
             return Result(output: "Unexpected arguments for \(command). See --tasks-help.", code: 2)
@@ -97,7 +101,7 @@ enum TaskCLI {
                 let input = try environment.readInput(value)
                 let saved = try saveDefinition(input, updating: command == "--update-task", environment: environment)
                 environment.notify(changedNotification)
-                return Result(output: try json(summary(saved, environment: environment)) + appliesNote(environment), code: 0)
+                return Result(output: try json(savedSummary(saved, environment: environment)) + appliesNote(environment), code: 0)
             case "--remove-task", "--enable-task", "--disable-task":
                 guard let id = value else { throw Failure.usage("\(command) needs a task id.") }
                 let removeOffline = command == "--remove-task" && !environment.isAppRunning()
@@ -143,6 +147,55 @@ enum TaskCLI {
         } catch {
             return Result(output: "Error: " + ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription), code: 1)
         }
+    }
+
+    /// `--add-task` with flags: one command adds the task, prints argv, folder and nextRun, and can run it.
+    private static func quickAdd(_ options: [String], environment: Environment) -> Result {
+        do {
+            let parsed = try TaskCLIQuickAdd.parse(options, currentDirectory: environment.currentDirectory())
+            let input = try JSONSerialization.data(withJSONObject: parsed.object)
+            if parsed.dryRun {
+                let task = try decode(input, existing: nil)
+                let errors = environment.validate(task)
+                guard errors.isEmpty else { throw Failure.invalid(errors) }
+                var result = summary(task, environment: environment)
+                let state = TaskRuntimeState(for: task, fallbackAnchor: environment.now(), useRevisionDate: false)
+                if let next = ScheduleRules.nextRun(task, state: state, now: environment.now(), calendar: environment.calendar) {
+                    result["nextRun"] = localISO.string(from: next)
+                }
+                return Result(output: try json(result) + "\nDry run: nothing saved.", code: 0)
+            }
+            let saved = storedCopy(of: try saveDefinition(input, updating: false, environment: environment), environment: environment)
+            environment.notify(changedNotification)
+            var note = appliesNote(environment)
+            if parsed.run {
+                if environment.isAppRunning() {
+                    environment.notify(runNotification, request: RunRequest(task: saved))
+                    note += "\nRun requested. Check it with --history \(saved.id)."
+                } else {
+                    note += "\nNot run: Processes is not running; open it, then use --run-task \(saved.id)."
+                }
+            }
+            return Result(output: try json(savedSummary(saved, environment: environment)) + note, code: 0)
+        } catch {
+            return Result(output: "Error: " + ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription), code: 1)
+        }
+    }
+
+    /// The saved task with nextRun, so callers need no separate --list-tasks.
+    private static func savedSummary(_ task: TaskDefinition, environment: Environment) -> [String: Any] {
+        let stored = storedCopy(of: task, environment: environment)
+        let snapshot = try? environment.store.loadState(readOnly: true)
+        return summary(stored, environment: environment, snapshot: snapshot, schedulerOnline: environment.isAppRunning())
+    }
+
+    /// The store stamps the generation and schedule revision while saving; use the stored copy.
+    private static func storedCopy(of task: TaskDefinition, environment: Environment) -> TaskDefinition {
+        if case .loaded(let config) = environment.store.loadConfig(readOnly: true),
+           let match = config.tasks.first(where: { $0.id == task.id }) {
+            return match
+        }
+        return task
     }
 
     private static func saveDefinition(_ input: Data, updating: Bool, environment: Environment) throws -> TaskDefinition {
@@ -332,7 +385,9 @@ enum TaskCLI {
                                    lastAttempt (newest run that was not skipped), running,
                                    retry, pendingRetry (time and number of a retry after a failure),
                                    problems (a task with problems is never run; fix it with --update-task)
-      --add-task <file.json|->     add one task from a JSON object (- reads stdin); prints the saved task
+      --add-task <file.json|->     add one task from a JSON object (- reads stdin); prints the saved task with nextRun
+      --add-task --name NAME SCHEDULE [options] -- EXECUTABLE [ARGUMENTS…]
+                                   the same in one command, without JSON (see "Quick add" below)
       --update-task <file.json|->  change a task: give "id" plus only the fields to change
       --enable-task <id>           --disable-task <id>           --remove-task <id> (also deletes its logs)
       --run-task <id>              run now (the app must be running)
@@ -374,6 +429,20 @@ enum TaskCLI {
       {"weekly": {"weekdays": [2, 4, 6], "hour": 9, "minute": 30}}  1 = Sunday, 2 = Monday … 7 = Saturday
     Shell only when needed: "mode": "shell", "script": "cd sub && make report" (runs /bin/zsh -c <script>).
 
+    Quick add (flags instead of JSON; everything after -- is argv, one shell word per argument, no shell involved):
+      SCHEDULE, exactly one:  --every 15m | 2h | 1d | 90   [--on-the-clock]
+                              --daily 09:30
+                              --weekly mon,wed,fri | weekdays | weekends  --at 09:30
+      options:  --in DIR (default: the current directory)   --id ID   --shell "script" (instead of -- argv)
+                --network   --timeout MIN   --catch-up-limit HOURS   --retry COUNT[/MINUTES] (default 5 min apart)
+                --keep-awake   --ac-only   --env NAME=value (repeat)   --keychain NAME=service/account (repeat)
+                --path PATH   --disabled
+                --run      run once right after saving (the app must be running)
+                --dry-run  validate and print argv, folder and nextRun without saving
+      Example:
+        ProcessesMenu --add-task --name "Daily report" --daily 12:00 --in ~/projects/reports --network \\
+          -- /opt/homebrew/bin/gh workflow run report.yml
+
     Rules:
       - With Processes closed, "running" is true only for a verified surviving process.
       - Runs as the current user. sudo/doas are refused. Do not put passwords or tokens in arguments or environment
@@ -393,7 +462,7 @@ enum TaskCLI {
         is shown as the run's summary.
       - Logs: ~/Library/Application Support/Processes/Logs/ (a separate directory per task, one file per run, 5 MB cap, newest 50 kept).
       - Before adding, show the user the exact argv and folder from the command's output, and ask before enabling
-        anything destructive. After --add-task, check `--list-tasks` for nextRun.
+        anything destructive. --add-task prints nextRun; --dry-run shows the same without saving.
       - --list-tasks, --history and --log only read: they never write files or wait for the app.
         They exit 1 with a message for an unknown id, a task without runs or a missing log.
 

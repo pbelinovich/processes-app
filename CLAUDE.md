@@ -5,14 +5,20 @@
 Do not edit `~/Library/Application Support/Processes/tasks.json` by hand. Use the app's command line, which validates,
 locks the file and makes the running app reload:
 
+Fastest way, one command, no JSON (everything after `--` is the argv; `--in` defaults to the current directory):
+
 ```sh
-/Applications/Processes.app/Contents/MacOS/ProcessesMenu --tasks-help   # full instructions and JSON format
-/Applications/Processes.app/Contents/MacOS/ProcessesMenu --list-tasks
-echo '<task json>' | /Applications/Processes.app/Contents/MacOS/ProcessesMenu --add-task -
+P=/Applications/Processes.app/Contents/MacOS/ProcessesMenu
+$P --add-task --name "Daily report" --daily 12:00 --in ~/projects/reports --dry-run -- /opt/homebrew/bin/gh workflow run report.yml
+$P --add-task --name "Daily report" --daily 12:00 --in ~/projects/reports -- /opt/homebrew/bin/gh workflow run report.yml
+# schedules: --every 15m|2h [--on-the-clock], --daily HH:MM, --weekly mon,wed,fri --at HH:MM
+# options: --network --retry 3/5 --timeout 30 --keep-awake --ac-only --env K=V --keychain NAME=service/account --shell "…" --run
+$P --tasks-help    # everything, including the JSON form (--add-task <file.json|->) and --update-task
 ```
 
-Show the user the argv and folder printed by `--add-task`, then confirm `nextRun` with `--list-tasks`.
-No sudo, no secrets in arguments or environment — use `keychainEnvironment` (Keychain service/account references;
+Use `--dry-run` first and show the user the argv, folder and `nextRun` it prints; then run the same command without
+`--dry-run` (its output repeats them for the saved task). `--run` also runs the task once right after saving.
+No sudo, no secrets in arguments or environment — use `--keychain NAME=service/account` (`keychainEnvironment` in JSON;
 the user creates the item with `security add-generic-password -s <service> -a <account> -w`). To see how a task went,
 use the read-only `--history <id> [--limit N] [--json]` (runs newest first, with log paths) and
 `--log <id> [--run <run id or index>] [--tail N]` (default: latest run, last 50 lines).
