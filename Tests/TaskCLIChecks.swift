@@ -158,12 +158,32 @@ enum TaskCLIChecks {
         guard let owner = try store.acquireSchedulerLock() else { fatalError("initial scheduler lock refused") }
         do {
             defer { close(owner) }
-            let duplicate = try store.acquireSchedulerLock()
+            let duplicate = try store.acquireSchedulerLock(patience: .milliseconds(100))
             expect(duplicate == nil && store.hasScheduler && !otherStore.hasScheduler, "the lock identifies only this store's scheduler")
             guard let otherOwner = try otherStore.acquireSchedulerLock() else { fatalError("another store was locked") }
             close(otherOwner)
         }
         expect(!store.hasScheduler, "closing the lifetime lock allows another scheduler")
+        do {
+            // TASK-R6-1: a CLI probe holding its shared lock while the app launches must not make the app quit.
+            let probeStore = TaskStore(directory: root.appendingPathComponent("probe-support"))
+            try probeStore.prepareDirectory(probeStore.directory)
+            let lockPath = probeStore.directory.appendingPathComponent(".scheduler.lock").path
+            let probe = open(lockPath, O_CREAT | O_RDONLY | O_CLOEXEC, 0o600)
+            expect(probe >= 0 && flock(probe, LOCK_SH | LOCK_NB) == 0, "a probe holds the shared lock")
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(150)) { close(probe) }
+            let probing = DispatchWorkItem {
+                for _ in 0..<200 { _ = probeStore.hasScheduler }
+            }
+            DispatchQueue.global().async(execute: probing)
+            guard let owner = try probeStore.acquireSchedulerLock() else {
+                fatalError("FAIL: a concurrent CLI probe made the launching scheduler give up")
+            }
+            probing.wait()
+            expect(probeStore.hasScheduler, "the scheduler owns the lock after the probe")
+            close(owner)
+            print("PASS: CLI scheduler probes never make a launching app quit")
+        }
         do {
             let lockPath = store.directory.appendingPathComponent(".tasks.lock").path
             let held = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)

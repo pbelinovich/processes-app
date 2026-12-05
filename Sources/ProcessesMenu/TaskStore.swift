@@ -21,14 +21,25 @@ struct TaskStore: Sendable {
     var notificationScope: String { directory.resolvingSymlinksInPath().standardizedFileURL.path }
     private var schedulerLockURL: URL { directory.appendingPathComponent(".scheduler.lock") }
 
-    /// The caller keeps the descriptor open for the scheduler's entire lifetime.
-    func acquireSchedulerLock() throws -> Int32? {
+    /// How long a launching scheduler keeps retrying a contended lock. A CLI probe (`hasScheduler`)
+    /// holds a shared lock for microseconds; only a scheduler holds it for longer than this.
+    static let schedulerLockPatience: Duration = .milliseconds(1500)
+
+    /// The caller keeps the descriptor open for the scheduler's entire lifetime. nil means another
+    /// scheduler kept the lock for the whole `patience` interval.
+    func acquireSchedulerLock(patience: Duration = TaskStore.schedulerLockPatience) throws -> Int32? {
         try prepareDirectory(directory)
         let fd = open(schedulerLockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let deadline = ContinuousClock.now.advanced(by: patience)
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
             let failure = errno
             if failure == EINTR { continue }
+            if failure == EWOULDBLOCK, ContinuousClock.now < deadline {
+                // A probe's brief shared lock must never make a launching app quit.
+                Thread.sleep(forTimeInterval: 0.02)
+                continue
+            }
             close(fd)
             if failure == EWOULDBLOCK { return nil }
             throw POSIXError(.init(rawValue: failure) ?? .EIO)
@@ -36,6 +47,8 @@ struct TaskStore: Sendable {
         return fd
     }
 
+    /// Read-only probe: a running scheduler holds the exclusive lock for its lifetime.
+    /// The shared lock is held only for the probe itself; a launching scheduler retries past it.
     var hasScheduler: Bool {
         let fd = open(schedulerLockURL.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { return false }
