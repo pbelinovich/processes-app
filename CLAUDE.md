@@ -19,10 +19,13 @@ use the read-only `--history <id> [--limit N] [--json]` (runs newest first, with
 
 ## Working on this repository
 
-Build: `./scripts/build-app.sh`. Checks: `./scripts/test.sh` (offscreen, no windows, harmless child processes only).
+Build: `./scripts/build-app.sh`. Checks: `./scripts/test.sh` (Swift Testing in `Tests/ProcessesMenuTests`, run serially
+with `swift test`: offscreen, no windows, harmless child processes only). Extra arguments go to `swift test`, so one suite
+or test runs with `./scripts/test.sh --filter TaskRetryChecks` or `--filter 'SleepControlChecks/readAuthorizeCancelAndVerify'`.
+The script adds the Command Line Tools' Testing framework path that `swift test --build-system native` does not find itself.
+Fixtures and test hooks (`#if PROCESS_UI_CHECKS`) are compiled into debug builds only; release builds never contain them.
 Set `PROCESSES_SUPPORT_DIR=/absolute/path` when running a development build so it never touches the real task list.
-`./scripts/test.sh` compiles without the package's Swift 6 strict concurrency checks: also run
-`swift build --build-system native -c release` before committing (it catches data-race errors the tests miss).
+Also run `swift build --build-system native -c release` before committing (the release build of the app).
 
 ### Performance invariants (a status-button redraw loop once kept a core at 100%)
 
