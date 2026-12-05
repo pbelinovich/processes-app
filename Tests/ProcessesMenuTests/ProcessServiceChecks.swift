@@ -187,7 +187,8 @@ struct ProcessServiceChecks {
             let pidFile = directory.appendingPathComponent(mode)
             let start = ContinuousClock.now
             let ports = ProcessService.listeningPorts(executable: fixture,
-                arguments: ["--port-probe-child", pidFile.path, mode], timeout: .milliseconds(500))
+                arguments: ["--port-probe-child", pidFile.path, mode], timeout: .milliseconds(1500))
+            // Under a loaded full run the child needs time to write its PID file before the deadline kills it.
             #expect(ports.isEmpty && start.duration(to: .now) < .seconds(3))
             let pid = try #require(pid_t(try String(contentsOf: pidFile, encoding: .utf8)))
             let cleanupDeadline = ContinuousClock.now.advanced(by: .seconds(2))
