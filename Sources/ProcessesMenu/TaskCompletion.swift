@@ -28,6 +28,7 @@ extension TaskEngine {
                     taskState.current?.launchTimeoutMinutes = timeoutMinutes
                     state.tasks[task.id] = taskState
                     running[task.id] = handle
+                    keepAwakeIfNeeded(task, runID: current.runID)
                     watch(task.id, runID: current.runID, handle: handle)
                     continue
                 }
@@ -74,6 +75,8 @@ extension TaskEngine {
     func complete(_ completion: Completion) -> Bool {
         let id = completion.id
         let outcome = completion.outcome
+        // Exit, Stop, timeout, or a run detached by a delete: the process no longer runs.
+        awake.release(runID: completion.runID)
         guard running[id] === completion.handle, var taskState = state.tasks[id],
               let current = taskState.current, current.runID == completion.runID else { return false }
         running[id] = nil

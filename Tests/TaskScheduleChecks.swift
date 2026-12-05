@@ -42,11 +42,14 @@ func checkDefinitionFieldCoverage() {
         "catchUpLimitHours": { $0.catchUpLimitHours = 5 }, "path": { $0.path = "/bin" }, "environment": { $0.environment = ["A": "b"] },
         "scheduleRevision": { $0.scheduleRevision = TaskScheduleRevision(effectiveAt: Date(timeIntervalSince1970: 1_800_000_000)) },
         "creationID": { $0.creationID = UUID() },
+        "keepAwake": { $0.keepAwake.toggle() }, "onlyOnACPower": { $0.onlyOnACPower.toggle() },
+        "keychainEnvironment": { $0.keychainEnvironment = ["GH_TOKEN": KeychainRef(service: "github", account: "me")] },
     ]
     let nulMutations: [String: (inout TaskDefinition) -> Void] = [
         "id": { $0.id += "\0" }, "name": { $0.name += "\0" }, "executable": { $0.executable += "\0" },
         "arguments": { $0.arguments.append("\0") }, "script": { $0.script += "\0" }, "workingDirectory": { $0.workingDirectory += "\0" },
         "path": { $0.path = "\0" }, "environment": { $0.environment = ["A": "\0"] },
+        "keychainEnvironment": { $0.keychainEnvironment = ["A": KeychainRef(service: "s\0", account: "a")] },
     ]
     // Fields the editor deliberately never copies: identity, the separate enable switch and store-managed metadata.
     let notEdited: Set<String> = ["id", "enabled", "scheduleRevision", "creationID"]
@@ -62,7 +65,8 @@ func checkDefinitionFieldCoverage() {
         let merged = changed.applyingEditorChanges(since: base, to: base)
         expect((merged == changed) != notEdited.contains(field), "the editor merge \(notEdited.contains(field) ? "skips" : "copies") \(field)")
         let value = Mirror(reflecting: changed).children.first { $0.label == field }!.value
-        let holdsText = value is String || value is String? || value is [String] || value is [String: String]
+        let holdsText = value is String || value is String? || value is [String] || value is [String: String] ||
+            value is [String: KeychainRef]
         expect(holdsText == (nulMutations[field] != nil), "\(field) has a NUL check exactly when it holds text")
         if let addNUL = nulMutations[field] {
             var withNUL = base

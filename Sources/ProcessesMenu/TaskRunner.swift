@@ -22,7 +22,7 @@ struct LaunchRequest: Sendable {
 
     static func marker(taskID: String, runID: String) -> String { "\(taskID)/\(runID)" }
 
-    static func environment(for task: TaskDefinition, runID: String,
+    static func environment(for task: TaskDefinition, runID: String, secrets: [String: String] = [:],
                             base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         // Only identity and locale come from the app; agent session markers and the app's PATH do not.
         var environment: [String: String] = [:]
@@ -32,6 +32,7 @@ struct LaunchRequest: Sendable {
         environment["HOME"] = environment["HOME"] ?? NSHomeDirectory()
         environment["PATH"] = task.effectivePath
         environment.merge(task.environment) { _, task in task }
+        environment.merge(secrets) { _, secret in secret }
         environment[markerKey] = marker(taskID: task.id, runID: runID)
         return environment
     }

@@ -12,8 +12,9 @@ echo '<task json>' | /Applications/Processes.app/Contents/MacOS/ProcessesMenu --
 ```
 
 Show the user the argv and folder printed by `--add-task`, then confirm `nextRun` with `--list-tasks`.
-No sudo, no secrets in arguments or environment. To see how a task went, use the read-only
-`--history <id> [--limit N] [--json]` (runs newest first, with log paths) and
+No sudo, no secrets in arguments or environment — use `keychainEnvironment` (Keychain service/account references;
+the user creates the item with `security add-generic-password -s <service> -a <account> -w`). To see how a task went,
+use the read-only `--history <id> [--limit N] [--json]` (runs newest first, with log paths) and
 `--log <id> [--run <run id or index>] [--tail N]` (default: latest run, last 50 lines).
 
 ## Working on this repository

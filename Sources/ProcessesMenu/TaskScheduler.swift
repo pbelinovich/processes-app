@@ -19,7 +19,8 @@ struct TaskRunPreview: Equatable, Sendable {
 
     func matchesExecutionInputs(of definition: TaskDefinition) -> Bool {
         definition.id.hasSameUTF8(as: task.id) && definition.hasSameExecutionInputs(as: task) &&
-            definition.environment.hasSameUTF8(as: task.environment)
+            definition.environment.hasSameUTF8(as: task.environment) &&
+            definition.keychainEnvironment.hasSameUTF8(as: task.keychainEnvironment)
     }
 }
 
@@ -75,10 +76,12 @@ final class TaskScheduler {
          saveState: @escaping @Sendable (TaskStore, TaskStateFile) throws -> Void = { try $0.save($1) },
          readLogPreview: @escaping @Sendable (TaskStore, String, Int?) -> TaskStore.LogPreview = {
              $0.previewLog(at: $1, lines: $2)
-         }) {
+         },
+         power: any TaskPowerControl = LiveTaskPowerControl(), secrets: any TaskSecretStore = LiveKeychainSecrets()) {
         self.now = now
         self.calendar = calendar
-        engine = TaskEngine(store: store, launcher: launcher, network: network, now: now, calendar: calendar, saveState: saveState)
+        engine = TaskEngine(store: store, launcher: launcher, network: network, now: now, calendar: calendar, saveState: saveState,
+                            power: power, secrets: secrets)
         logPreviews = TaskLogPreviewReader(store: store, read: readLogPreview)
     }
 
@@ -97,6 +100,9 @@ final class TaskScheduler {
     func stopWatchingConfig() {
         engine.enqueue { $0.stopWatchingConfig() }
     }
+
+    /// While quitting: drops keep-awake assertions at once, without waiting for the transaction queue.
+    func releasePowerAssertions() { engine.awake.releaseAll() }
 
     func previewLog(at path: String, lines: Int?) async -> TaskStore.LogPreview? {
         await logPreviews.preview(at: path, lines: lines)
