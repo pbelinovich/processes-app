@@ -481,6 +481,27 @@ struct TaskUIChecks {
 
     /// TASK-R7-7/8: "On the clock" and retries in the editor, row title, details and history.
     /// On the clock and retry controls in the editor; retry time in the row, details and history.
+    /// The details show only the newest few runs; the rest stay behind "Show all N".
+    @Test func collapsedHistoryShowsNewestThree() async throws {
+        let directory = try makeTemporaryDirectory("processes-task-ui")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let scheduler = TaskScheduler(store: TaskStore(directory: directory), launcher: RecordingRunLauncher(), network: FixtureNetwork())
+        await scheduler.start()
+        let task = TaskDefinition(name: "Often", executable: "/bin/echo", workingDirectory: directory.path, schedule: .daily(hour: 12, minute: 0))
+        try await scheduler.add(task)
+        for _ in 0..<5 {
+            try await scheduler.runNow(task.id)
+            await scheduler.waitUntilIdle()
+        }
+        let model = TaskRowModel(scheduler.tasks[0], scheduler: scheduler, expanded: true, dateContext: .init())
+        #expect(model.history.count == 5)
+        let collapsed = TaskDetailsCell.visibleHistory(model, full: false)
+        #expect(collapsed.map(\.id) == model.history.reversed().prefix(3).map(\.id), "three newest runs, newest first")
+        #expect(TaskDetailsCell.visibleHistory(model, full: true).count == 5, "Show all lists every kept run")
+        let cell = TaskDetailsCell(model: model, fullHistory: false)
+        #expect(cell.subviews.compactMap { $0 as? NSButton }.contains { $0.title == "Show all 5" })
+    }
+
     @Test func clockAndRetry() async throws {
         let directory = try makeTemporaryDirectory("processes-task-ui")
         defer { try? FileManager.default.removeItem(at: directory) }

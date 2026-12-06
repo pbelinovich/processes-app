@@ -454,7 +454,7 @@ final class TaskCell: HoverCell {
 @MainActor
 final class TaskDetailsCell: NSTableCellView {
     static let tailLines = 8
-    static let collapsedHistory = 5
+    static let collapsedHistory = 3
     private let model: TaskRowModel
     private let fullHistory: Bool
     private var fields: [(NSTextField, NSTextField, CGFloat)] = []
