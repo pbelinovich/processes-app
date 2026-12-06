@@ -137,6 +137,8 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     private let taskDateContext: () -> TaskRowModel.DateContext
     private var renderedTaskDates: TaskRowModel.DateContext?
     private var fullTaskHistory = false
+    /// Status column width shared by the task rows; set on every rebuild.
+    private var taskStatusWidth = TaskCell.maxStatusWidth
     private var taskTicker: Timer?
     private struct TaskLogLookup: Equatable {
         let taskID: String
@@ -764,6 +766,15 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private func applyRows(_ nextRows: [ProcessRow]) {
+        // Kept rows keep their cells: give them the shared status width too (a no-op when it did not change).
+        defer {
+            let visible = table.rows(in: table.visibleRect)
+            if visible.location != NSNotFound {
+                for row in visible.location..<NSMaxRange(visible) {
+                    (table.view(atColumn: 0, row: row, makeIfNecessary: false) as? TaskCell)?.statusWidth = taskStatusWidth
+                }
+            }
+        }
         let tab = tabs.selectedSegment
         let changes = renderedTab == tab ? Self.rowChanges(from: rows.map(\.identity), to: nextRows.map(\.identity)) : nil
         renderedTab = tab
@@ -835,6 +846,7 @@ final class ProcessListController: NSViewController, NSTableViewDataSource, NSTa
             return UISectionCell(title: "Background tasks (\(count))", buttonTitle: "Add task…", neutral: true) { [weak self] in self?.editTask(nil) }
         case .task(let model, let expanded):
             let cell = TaskCell()
+            cell.statusWidth = taskStatusWidth
             cell.configure(model, expanded: expanded)
             cell.onToggle = { [weak self, weak cell] enabled in
                 guard let cell else { return }
@@ -1086,6 +1098,7 @@ extension ProcessListController {
             rows.append(.task(model, expanded))
             if expanded { rows.append(.taskDetails(model, fullTaskHistory)) }
         }
+        taskStatusWidth = TaskCell.statusColumnWidth(rows.compactMap { if case .task(let model, _) = $0 { model } else { nil } })
         updateTaskLogLookup(lookup)
     }
 

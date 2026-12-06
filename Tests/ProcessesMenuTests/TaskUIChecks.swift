@@ -621,6 +621,13 @@ struct TaskUIChecks {
             #expect(cell.statusLabel.frame.maxX <= cell.toggle.frame.minX - 8 + 0.1 && cell.titleLabel.frame.maxX <= cell.statusLabel.frame.minX - 8 + 0.1,
                          "title, status and switch never overlap")
         }
+        let statusEdges = Set(list.rows.indices.compactMap { row in
+            (list.table.view(atColumn: 0, row: row, makeIfNecessary: true) as? TaskCell).map { cell in
+                cell.layoutSubtreeIfNeeded()
+                return cell.statusLabel.frame.minX
+            }
+        })
+        #expect(statusEdges.count == 1, "every task row has the same status column, so titles end on one line: \(statusEdges)")
         // A long title stays on one line: next run first, schedule truncated with an ellipsis.
         let backupCell = try #require(list.table.view(atColumn: 0, row: try Self.taskRow(list, "backup"), makeIfNecessary: true) as? TaskCell)
         backupCell.layoutSubtreeIfNeeded()
@@ -739,6 +746,11 @@ struct TaskUIChecks {
             Issue.record("the running fixture task shows running details")
             return
         }
+        ticking.tickTasks(now: startedAt.addingTimeInterval(61))
+        let runningStatusFrame = runningCell.statusLabel.frame
+        ticking.tickTasks(now: startedAt.addingTimeInterval(3_700))
+        runningCell.layoutSubtreeIfNeeded()
+        #expect(runningCell.statusLabel.frame == runningStatusFrame, "the status column does not move as the elapsed time grows")
         ticking.tickTasks(now: startedAt.addingTimeInterval(61))
         #expect(runningCell.statusLabel.stringValue == "Running · 1 min 01 s"
                      && ticking.table.view(atColumn: 0, row: runningRow, makeIfNecessary: false) === runningCell,

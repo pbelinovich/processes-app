@@ -355,7 +355,10 @@ final class TaskCell: HoverCell {
     let statusLabel = NSTextField(labelWithString: "")
     let toggle = NSSwitch()
     private var expanded = false
+    /// Shared by all task rows (see `statusColumnWidth`), so titles end on one line and nothing shifts as the text changes.
+    var statusWidth: CGFloat = TaskCell.maxStatusWidth { didSet { if statusWidth != oldValue { needsLayout = true } } }
     var onToggle: ((Bool) -> Void)?
+    static let maxStatusWidth: CGFloat = 180
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -422,9 +425,17 @@ final class TaskCell: HoverCell {
         guard case .running = model.status else { return }
         let text = TaskFormat.label(model.status, now: now, dates: model.dateContext)
         guard statusLabel.stringValue != text else { return }
-        let previousWidth = statusLabel.intrinsicContentSize.width
         setStatusText(text, for: model)
-        if statusLabel.intrinsicContentSize.width != previousWidth { needsLayout = true }
+    }
+
+    /// One status column for all rows: the widest label, with running tasks measured at their widest elapsed time.
+    static func statusColumnWidth(_ models: [TaskRowModel], now: Date = Date()) -> CGFloat {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        let widest = models.flatMap { model -> [String] in
+            if case .running = model.status { return ["Running · 59 min 59 s", "Running · 99 h 59 min"] }
+            return [TaskFormat.label(model.status, now: now, dates: model.dateContext)]
+        }.map { ceil(($0 as NSString).size(withAttributes: [.font: font]).width) + 4 }.max() ?? 0
+        return min(maxStatusWidth, widest)
     }
 
     private func setStatusText(_ text: String, for model: TaskRowModel) {
@@ -441,8 +452,6 @@ final class TaskCell: HoverCell {
         let switchSize = toggle.fittingSize
         toggle.frame = NSRect(x: bounds.width - 12 - switchSize.width, y: (bounds.height - switchSize.height) / 2,
                               width: switchSize.width, height: switchSize.height)
-        let measured = (statusLabel.stringValue as NSString).size(withAttributes: [.font: statusLabel.font!]).width
-        let statusWidth = min(180, ceil(measured) + 4)
         statusLabel.frame = NSRect(x: toggle.frame.minX - 8 - statusWidth, y: 6, width: statusWidth, height: 16)
         titleLabel.frame = NSRect(x: 42, y: 5, width: max(0, statusLabel.frame.minX - 8 - 42), height: 19)
     }
