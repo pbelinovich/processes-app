@@ -696,7 +696,7 @@ struct TaskRuntimeState: Codable, Equatable, Sendable {
     /// A retry after a failed attempt, waiting for its time. Never set while a run is claimed.
     var pendingRetry: PendingRetry? = nil
 
-    static let historyLimit = 50
+    static let historyLimit = 30
 
     var hasValidValues: Bool {
         anchor.isTaskTimestamp && lastDueAt?.isTaskTimestamp != false && lastStartedAt?.isTaskTimestamp != false &&

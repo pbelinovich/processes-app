@@ -614,11 +614,11 @@ struct TaskRunnerChecks {
         _ = await selfStopped.waitForExit()
     }
 
-    /// Task runner: log retention keeps the newest 50 by absolute start and protects the active log
+    /// Task runner: log retention keeps the newest `logsPerTask` by absolute start and protects the active log
     @Test func logRetention() throws {
         let h = try RunnerHarness()
         let store = h.store
-        // The first 49 logs have newer starts. Of the two fall-back runs, keep the
+        // The first logsPerTask - 1 logs have newer starts. Of the two fall-back runs, keep the
         // later absolute start even though its local timestamp sorts before the first.
         let retention = TaskDefinition(name: "r", executable: "/bin/echo", workingDirectory: h.work.path, schedule: .interval(minutes: 1))
         let retentionDir = store.logDirectory(retention.id)
@@ -631,7 +631,7 @@ struct TaskRunnerChecks {
             try FileManager.default.setAttributes([.creationDate: startedAt], ofItemAtPath: file.path)
         }
         let newLog = store.runLogURL(taskID: retention.id, creationID: nil, runID: "new", startedAt: secondStart + 1)
-        for index in 0..<49 {
+        for index in 0..<(TaskStore.logsPerTask - 1) {
             let file = store.runLogURL(taskID: retention.id, creationID: nil, runID: "n\(index)", startedAt: secondStart + Double(index + 1))
             try store.write(Data("x".utf8), to: file)
             // File birth and modification time disagree with the stored absolute start.
@@ -640,14 +640,27 @@ struct TaskRunnerChecks {
         expect(newLog.lastPathComponent.hasPrefix("20261025-010501.000Z"), "new names encode a UTC start")
         store.pruneLogs(retention.id)
         let kept = try FileManager.default.contentsOfDirectory(atPath: retentionDir.path)
-        expect(kept.count == 50 && !kept.contains(older.lastPathComponent) && kept.contains(newer.lastPathComponent),
-               "keeps the newest 50 by absolute start across the repeated hour")
+        expect(kept.count == TaskStore.logsPerTask && !kept.contains(older.lastPathComponent) && kept.contains(newer.lastPathComponent),
+               "keeps the newest logsPerTask by absolute start across the repeated hour")
 
         try store.write(Data("old active log".utf8), to: older)
         try FileManager.default.setAttributes([.creationDate: firstStart], ofItemAtPath: older.path)
         store.pruneLogs(retention.id, keep: [older.path])
         let keepingActive = try FileManager.default.contentsOfDirectory(atPath: retentionDir.path)
-        expect(keepingActive.count == 50 && keepingActive.contains(older.lastPathComponent) && !keepingActive.contains(newer.lastPathComponent),
+        expect(keepingActive.count == TaskStore.logsPerTask && keepingActive.contains(older.lastPathComponent) && !keepingActive.contains(newer.lastPathComponent),
                "the active log is protected within the retention limit")
+    }
+
+    /// A state file with more runs than the limit (written by an older build) loads with only the newest ones.
+    @Test func historyTrimmedOnLoad() throws {
+        let h = try RunnerHarness()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var runtime = TaskRuntimeState(anchor: start)
+        runtime.history = (0..<(TaskRuntimeState.historyLimit + 20)).map {
+            RunRecord(id: "r\($0)", trigger: .manual, startedAt: start + Double($0) * 60, duration: 1, status: .succeeded)
+        }
+        try h.store.save(TaskStateFile(tasks: ["t": runtime]))
+        let loaded = try #require(try h.store.loadState().file.tasks["t"]?.history)
+        expect(loaded.map(\.id) == runtime.history.suffix(TaskRuntimeState.historyLimit).map(\.id), "keeps the newest \(TaskRuntimeState.historyLimit)")
     }
 }

@@ -69,7 +69,8 @@ struct TaskStore: Sendable {
         return logsURL.appendingPathComponent("task-\(key)\(generation)", isDirectory: true)
     }
 
-    static let logsPerTask = 50
+    /// Matches the run history: older logs have no row to open them from.
+    static let logsPerTask = TaskRuntimeState.historyLimit
 
     struct ConfigStamp: Equatable {
         let device: dev_t
@@ -177,8 +178,12 @@ struct TaskStore: Sendable {
         } catch {
             throw Failure.unreadableState(error.localizedDescription)
         }
-        if let state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1,
-           state.tasks.values.allSatisfy(\.hasValidValues) { return LoadedState(file: state) }
+        if var state = try? Self.decoder.decode(TaskStateFile.self, from: data), state.version == 1,
+           state.tasks.values.allSatisfy(\.hasValidValues) {
+            // A file written with a larger limit shrinks on the next save.
+            for id in state.tasks.keys { state.tasks[id]!.history = Array(state.tasks[id]!.history.suffix(TaskRuntimeState.historyLimit)) }
+            return LoadedState(file: state)
+        }
 
         let copy: String?
         if readOnly {
@@ -261,7 +266,7 @@ struct TaskStore: Sendable {
                 anchor = timestamp(.anchor)
             }
             let records = try? container.decode([DecodableRecord<RunRecord>].self, forKey: .history)
-            history = (records ?? []).compactMap(\.value).filter(\.hasValidValues)
+            history = Array((records ?? []).compactMap(\.value).filter(\.hasValidValues).suffix(TaskRuntimeState.historyLimit))
             scheduleRevisionID = try? container.decode(UUID.self, forKey: .scheduleRevisionID)
             creationID = try? container.decode(UUID.self, forKey: .creationID)
             // A damaged retry is dropped: it never stands for a consumed slot.
