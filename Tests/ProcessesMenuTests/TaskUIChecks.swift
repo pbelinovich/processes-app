@@ -481,6 +481,19 @@ struct TaskUIChecks {
 
     /// TASK-R7-7/8: "On the clock" and retries in the editor, row title, details and history.
     /// On the clock and retry controls in the editor; retry time in the row, details and history.
+    /// Log lines put the time in its own column, so a truncated line cannot pull its text left (it squeezes spaces).
+    @Test func outputTimeColumn() {
+        let lines = ["16:37:00   Скачивание и сверка списков", "16:37:31   RESULT " + String(repeating: "x", count: 300),
+                     "10:00:33 ! ВНИМАНИЕ voice-discord", "live line without a time", "16:37:31 -  not a marker"]
+        let columns = TaskDetailsCell.outputColumns(lines)
+        #expect(columns.times.string == "16:37:00\n16:37:31\n10:00:33 !\n\n", "times, with the stderr marker: \(columns.times.string)")
+        #expect(columns.text.string.components(separatedBy: "\n") == ["Скачивание и сверка списков", "RESULT " + String(repeating: "x", count: 300),
+                                                                      "ВНИМАНИЕ voice-discord", "live line without a time", "16:37:31 -  not a marker"])
+        let warning = (columns.text.string as NSString).range(of: "ВНИМАНИЕ").location
+        #expect(columns.text.attribute(.foregroundColor, at: warning, effectiveRange: nil) as? NSColor == .systemOrange, "stderr text stays orange")
+        #expect(TaskDetailsCell.outputColumns(["live a", "live b"]).times.length == 0, "live output without times has no time column")
+    }
+
     /// The details show only the newest few runs; the rest stay behind "Show all N".
     @Test func collapsedHistoryShowsNewestThree() async throws {
         let directory = try makeTemporaryDirectory("processes-task-ui")

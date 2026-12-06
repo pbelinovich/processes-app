@@ -470,6 +470,9 @@ final class TaskDetailsCell: NSTableCellView {
     private var buttons: [NSButton] = []
     private let delete = PointerButton(title: "Delete…", target: nil, action: nil)
     private let output = NSTextField(wrappingLabelWithString: "")
+    /// Times of log lines in their own column: a truncated line squeezes its spaces, which moved the text after the time.
+    private let outputTimes = NSTextField(wrappingLabelWithString: "")
+    private var outputHasTimes = false
     private let outputTitle = NSTextField(labelWithString: "")
     private var tail: [String] = []
     private let historyTitle = NSTextField(labelWithString: "")
@@ -598,15 +601,18 @@ final class TaskDetailsCell: NSTableCellView {
         outputTitle.stringValue = model.hasLiveOutput ? "Output (live)" : "Output of the last run"
         outputTitle.font = .systemFont(ofSize: 11)
         outputTitle.textColor = .secondaryLabelColor
-        output.font = Self.mono
-        output.textColor = .secondaryLabelColor
-        output.maximumNumberOfLines = Self.tailLines
-        output.lineBreakMode = .byTruncatingTail
-        output.cell?.wraps = false
-        output.isSelectable = true
+        for field in [output, outputTimes] {
+            field.font = Self.mono
+            field.textColor = .secondaryLabelColor
+            field.maximumNumberOfLines = Self.tailLines
+            field.lineBreakMode = .byTruncatingTail
+            field.cell?.wraps = false
+            field.isSelectable = true
+            field.isHidden = true
+        }
         outputTitle.isHidden = true
-        output.isHidden = true
         addSubview(outputTitle)
+        addSubview(outputTimes)
         addSubview(output)
         updateTail(model.tail)
         let visible = Self.visibleHistory(model, full: fullHistory)
@@ -638,27 +644,54 @@ final class TaskDetailsCell: NSTableCellView {
         let heightChanged = tail.count != lines.count
         let visibilityChanged = tail.isEmpty != lines.isEmpty
         tail = lines
-        output.attributedStringValue = Self.outputText(lines)
+        let columns = Self.outputColumns(lines)
+        output.attributedStringValue = columns.text
+        outputTimes.attributedStringValue = columns.times
+        let hadTimes = outputHasTimes
+        outputHasTimes = columns.times.length > 0
         if visibilityChanged {
             outputTitle.isHidden = lines.isEmpty
             output.isHidden = lines.isEmpty
         }
-        if heightChanged { needsLayout = true }
+        outputTimes.isHidden = lines.isEmpty || !outputHasTimes
+        if heightChanged || hadTimes != outputHasTimes { needsLayout = true }
     }
 
-    /// stderr lines (marked " ! " after the time) stand out in orange, not only by the marker.
-    static func outputText(_ lines: [String]) -> NSAttributedString {
+    /// Log lines read back from a file start with "HH:MM:SS" and " ! " (stderr) or three spaces.
+    static func splitTime(_ line: String) -> (time: String, text: String, isError: Bool)? {
+        let chars = Array(line.prefix(11))
+        guard chars.count == 11, chars[2] == ":", chars[5] == ":",
+              [0, 1, 3, 4, 6, 7].allSatisfy({ chars[$0].isASCII && chars[$0].isNumber }) else { return nil }
+        let marker = String(chars[8...])
+        guard marker == " ! " || marker == "   " else { return nil }
+        return (String(chars[..<8]) + (marker == " ! " ? " !" : ""), String(line.dropFirst(11)), marker == " ! ")
+    }
+
+    /// The time column (empty when no line has a time) and the text column; stderr lines stand out in orange,
+    /// not only by the marker.
+    static func outputColumns(_ lines: [String]) -> (times: NSAttributedString, text: NSAttributedString) {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
+        let times = NSMutableAttributedString()
         let text = NSMutableAttributedString()
+        let split = lines.map(splitTime)
+        let hasTimes = split.contains { $0 != nil }
         for (index, line) in lines.enumerated() {
-            let isError = line.utf8.count > 11 && line.dropFirst(8).hasPrefix(" ! ")
-            text.append(NSAttributedString(string: (index > 0 ? "\n" : "") + line, attributes: [
-                .font: mono, .paragraphStyle: paragraph,
-                .foregroundColor: isError ? NSColor.systemOrange : NSColor.secondaryLabelColor]))
+            let parts = split[index]
+            let isError = parts?.isError ?? false
+            let attributes: [NSAttributedString.Key: Any] = [.font: mono, .paragraphStyle: paragraph,
+                                                             .foregroundColor: isError ? NSColor.systemOrange : NSColor.secondaryLabelColor]
+            let separator = index > 0 ? "\n" : ""
+            if hasTimes { times.append(NSAttributedString(string: separator + (parts?.time ?? ""), attributes: attributes)) }
+            text.append(NSAttributedString(string: separator + (parts?.text ?? line), attributes: attributes))
         }
-        return text
+        return (times, text)
     }
+
+    static func outputText(_ lines: [String]) -> NSAttributedString { outputColumns(lines).text }
+
+    /// Where the text starts after the time: as before, eleven monospaced characters.
+    static let outputTimeWidth = ceil(("00:00:00 ! " as NSString).size(withAttributes: [.font: mono]).width)
 
     override func layout() {
         super.layout()
@@ -682,7 +715,9 @@ final class TaskDetailsCell: NSTableCellView {
             outputTitle.frame = NSRect(x: 62, y: y, width: 300, height: 16)
             y += 18
             let height = CGFloat(tail.count) * 14
-            output.frame = NSRect(x: 62, y: y, width: max(0, bounds.width - 74), height: height)
+            let textX: CGFloat = outputHasTimes ? 62 + Self.outputTimeWidth : 62
+            outputTimes.frame = NSRect(x: 62, y: y, width: Self.outputTimeWidth, height: height)
+            output.frame = NSRect(x: textX, y: y, width: max(0, bounds.width - 12 - textX), height: height)
             y += height + 8
         }
         if historyTitle.superview != nil {
